@@ -3,6 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "description": "一个精美的番茄钟应用",
+  "author": "Pomodoro Team <pomodoro@example.com>",
   "main": "electron/main.cjs",
   "type": "module",
   "scripts": {

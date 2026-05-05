@@ -11,7 +11,10 @@ export const TaskManager: React.FC = () => {
 
   const handleAddTask = (e: React.FormEvent) => {
     e.preventDefault();
-    if (newTaskTitle.trim() && addTask(newTaskTitle.trim()));
+    const title = newTaskTitle.trim();
+    if (title) {
+      addTask(title);
+    }
     setNewTaskTitle('');
     setShowAddTask(false);
   };

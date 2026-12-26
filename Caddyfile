@@ -1,5 +1,6 @@
 {
 	auto_https disable_redirects
+	default_sni {$LAN_IP:192.168.1.104}
 }
 
 https://{$LAN_IP:192.168.1.104}:443 {

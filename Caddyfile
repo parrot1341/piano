@@ -1,0 +1,8 @@
+{
+	auto_https disable_redirects
+}
+
+https://{$LAN_IP:192.168.1.104}:443 {
+	tls internal
+	reverse_proxy frontend:80
+}

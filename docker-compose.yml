@@ -27,3 +27,19 @@ services:
     ports:
       # 单端口暴露，配合 tailscale serve 转发即可获得 iPad Safari 可信 HTTPS
       - "8088:80"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: piano-caddy
+    restart: unless-stopped
+    depends_on:
+      - frontend
+    environment:
+      LAN_IP: ${PIANO_LAN_IP:-192.168.1.104}
+    ports:
+      # 纯局域网自签 HTTPS（与 Tailscale 的 8443 互不冲突）
+      - "9443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy_data:/data
+      - ./caddy_config:/config

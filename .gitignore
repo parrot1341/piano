@@ -12,3 +12,5 @@ dist/
 # Local secrets & uploads
 .env
 data/
+caddy_data/
+caddy_config/

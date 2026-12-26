@@ -1,0 +1,71 @@
+export type TurnMode = 'single' | 'half' | 'spread';
+export type UserRole = 'admin' | 'user';
+export type Visibility = 'public' | 'private';
+
+export interface User {
+  id: number;
+  username: string;
+  display_name: string;
+  role: UserRole;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface Score {
+  id: number;
+  title: string;
+  composer: string;
+  tags: string[];
+  key_signature: string;
+  difficulty: string;
+  page_count: number;
+  has_alignment_track: boolean;
+  omr_status: 'pending' | 'processing' | 'ready' | 'failed' | 'manual_only' | string;
+  omr_message: string;
+  visibility: Visibility;
+  uploaded_by: number | null;
+  created_at: string;
+  updated_at: string;
+  in_my_library: boolean;
+  preferred_turn_mode: TurnMode;
+  last_page: number;
+  pdf_url: string;
+}
+
+export interface OMRJob {
+  id: number;
+  score_id: number;
+  status: string;
+  progress: number;
+  engine: string;
+  error_message: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/**
+ * Standard alignment event emitted by ScoreFollower.
+ * Reserved for future Phase 4 ScoringEngine (rhythm/pitch/tempo accuracy).
+ */
+export interface AlignmentEvent {
+  ts_ms: number;
+  measure_index: number;
+  beat_offset: number;
+  confidence: number;
+  detected_chroma?: number[];
+}
+
+export interface AudioFrame {
+  tsMs: number;
+  rms: number;
+  chroma: number[]; // length 12, pitch classes C..B normalized to 0..1
+}
+
+export interface HalfPageView {
+  topPage: number;
+  bottomPage: number;
+  /** True when the upper half already previews the next page */
+  isPreTurned: boolean;
+  /** Visual split line ratio (0..1) */
+  splitRatio: number;
+}

@@ -1,0 +1,29 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: piano-backend
+    restart: unless-stopped
+    environment:
+      PIANO_SECRET_KEY: ${PIANO_SECRET_KEY:-change-me-in-env-file}
+      PIANO_BOOTSTRAP_ADMIN_USERNAME: ${PIANO_BOOTSTRAP_ADMIN_USERNAME:-admin}
+      PIANO_BOOTSTRAP_ADMIN_PASSWORD: ${PIANO_BOOTSTRAP_ADMIN_PASSWORD:-piano123}
+      PIANO_DATA_DIR: /data
+    volumes:
+      # 飞牛 fnOS 建议挂载到共享存储目录，便于备份乐谱与数据库
+      - ./data:/data
+    expose:
+      - "8000"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: piano-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      # 单端口暴露，配合 tailscale serve 转发即可获得 iPad Safari 可信 HTTPS
+      - "8088:80"

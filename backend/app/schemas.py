@@ -1,0 +1,124 @@
+from datetime import datetime
+from typing import Literal
+from pydantic import BaseModel, Field
+
+
+RoleType = Literal["admin", "user"]
+VisibilityType = Literal["public", "private"]
+TurnModeType = Literal["single", "half", "spread"]
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: "UserOut"
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=2, max_length=64)
+    password: str = Field(..., min_length=4, max_length=128)
+
+
+class RegisterRequest(BaseModel):
+    username: str = Field(..., min_length=2, max_length=64)
+    password: str = Field(..., min_length=6, max_length=128)
+    display_name: str = Field(default="", max_length=100)
+
+
+class UserOut(BaseModel):
+    id: int
+    username: str
+    display_name: str
+    role: str
+    is_active: bool
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class UserAdminUpdate(BaseModel):
+    role: RoleType | None = None
+    is_active: bool | None = None
+    display_name: str | None = None
+    reset_password: str | None = Field(default=None, min_length=6, max_length=128)
+
+
+class ScoreOut(BaseModel):
+    id: int
+    title: str
+    composer: str
+    tags: list[str]
+    key_signature: str
+    difficulty: str
+    page_count: int
+    has_alignment_track: bool
+    omr_status: str
+    omr_message: str
+    visibility: str
+    uploaded_by: int | None
+    created_at: datetime
+    updated_at: datetime
+
+    # Hydrated for current authenticated user
+    in_my_library: bool = False
+    preferred_turn_mode: TurnModeType = "half"
+    last_page: int = 1
+    pdf_url: str
+
+
+class ScoreUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    composer: str | None = Field(default=None, max_length=160)
+    tags: list[str] | None = None
+    key_signature: str | None = Field(default=None, max_length=32)
+    difficulty: str | None = Field(default=None, max_length=32)
+    visibility: VisibilityType | None = None
+
+
+class LibraryPreferenceUpdate(BaseModel):
+    preferred_turn_mode: TurnModeType | None = None
+    last_page: int | None = Field(default=None, ge=1)
+    notes: str | None = None
+
+
+class OMRJobOut(BaseModel):
+    id: int
+    score_id: int
+    status: str
+    progress: int
+    engine: str
+    error_message: str
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class AlignmentEventIn(BaseModel):
+    ts_ms: int
+    measure_index: int
+    beat_offset: float = 0.0
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    detected_chroma: list[float] | None = None
+
+
+class PracticeSessionCreate(BaseModel):
+    score_id: int
+    duration_seconds: int = Field(default=0, ge=0)
+    alignment_events: list[AlignmentEventIn] = Field(default_factory=list)
+    metrics_json: dict = Field(default_factory=dict)
+
+
+class PracticeSessionOut(BaseModel):
+    id: int
+    score_id: int
+    user_id: int
+    started_at: datetime
+    ended_at: datetime | None
+    duration_seconds: int
+    metrics_json: str
+
+    model_config = {"from_attributes": True}
+
+
+TokenResponse.model_rebuild()

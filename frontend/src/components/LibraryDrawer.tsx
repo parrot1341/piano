@@ -1,0 +1,571 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Search,
+  Upload,
+  Star,
+  Trash2,
+  RefreshCw,
+  LogOut,
+  Users,
+  X,
+  BookOpen,
+  Globe,
+  Shield,
+  Music,
+} from 'lucide-react';
+import { api } from '../api/client';
+import { OMRJob, Score, User, Visibility } from '../core/types';
+
+interface LibraryDrawerProps {
+  open: boolean;
+  onClose: () => void;
+  user: User | null;
+  activeScoreId: number | null;
+  scores: Score[];
+  scope: 'mine' | 'public' | 'all';
+  searchQuery: string;
+  onScopeChange: (s: 'mine' | 'public' | 'all') => void;
+  onSearchChange: (q: string) => void;
+  onSelectScore: (score: Score) => void;
+  onRefreshScores: () => Promise<void>;
+  onAuthChange: (user: User | null, token?: string | null) => void;
+}
+
+type DrawerTab = 'library' | 'import' | 'admin';
+
+export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
+  open,
+  onClose,
+  user,
+  activeScoreId,
+  scores,
+  scope,
+  searchQuery,
+  onScopeChange,
+  onSearchChange,
+  onSelectScore,
+  onRefreshScores,
+  onAuthChange,
+}) => {
+  const [tab, setTab] = useState<DrawerTab>('library');
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Upload state
+  const [title, setTitle] = useState('');
+  const [composer, setComposer] = useState('');
+  const [tags, setTags] = useState('');
+  const [visibility, setVisibility] = useState<Visibility>('public');
+  const [pdfFile, setPdfFile] = useState<File | null>(null);
+  const [alignFile, setAlignFile] = useState<File | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [importMsg, setImportMsg] = useState<string | null>(null);
+
+  // Admin state
+  const [adminUsers, setAdminUsers] = useState<User[]>([]);
+  const [adminJobs, setAdminJobs] = useState<OMRJob[]>([]);
+
+  useEffect(() => {
+    if (open && tab === 'admin' && user?.role === 'admin') {
+      api.adminListUsers().then(setAdminUsers).catch(() => {});
+      api.adminListOmrJobs().then(setAdminJobs).catch(() => {});
+    }
+  }, [open, tab, user]);
+
+  if (!open) return null;
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    try {
+      const res =
+        authMode === 'login'
+          ? await api.login(username, password)
+          : await api.register(username, password, displayName);
+      onAuthChange(res.user, res.access_token);
+      setPassword('');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : '操作失败');
+    }
+  };
+
+  const handleUpload = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pdfFile || !title.trim()) {
+      setImportMsg('请填写曲名并选择 PDF 扫描乐谱');
+      return;
+    }
+    setUploading(true);
+    setImportMsg(null);
+    try {
+      const created = await api.uploadScore({
+        title: title.trim(),
+        composer: composer.trim(),
+        tags: tags.trim(),
+        key_signature: '',
+        difficulty: '',
+        visibility,
+        add_to_library: true,
+        pdf_file: pdfFile,
+        align_file: alignFile,
+      });
+      setTitle('');
+      setComposer('');
+      setTags('');
+      setPdfFile(null);
+      setAlignFile(null);
+      setImportMsg(`已导入《${created.title}》，后台识别任务已启动`);
+      await onRefreshScores();
+      onSelectScore(created);
+      setTab('library');
+    } catch (err) {
+      setImportMsg(err instanceof Error ? err.message : '上传失败');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const toggleLibrary = async (score: Score) => {
+    if (!user) return;
+    if (score.in_my_library) {
+      await api.removeFromLibrary(score.id);
+    } else {
+      await api.addToLibrary(score.id);
+    }
+    await onRefreshScores();
+  };
+
+  const handleDeleteScore = async (score: Score) => {
+    if (!window.confirm(`确定删除乐谱《${score.title}》吗？`)) return;
+    await api.deleteScore(score.id);
+    await onRefreshScores();
+  };
+
+  const handleRetryOmr = async (score: Score) => {
+    await api.retryOmr(score.id);
+    await onRefreshScores();
+  };
+
+  const toggleUserActive = async (u: User) => {
+    const updated = await api.adminUpdateUser(u.id, { is_active: !u.is_active });
+    setAdminUsers((prev) => prev.map((x) => (x.id === u.id ? updated : x)));
+  };
+
+  const statusBadge = (status: string) => {
+    switch (status) {
+      case 'ready':
+        return <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300">可跟弹</span>;
+      case 'processing':
+      case 'pending':
+        return <span className="text-[11px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300">识别中</span>;
+      case 'failed':
+        return <span className="text-[11px] px-2 py-0.5 rounded bg-rose-500/20 text-rose-300">识别失败</span>;
+      default:
+        return <span className="text-[11px] px-2 py-0.5 rounded bg-slate-700 text-slate-300">仅PDF</span>;
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-40 flex">
+      <div className="w-[380px] max-w-[90vw] h-full bg-slate-900 border-r border-slate-700/80 shadow-2xl flex flex-col">
+        {/* Header */}
+        <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800">
+          <div className="flex items-center gap-2">
+            <Music className="w-5 h-5 text-amber-400" />
+            <span className="font-semibold text-slate-100">Piano Studio</span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 rounded-lg text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Account bar */}
+        <div className="px-4 py-3 bg-slate-950/60 border-b border-slate-800">
+          {user ? (
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="text-sm font-medium text-slate-100">
+                  {user.display_name || user.username}
+                  {user.role === 'admin' && (
+                    <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
+                      管理员
+                    </span>
+                  )}
+                </p>
+                <p className="text-xs text-slate-400">@{user.username}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onAuthChange(null, null)}
+                className="flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                退出
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handleAuthSubmit} className="space-y-2">
+              <div className="flex items-center gap-2 text-xs mb-1">
+                <button
+                  type="button"
+                  onClick={() => setAuthMode('login')}
+                  className={authMode === 'login' ? 'text-amber-400 font-medium' : 'text-slate-400'}
+                >
+                  登录
+                </button>
+                <span className="text-slate-600">/</span>
+                <button
+                  type="button"
+                  onClick={() => setAuthMode('register')}
+                  className={authMode === 'register' ? 'text-amber-400 font-medium' : 'text-slate-400'}
+                >
+                  注册账号
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="用户名"
+                  className="px-2.5 py-1.5 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100 focus:outline-none focus:border-amber-400"
+                  required
+                />
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="密码"
+                  className="px-2.5 py-1.5 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100 focus:outline-none focus:border-amber-400"
+                  required
+                />
+              </div>
+              {authMode === 'register' && (
+                <input
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  placeholder="显示昵称（可选）"
+                  className="w-full px-2.5 py-1.5 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100 focus:outline-none focus:border-amber-400"
+                />
+              )}
+              {authError && <p className="text-xs text-rose-400">{authError}</p>}
+              <button
+                type="submit"
+                className="w-full py-1.5 text-sm font-medium rounded-lg bg-amber-500 text-slate-950 hover:bg-amber-400 transition-colors"
+              >
+                {authMode === 'login' ? '登录' : '创建账号并登录'}
+              </button>
+            </form>
+          )}
+        </div>
+
+        {/* Navigation Tabs */}
+        <div className="flex border-b border-slate-800 px-2 pt-2 gap-1">
+          <button
+            type="button"
+            onClick={() => setTab('library')}
+            className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded-t-lg ${
+              tab === 'library' ? 'bg-slate-800 text-amber-300' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <BookOpen className="w-4 h-4" />
+            曲库
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('import')}
+            className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded-t-lg ${
+              tab === 'import' ? 'bg-slate-800 text-amber-300' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Upload className="w-4 h-4" />
+            导入扫描谱
+          </button>
+          {user?.role === 'admin' && (
+            <button
+              type="button"
+              onClick={() => setTab('admin')}
+              className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded-t-lg ${
+                tab === 'admin' ? 'bg-slate-800 text-amber-300' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Shield className="w-4 h-4" />
+              管理
+            </button>
+          )}
+        </div>
+
+        {/* Tab Body */}
+        <div className="flex-1 overflow-y-auto p-4">
+          {tab === 'library' && (
+            <div className="space-y-3">
+              {/* Search */}
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  value={searchQuery}
+                  onChange={(e) => onSearchChange(e.target.value)}
+                  placeholder="搜索曲名、作曲家、标签..."
+                  className="w-full pl-9 pr-3 py-2 text-sm rounded-xl bg-slate-800 border border-slate-700 text-slate-100 focus:outline-none focus:border-amber-400"
+                />
+              </div>
+
+              {/* Scope switcher */}
+              <div className="flex gap-2">
+                {user && (
+                  <button
+                    type="button"
+                    onClick={() => onScopeChange('mine')}
+                    className={`flex-1 py-1.5 text-xs rounded-lg flex items-center justify-center gap-1 ${
+                      scope === 'mine' ? 'bg-amber-500 text-slate-950 font-medium' : 'bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    <Star className="w-3.5 h-3.5" />
+                    我的曲库
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onScopeChange('public')}
+                  className={`flex-1 py-1.5 text-xs rounded-lg flex items-center justify-center gap-1 ${
+                    scope === 'public' ? 'bg-amber-500 text-slate-950 font-medium' : 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  公共曲库
+                </button>
+              </div>
+
+              {/* List */}
+              <div className="space-y-2 pt-1">
+                {scores.length === 0 ? (
+                  <p className="text-center text-xs text-slate-500 py-8">暂无匹配的乐谱</p>
+                ) : (
+                  scores.map((score) => {
+                    const isActive = score.id === activeScoreId;
+                    const canManage = user && (user.role === 'admin' || score.uploaded_by === user.id);
+                    return (
+                      <div
+                        key={score.id}
+                        className={`p-3 rounded-xl border transition-colors ${
+                          isActive
+                            ? 'bg-slate-800 border-amber-400/70'
+                            : 'bg-slate-800/50 border-slate-700/60 hover:bg-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectScore(score);
+                              onClose();
+                            }}
+                            className="flex-1 text-left"
+                          >
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-sm font-medium text-slate-100">{score.title}</span>
+                              {statusBadge(score.omr_status)}
+                            </div>
+                            <p className="text-xs text-slate-400 mt-0.5">
+                              {score.composer || '未知作曲家'} · {score.page_count || 1} 页
+                            </p>
+                          </button>
+
+                          <div className="flex items-center gap-1">
+                            {user && (
+                              <button
+                                type="button"
+                                title={score.in_my_library ? '移出我的曲库' : '加入我的曲库'}
+                                onClick={() => toggleLibrary(score)}
+                                className={`p-1.5 rounded-lg ${
+                                  score.in_my_library
+                                    ? 'text-amber-400 hover:bg-slate-700'
+                                    : 'text-slate-500 hover:bg-slate-700 hover:text-amber-300'
+                                }`}
+                              >
+                                <Star className="w-4 h-4" fill={score.in_my_library ? 'currentColor' : 'none'} />
+                              </button>
+                            )}
+                            {canManage && (
+                              <>
+                                <button
+                                  type="button"
+                                  title="重试识别"
+                                  onClick={() => handleRetryOmr(score)}
+                                  className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-700 hover:text-slate-100"
+                                >
+                                  <RefreshCw className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title="删除乐谱"
+                                  onClick={() => handleDeleteScore(score)}
+                                  className="p-1.5 rounded-lg text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+
+          {tab === 'import' && (
+            <div className="space-y-4">
+              {!user ? (
+                <p className="text-sm text-slate-400">请先在上方登录后再上传扫描版乐谱。</p>
+              ) : (
+                <form onSubmit={handleUpload} className="space-y-3">
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">曲名 *</label>
+                    <input
+                      value={title}
+                      onChange={(e) => setTitle(e.target.value)}
+                      placeholder="例如：月光奏鸣曲 第一乐章"
+                      className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">作曲家</label>
+                    <input
+                      value={composer}
+                      onChange={(e) => setComposer(e.target.value)}
+                      placeholder="例如：贝多芬"
+                      className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">标签（逗号分隔）</label>
+                    <input
+                      value={tags}
+                      onChange={(e) => setTags(e.target.value)}
+                      placeholder="古典, 奏鸣曲, 练习曲"
+                      className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">可见范围</label>
+                    <select
+                      value={visibility}
+                      onChange={(e) => setVisibility(e.target.value as Visibility)}
+                      className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                    >
+                      <option value="public">公共曲库（其他账号可挑选入库）</option>
+                      <option value="private">仅自己可见</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">扫描版乐谱 PDF *</label>
+                    <input
+                      type="file"
+                      accept="application/pdf,.pdf"
+                      onChange={(e) => setPdfFile(e.target.files?.[0] || null)}
+                      className="w-full text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-700 file:text-slate-100"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">
+                      可选对齐轨（.mid / .musicxml / .json）
+                    </label>
+                    <input
+                      type="file"
+                      accept=".mid,.midi,.musicxml,.xml,.mxl,.json"
+                      onChange={(e) => setAlignFile(e.target.files?.[0] || null)}
+                      className="w-full text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-700 file:text-slate-100"
+                    />
+                  </div>
+                  {importMsg && <p className="text-xs text-amber-300">{importMsg}</p>}
+                  <button
+                    type="submit"
+                    disabled={uploading}
+                    className="w-full py-2.5 rounded-xl bg-amber-500 text-slate-950 font-medium text-sm hover:bg-amber-400 disabled:opacity-50"
+                  >
+                    {uploading ? '正在上传并排队识别...' : '上传并加入曲库'}
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
+
+          {tab === 'admin' && user?.role === 'admin' && (
+            <div className="space-y-5">
+              <div>
+                <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-300 uppercase mb-2">
+                  <Users className="w-4 h-4" />
+                  用户管理 ({adminUsers.length})
+                </h3>
+                <div className="space-y-2">
+                  {adminUsers.map((u) => (
+                    <div
+                      key={u.id}
+                      className="flex items-center justify-between p-2.5 rounded-lg bg-slate-800/60 border border-slate-700/60"
+                    >
+                      <div>
+                        <p className="text-sm text-slate-100">
+                          {u.display_name || u.username}
+                          <span className="ml-2 text-[10px] text-slate-400">{u.role}</span>
+                        </p>
+                        <p className="text-xs text-slate-500">@{u.username}</p>
+                      </div>
+                      {u.id !== user.id && (
+                        <button
+                          type="button"
+                          onClick={() => toggleUserActive(u)}
+                          className={`text-xs px-2 py-1 rounded ${
+                            u.is_active
+                              ? 'bg-rose-500/20 text-rose-300'
+                              : 'bg-emerald-500/20 text-emerald-300'
+                          }`}
+                        >
+                          {u.is_active ? '禁用' : '启用'}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <h3 className="text-xs font-semibold text-slate-300 uppercase mb-2">
+                  近期 OMR 任务 ({adminJobs.length})
+                </h3>
+                <div className="space-y-1.5">
+                  {adminJobs.slice(0, 12).map((job) => (
+                    <div
+                      key={job.id}
+                      className="flex items-center justify-between text-xs p-2 rounded bg-slate-800/40"
+                    >
+                      <span className="text-slate-300">
+                        乐谱 #{job.score_id} · {job.engine}
+                      </span>
+                      <span className="text-slate-400">
+                        {job.status} ({job.progress}%)
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Backdrop click to close */}
+      <div className="flex-1 bg-black/50 backdrop-blur-[1px]" onClick={onClose} />
+    </div>
+  );
+};

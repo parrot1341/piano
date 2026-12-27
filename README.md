@@ -1,58 +1,93 @@
 # Piano Studio
 
-面向 **iPad 传统钢琴练习** 的自托管单页 PWA 应用，无需 Apple 开发者账号，部署在 **x86_64 飞牛（fnOS）NAS + Tailscale** 上即可开箱使用。
+面向 **iPad 传统钢琴练习** 的自托管单页 PWA 应用，无需 Apple 开发者账号（避免每年 99 美元订阅与 7 天侧载重签），部署在 **x86_64 飞牛（fnOS）NAS + Tailscale** 上即可开箱使用。
+
+> 完整图文版盘点报告见：[docs/Piano_Studio_项目盘点与开发计划.docx](docs/Piano_Studio_项目盘点与开发计划.docx)
+
+---
 
 ## 目录结构
 
 ```text
 piano/
-├── frontend/              # React + TypeScript + Vite + PWA 单页演奏工作台
-│   └── src/
-│       ├── core/          # 纯逻辑核心层（无 DOM 依赖，便于未来迁移 SwiftUI/Capacitor）
-│       │   ├── scoreFollower.ts # 12 维 Chroma + Onset 折扣前向 Viterbi / Online DTW 跟弹引擎
-│       │   ├── pageTurner.ts    # 单页 / 半页预翻 / 横屏双页状态机
-│       │   └── types.ts         # 领域模型与 AlignmentPack / AlignmentEvent 契约
-│       ├── platform/      # 平台适配层（AudioWorklet 4x 降采样 FFT + Wake Lock）
-│       ├── api/           # REST API 客户端（对应后端 OpenAPI 契约）
-│       └── components/    # ScoreViewer、LibraryDrawer 与 AlignCalibratorModal
-├── backend/               # FastAPI + SQLite + JWT + 对齐特征包编译 & 异步 OMR 接口
-│   └── app/
-│       ├── align_builder.py # 纯 Python 标准库解析 .mid/.musicxml/.mxl/.json 并生成对齐包
-│       ├── models.py        # 用户、全局曲库、我的曲库、OMR 任务、演奏会话（预留打分）
-│       ├── omr_worker.py    # 后台特征包编译流水线（阶段 3 接入 Homr/Audiveris）
-│       └── main.py          # RESTful API 与 OpenAPI 文档 (/docs)
-├── docker-compose.yml     # 飞牛 x64 一键部署（8088 HTTP + 9443 Caddy 局域网 HTTPS）
-├── Caddyfile              # 局域网自签 HTTPS（含 default_sni 适配 iPad IP 访问）
-└── .env.example           # 环境变量模板
+├── frontend/                  # React + TypeScript + Vite + PWA 单页演奏工作台
+│   ├── src/
+│   │   ├── core/              # 纯逻辑核心层（零 DOM/React 依赖，便于迁移 SwiftUI/Capacitor）
+│   │   │   ├── scoreFollower.ts   # 12 维 Chroma + Onset 折扣前向 Viterbi / Online DTW 跟弹引擎
+│   │   │   ├── systemDetector.ts  # 大谱表自动检测 v2（水平投影 + 5 线峰值 + 纵线桥接 + 离群过滤）
+│   │   │   ├── visualProgress.ts  # L1/L2 进度与半页裁剪/双页跨度投影映射
+│   │   │   ├── pageTurner.ts      # 单页 / 半页预翻 / 横屏双页状态机
+│   │   │   └── types.ts           # 领域模型、AlignmentPack 与 CURRENT_LAYOUT_VERSION=2
+│   │   ├── platform/          # 平台适配层（AudioWorklet 4x 降采样 FFT + Wake Lock）
+│   │   ├── api/               # REST API 客户端（对应后端 OpenAPI 契约）
+│   │   └── components/        # ScoreViewer、LibraryDrawer 与 AlignCalibratorModal
+│   └── tests/                 # 核心算法 Node 单元测试（scoreFollower / systemDetector）
+├── backend/                   # FastAPI + SQLite + JWT + 对齐特征包编译 & 布局持久化
+│   ├── app/
+│   │   ├── align_builder.py   # 纯 Python 标准库解析 .mid/.musicxml/.mxl/.json 并生成对齐包
+│   │   ├── auth.py            # bcrypt + PyJWT 认证与管理员权限校验
+│   │   ├── models.py          # 用户、全局曲库、我的曲库、OMR 任务、演奏会话（预留打分）
+│   │   ├── schemas.py         # OpenAPI 请求/响应契约（含 layout_version）
+│   │   ├── omr_worker.py      # 后台特征包编译流水线（阶段 3 接入 Homr/Audiveris）
+│   │   └── main.py            # RESTful API 与文档 (/docs, /openapi.json)
+│   └── tests/                 # 后端单元测试（test_align_builder / test_layout_schema）
+├── docs/                      # 项目盘点与开发计划 Word 文档
+├── docker-compose.yml         # 飞牛 x64 一键部署（8088 HTTP + 9443 Caddy 局域网 HTTPS）
+├── Caddyfile                  # 局域网自签 HTTPS（含 default_sni 适配 iPad IP 访问）
+└── .env.example               # 环境变量模板
 ```
 
-## 已实现功能
+---
 
-### 阶段 1（已完成）
-- **单页整合工作台**：曲库搜索、账号登录/注册、扫描版 PDF 上传导入、管理员面板、全屏乐谱演奏全部整合在同一页面。
-- **账号与曲库管理**：默认自动初始化管理员账号（可通过 `.env` 自定义）；支持「公共曲库 / 私有乐谱」与一键加入/移出「我的曲库」，记录个人翻页偏好与上次停留页码。
-- **演奏与翻页**：基于 `pdfjs-dist` 渲染扫描版 PDF，支持**单页 / 半页预翻（推荐）/ 横屏双页**三种模式、左右边缘轻点手动翻页、Screen Wake Lock 防熄屏。
+## 已实现功能盘点（截至 `f25730f`）
 
-### 阶段 2（已完成）
+### 1. 阶段 1：单页整合工作台与账号曲库闭环
+- **单页工作台**：曲库搜索、账号登录/注册、扫描版 PDF 上传导入、管理员面板与全屏乐谱演奏全部整合在同一页面（左侧抽屉 + 底部悬浮控制条），练琴时不跳转路由。
+- **账号与权限**：原生 `bcrypt` + `PyJWT` 认证，首次启动自动创建管理员（可通过 `.env` 自定义）；支持 `admin` / `user` 角色与用户启停。
+- **曲库分层**：支持「公共曲库 / 私有乐谱」、关键词/标签搜索、一键加入/移出「我的曲库」，持久化个人翻页模式与上次停留页码。
+- **演奏视图与离线缓存**：基于 `pdfjs-dist` 渲染扫描版 PDF，支持**单页 / 半页预翻（推荐）/ 横屏双页**、左右边缘轻点翻页、Screen Wake Lock 防熄屏，以及 Workbox 自动缓存 PDF / `align-pack` / `layout`。
+
+### 2. 双 HTTPS 部署（适配 iPad Safari 安全上下文）
+- **Tailscale Serve（推荐，`8443` 端口）**：`https://<你的NAS名>.ts.net:8443`，免装证书，在家/外出均受 iPad 原生信任。
+- **Caddy 内网 HTTPS（`9443` 端口）**：`https://<你的PIANO_LAN_IP>:9443`，内置 `default_sni` 适配纯 IP 访问，iPad 信任一次 `root.crt` 后无需开启 Tailscale。
+- **原始 HTTP（`8088` 端口）**：保留用于调试/纯看谱（非安全上下文下浏览器禁用麦克风）。
+
+### 3. 阶段 2：传统钢琴实时跟弹与对齐特征包
 - **零新增依赖对齐特征包编译器**（`backend/app/align_builder.py`）：
-  - 支持标准 MIDI（Format 0/1/2、变速表、拍号表、**CC 64 延音踏板建模**）、MusicXML / 压缩 `.mxl`（多声部 `<backup>`/`<forward>`、和弦 `<chord/>`、延音线 `<tie>` 与 `<print new-page="yes"/>` 分页锚点）以及预置 `.json`。
-  - 自动生成 80 ms 帧率 12 维 **L2 归一化谐波 Chroma + 起音包络 + 页码锚点**，并兼容阶段 1 已有 SQLite 数据库（首次读取自动懒编译 `score_{id}.align.json`）。
+  - 仅依赖 Python 3.12 标准库，支持标准 **MIDI**（Format 0/1/2、变速表、拍号表、CC 64 延音踏板建模与 GM 鼓轨过滤）、**MusicXML / 压缩 `.mxl`**（多声部 `<backup>`/`<forward>`、和弦 `<chord/>`、延音线 `<tie>`、`<print new-page="yes"/>` 分页锚点）以及预置 **`.json`**。
+  - 生成 80 ms 帧率 12 维 **L2 归一化谐波 Chroma + 起音包络 + 页码锚点**，保存为 `score_{id}.align.json`（兼容旧 `piano.db`，首次读取自动懒编译）。
 - **实时音频 DSP**（`frontend/src/platform/audio.ts`）：
-  - 自包含 `AudioWorklet`：5 抽头抗混叠低通滤波 + 4x 降采样 + 2048 点 FFT（低音区半音分辨率更高）+ 慢速底噪估计 + CLP 对数压缩 + 半波整流 Spectral Flux 起音检测（自动兼容回退高分辨率 `AnalyserNode`）。
-- **传统钢琴跟弹对齐引擎**（`frontend/src/core/scoreFollower.ts`）：
-  - 因果窗口折扣前向 Viterbi / Online DTW，防反复主题跨页误跳，适配 0.35x 慢练至 2.5x 快弹；内置静音门限与**延音踏板衰减冻结保护**。
-  - **双页模式**按双页跨度计算进度，避免翻左页后提前翻页；无对齐轨时自动平滑回退到音量估算模式。
-- **工作台交互升级**：
-  - 顶部状态胶囊显示 `DTW 精准跟弹` / `音量估算`、当前小节 `M/Total`、置信度指示灯与延音保持状态。
-  - 底部控制条增加麦克风灵敏度切换（`标准 / 高灵 / 抗噪`）、`光标:开/关` 切换与**页码/行级小节锚点校准弹窗**。
-  - 曲库卡片支持一键**绑定/更新对齐轨**（无需重新上传 PDF）。
-- **谱面演奏进度可视化（L1 + L2）**：
-  - **L1 边缘进度轨**：乐谱右侧垂直进度条，标出 **68% 半页预翻刻度** 与 **92% 自动翻页刻度**，颜色随置信度与延音保持状态动态变化，半页模式下高亮当前焦点半页。
-  - **L2 大谱表行高亮与平滑光标**：基于纯 TS 像素水平投影与纵线桥接算法（`frontend/src/core/systemDetector.ts`）自动识别扫描谱每页的大谱表行坐标并持久化到 NAS（`GET/PUT /api/scores/{id}/layout`）；在谱面上叠加不遮挡音符的 `mix-blend-multiply` 高亮带、带 `M{小节}` 标签的平滑竖线游标与下一行入口预提示，并支持在 `页码校准` 弹窗内做行级小节微调。
+  - 自包含 `AudioWorklet`：5 抽头抗混叠低通滤波 + 4x 降采样 + 2048 点 FFT + 慢速底噪估计 + CLP 对数压缩 + 半波整流 Spectral Flux 起音检测，含高分辨率 `AnalyserNode`（`fftSize=16384`）自动回退。
+- **DTW 跟弹对齐引擎**（`frontend/src/core/scoreFollower.ts`）：
+  - 因果窗口折扣前向 Viterbi / Online DTW，防反复主题跨页误跳，适配 0.35x~2.5x 变速。
+  - 内置静音门限、**延音踏板衰减冻结保护**、局部失配恢复窗口、以及 **1/2 房子小幅跳过容错**（`4..40` 帧局部带惩罚跳转）。
+  - 双页模式按双页跨度计算进度，避免左页结束提前翻页；无对齐轨时自动回退至音量估算模式。
+- **工作台控制**：顶部胶囊显示 `DTW 精准跟弹` / `音量估算`、小节 `M/Total`、置信度指示灯与延音保持状态；底部支持灵敏度切换（`标准 / 高灵 / 抗噪`）；曲库卡片支持一键**绑定/更新对齐轨**。
 
-## 飞牛（fnOS x64）部署与更新
+### 4. L1 + L2 谱面演奏进度可视化
+- **L1 边缘进度轨**：乐谱右侧垂直进度条，标出 **68% 半页预翻刻度** 与 **92% 自动翻页刻度**，颜色随置信度与延音状态动态变化，半页模式下高亮焦点半页。
+- **L2 大谱表自动检测 v2**（`frontend/src/core/systemDetector.ts`）：800px 后台逐页扫描，使用水平投影 + **5 线周期性峰检查** + 纵线桥接 + 四分位左侧校验 + 离群高度过滤，彻底剔除居中标题、作曲家与底部版权边框；配合 `layout_version=2` 自动失效并刷新飞牛上的旧缓存。
+- **叠加层与校准**：`ResizeObserver` 紧贴 `<canvas>` 渲染 `mix-blend-multiply` 行高亮带、带 `M{小节}` 标签的平滑竖线游标与下一行入口预提示；底部支持一键 **`光标:开/关`**；`页码校准` 弹窗支持页级与**行级微调（K行）**并持久化至 NAS。
 
-首次部署：
+---
+
+## 核心 API 一览（契约见 `/docs` 与 `/openapi.json`）
+
+| 分组 | 接口 | 说明 |
+| :--- | :--- | :--- |
+| 系统 / 认证 | `GET /api/health`、`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me` | 健康检查、JWT 登录注册与会话校验 |
+| 曲库 / 文件 | `GET/POST /api/scores`、`GET/PATCH/DELETE /api/scores/{id}`、`GET /api/scores/{id}/pdf` | 搜索、上传扫描谱、元数据管理与 PDF 流式渲染 |
+| 对齐 / 校准 | `GET /api/scores/{id}/align-pack`、`POST /api/scores/{id}/align`、`PUT /api/scores/{id}/align-anchors` | 懒编译/读取特征包、绑定/更新对齐轨、页码锚点校准 |
+| 谱面布局 | `GET/PUT /api/scores/{id}/layout` | 读取/保存大谱表行坐标与行级小节微调（含 `layout_version=2`） |
+| 我的曲库 | `POST/DELETE/PATCH /api/library/{id}` | 收藏入库/移出、保存翻页模式与上次页码 |
+| OMR / 会话 | `POST /api/scores/{id}/omr/retry`、`GET /api/scores/{id}/omr/jobs`、`POST/GET /api/sessions` | 异步任务监控、预留给未来打分引擎的练习日志 |
+| 管理员 | `GET/PATCH /api/admin/users`、`GET /api/admin/omr-jobs` | 用户启停/改角色/重置密码与任务列表 |
+
+---
+
+## 飞牛（fnOS x64）部署与运维速查
+
+### 首次部署
 ```bash
 cp .env.example .env
 # 编辑 .env，务必修改 PIANO_SECRET_KEY、管理员密码与 PIANO_LAN_IP
@@ -60,24 +95,55 @@ docker compose up -d --build
 tailscale serve --bg --https=8443 http://127.0.0.1:8088
 ```
 
-两个 HTTPS 入口均可使用（均支持 iPad 麦克风与添加到主屏幕）：
-- **Tailscale（免装证书）**：`https://<你的NAS名>.ts.net:8443`
-- **纯局域网（信任 Caddy 根证书后）**：`https://<你的PIANO_LAN_IP>:9443`
+### 日常更新
+```bash
+cd /vol1/1000/docker/piano && git pull && docker compose up -d --build
+```
+- **若本地改过 `Caddyfile` 导致 pull 冲突**：`git checkout -- Caddyfile && git pull && docker compose up -d --build`
+- **若飞牛直连 GitHub 卡死**：
+  ```bash
+  curl -L https://github.com/parrot1341/piano/archive/refs/heads/main.tar.gz -o /tmp/p.tar.gz
+  tar -xzf /tmp/p.tar.gz -C /tmp
+  cp -r /tmp/piano-main/{backend,frontend,README.md} .
+  rm -rf /tmp/piano-main /tmp/p.tar.gz
+  docker compose up -d --build
+  ```
+- **导出 Caddy 根证书给 iPad**：`docker cp piano-caddy:/data/caddy/pki/authorities/local/root.crt ./caddy-root.crt`
 
-## 本地开发与测试
+---
+
+## 本地开发与测试基线
 
 ```bash
-# 后端编译与单元测试
+# 后端编译与单元测试（当前 5/5 通过）
 cd backend && python3 -m py_compile app/*.py && python3 -m unittest discover -s tests -v
 
-# 前端核心算法测试与生产构建
+# 前端核心算法测试（当前 scoreFollower 5/5 + systemDetector 3/3 通过）
 cd frontend && npm install
-./node_modules/.bin/esbuild tests/scoreFollower.test.ts --bundle --platform=node --format=esm --outfile=/tmp/scoreFollower.test.mjs
-node --test /tmp/scoreFollower.test.mjs
+./node_modules/.bin/esbuild tests/scoreFollower.test.ts --bundle --platform=node --format=esm --outfile=/tmp/scoreFollower.test.mjs && node --test /tmp/scoreFollower.test.mjs
+./node_modules/.bin/esbuild tests/systemDetector.test.ts --bundle --platform=node --format=esm --outfile=/tmp/systemDetector.test.mjs && node --test /tmp/systemDetector.test.mjs
+rm -f /tmp/scoreFollower.test.mjs /tmp/systemDetector.test.mjs
+
+# 前端生产构建（tsc -b && vite build + PWA）
 npm run build
 ```
 
-## 后续路线图
+---
 
-- **阶段 3**：在 `backend/app/omr_worker.py` 中接入容器化 OMR 引擎（**Homr / oemer / Audiveris**），自动从扫描版 PDF 生成 MusicXML 并直接喂给阶段 2 的 `build_alignment_pack`。
-- **阶段 4**：基于预留的 `AlignmentEvent` 与 `practice_sessions` 实现演奏打分；按需迁移原生 iPadOS 客户端。
+## 关键技术细节与避坑清单
+
+1. **iPad WebKit 安全上下文限制**：Safari 与 Brave 底层均为 WebKit，在 `http://` 或未受信任的自签证书下会直接把 `navigator.mediaDevices` 置为 `undefined`。Tailscale 必须访问 `*.ts.net:8443` 域名；Caddy `9443` 必须在 iPad「设置 → 通用 → 关于本机 → 证书信任设置」开启完全信任。
+2. **Caddy 纯 IP HTTPS 与 SNI**：浏览器访问纯 IP（如 `192.168.1.104:9443`）不发送 SNI，`Caddyfile` 必须保留 `default_sni`，否则报 `tlsv1 alert internal error`。
+3. **AudioContext 手势与节点拉取**：`AudioContext` 必须在用户点击手势内创建/恢复；`AudioWorkletNode` 需串联静音 `GainNode(0)` 到 `ctx.destination`，保证 WebKit 持续触发回调。
+4. **传统钢琴与反复记号**：踩延音踏板保持期间由衰减冻结保护防止游标漂移；不同来源 MIDI 对反复记号处理不一（例如 Mutopia《致爱丽丝》未展开反复、1/8 弱起小节计为 `M1`），验证纯跟弹精度建议优先使用无反复无弱起的 **BWV 846**。
+5. **无 Alembic 的 SQLite 兼容性**：对齐特征包与布局 JSON 独立存储于 `/data/uploads/align/`，升级无需手动迁移飞牛上的 `piano.db`；后续若修改行检测算法，同步递增 `CURRENT_LAYOUT_VERSION` 即可自动刷新旧缓存。
+6. **密钥与数据安全**：本仓库为 Public，`.env`、`data/`、`caddy_data/`、`caddy_config/` 已在 `.gitignore` 中忽略；部署后请及时修改默认密钥/密码并定期备份 `./data`。
+
+---
+
+## 后续开发计划（Roadmap）
+
+1. **P1 — 外部渠道下载并入库**：后端新增 `backend/app/importers/`（直链 URL 导入 + Mutopia 公有领域搜索一键配对拉取 PDF & MIDI），支持可选 `HTTP_PROXY`/`HTTPS_PROXY` 代理环境变量、URL 去重、魔数校验与 SSRF 防护；前端在「导入扫描谱」Tab 内新增「外部导入」子选项。
+2. **P2 — 阶段 3（OMR 扫描谱自动识别）**：在 x86_64 飞牛上以独立容器接入 **Homr / oemer / Audiveris**，升级 `omr_worker.py` 完成「扫描版 PDF → 纠偏去噪 → MusicXML → 复用 `build_alignment_pack`」。
+3. **P3 — 练琴体验与运维优化**：反复记号展开策略、行级边界可视化拖拽微调（解决紧凑排版末行紧贴底栏问题）、示范音频导入（Audio-to-Audio Chroma 模板）、可选 GitHub Actions 自动推送 x64 镜像至 GHCR。
+4. **P4 — 阶段 4（演奏打分与原生迁移）**：基于已预留的 `AlignmentEvent` 与 `practice_sessions` 实现独立 `ScoringEngine`；按需通过 **Capacitor** 套壳（替换为 `AVAudioEngine`）或基于 OpenAPI 契约重写原生 **SwiftUI** 客户端。

@@ -20,10 +20,15 @@ import {
   HardDrive,
   CloudDownload,
   FolderOpen,
+  FileArchive,
+  Files,
+  Layers,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { formatBytesHuman } from '../core/offlineLogic';
 import {
+  BatchAnalyzeResponse,
+  BatchDirectoryInfo,
   BookAnalyzeResponse,
   BookInboxFile,
   ExternalSearchItem,
@@ -62,10 +67,11 @@ interface LibraryDrawerProps {
   onCacheVisibleScores: () => Promise<void>;
   onRetryOnline: () => Promise<void>;
   onOpenBookSplitter: (analysis: BookAnalyzeResponse) => void;
+  onOpenBatchImport: (analysis: BatchAnalyzeResponse) => void;
 }
 
 type DrawerTab = 'library' | 'import' | 'admin';
-type ImportMode = 'local' | 'book' | 'mutopia' | 'url';
+type ImportMode = 'local' | 'batch' | 'book' | 'mutopia' | 'url';
 
 const MUTOPIA_QUICK_PICKS = ['Elise', 'BWV 846', 'Chopin', 'Moonlight'];
 
@@ -94,6 +100,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   onCacheVisibleScores,
   onRetryOnline,
   onOpenBookSplitter,
+  onOpenBatchImport,
 }) => {
   const [tab, setTab] = useState<DrawerTab>('library');
   const [importMode, setImportMode] = useState<ImportMode>('local');
@@ -114,6 +121,14 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const [alignFile, setAlignFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [importMsg, setImportMsg] = useState<string | null>(null);
+
+  // Batch import state
+  const [batchFiles, setBatchFiles] = useState<File[]>([]);
+  const [batchZipFile, setBatchZipFile] = useState<File | null>(null);
+  const [batchDirInfo, setBatchDirInfo] = useState<BatchDirectoryInfo | null>(null);
+  const [batchDirLoading, setBatchDirLoading] = useState(false);
+  const [batchBusy, setBatchBusy] = useState<string | null>(null);
+  const [batchMsg, setBatchMsg] = useState<{ text: string; isError?: boolean } | null>(null);
 
   // Songbook splitter state
   const [inboxFiles, setInboxFiles] = useState<BookInboxFile[]>([]);
@@ -159,6 +174,22 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
     }
   };
 
+  const loadBatchDirectory = async () => {
+    setBatchDirLoading(true);
+    setBatchMsg(null);
+    try {
+      const info = await api.getBatchDirectory();
+      setBatchDirInfo(info);
+    } catch (err) {
+      setBatchMsg({
+        text: err instanceof Error ? err.message : '读取 batch_import 目录失败',
+        isError: true,
+      });
+    } finally {
+      setBatchDirLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (open && tab === 'admin' && user?.role === 'admin' && !isOffline) {
       api.adminListUsers().then(setAdminUsers).catch(() => {});
@@ -170,7 +201,70 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
     if (open && tab === 'import' && importMode === 'book' && user && !isOffline) {
       void loadBookInbox();
     }
+    if (open && tab === 'import' && importMode === 'batch' && user && !isOffline) {
+      void loadBatchDirectory();
+    }
   }, [open, tab, importMode, user, isOffline]);
+
+  const handleAnalyzeBatchFiles = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (batchFiles.length === 0) {
+      setBatchMsg({ text: '请先选择至少一个 PDF 乐谱文件', isError: true });
+      return;
+    }
+    setBatchBusy('__files__');
+    setBatchMsg(null);
+    try {
+      const res = await api.analyzeBatchFiles(batchFiles);
+      setBatchFiles([]);
+      onOpenBatchImport(res);
+    } catch (err) {
+      setBatchMsg({
+        text: err instanceof Error ? err.message : '多文件批量识别失败',
+        isError: true,
+      });
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const handleAnalyzeBatchZip = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!batchZipFile) {
+      setBatchMsg({ text: '请先选择 .zip 压缩包', isError: true });
+      return;
+    }
+    setBatchBusy('__zip__');
+    setBatchMsg(null);
+    try {
+      const res = await api.analyzeBatchZip(batchZipFile);
+      setBatchZipFile(null);
+      onOpenBatchImport(res);
+    } catch (err) {
+      setBatchMsg({
+        text: err instanceof Error ? err.message : 'ZIP 上传识别失败',
+        isError: true,
+      });
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const handleAnalyzeBatchDir = async (payload: { subdir?: string; zip_filename?: string | null }, busyKey: string) => {
+    setBatchBusy(busyKey);
+    setBatchMsg(null);
+    try {
+      const res = await api.analyzeBatchDirectory(payload);
+      onOpenBatchImport(res);
+    } catch (err) {
+      setBatchMsg({
+        text: err instanceof Error ? err.message : '目录扫描识别失败',
+        isError: true,
+      });
+    } finally {
+      setBatchBusy(null);
+    }
+  };
 
   const handleAnalyzeInboxBook = async (filename: string) => {
     setBookAnalyzing(filename);
@@ -822,11 +916,12 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                 <p className="text-sm text-slate-400">请先在上方登录后再导入乐谱。</p>
               ) : (
                 <>
-                  {/* 4-mode import switcher */}
-                  <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-950/70 border border-slate-800">
+                  {/* 5-mode import switcher */}
+                  <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-950/70 border border-slate-800">
                     {(
                       [
-                        { key: 'local', label: '本地上传' },
+                        { key: 'local', label: '单曲上传' },
+                        { key: 'batch', label: '批量导入' },
                         { key: 'book', label: '曲集拆书' },
                         { key: 'mutopia', label: 'Mutopia 曲库' },
                         { key: 'url', label: '直链 URL' },
@@ -836,7 +931,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                         key={m.key}
                         type="button"
                         onClick={() => setImportMode(m.key)}
-                        className={`py-1.5 px-2 rounded-lg text-xs font-medium transition-colors ${
+                        className={`py-1.5 px-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
                           importMode === m.key
                             ? 'bg-amber-500 text-slate-950'
                             : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
@@ -846,6 +941,239 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                       </button>
                     ))}
                   </div>
+
+                  {importMode === 'batch' && (
+                    <div className="space-y-3">
+                      {/* Card 1: Multi-file upload */}
+                      <form
+                        onSubmit={handleAnalyzeBatchFiles}
+                        className="space-y-2.5 p-3 rounded-xl bg-slate-800/45 border border-slate-700/70"
+                      >
+                        <div className="flex items-center gap-1.5 text-xs font-medium text-slate-100">
+                          <Files className="w-3.5 h-3.5 text-amber-400" />
+                          <span>方式一：多文件批量上传</span>
+                        </div>
+                        <p className="text-[11px] text-slate-400 leading-relaxed">
+                          一次多选多个已拆分的 PDF；同名的 <code className="text-slate-300">.mid / .musicxml / .mxl / .json</code> 可一起选中自动配对。
+                        </p>
+                        <input
+                          type="file"
+                          multiple
+                          accept=".pdf,.mid,.midi,.musicxml,.xml,.mxl,.json"
+                          onChange={(e) => setBatchFiles(Array.from(e.target.files || []))}
+                          className="w-full text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-700 file:text-slate-100"
+                        />
+                        {batchFiles.length > 0 && (() => {
+                          const pdfCount = batchFiles.filter((f) => f.name.toLowerCase().endsWith('.pdf')).length;
+                          const alignCount = batchFiles.length - pdfCount;
+                          const totalBytes = batchFiles.reduce((acc, f) => acc + f.size, 0);
+                          return (
+                            <p className="text-[11px] text-amber-300">
+                              已选 {batchFiles.length} 个文件（PDF {pdfCount}，对齐轨 {alignCount}，共 {formatBytesHuman(totalBytes)}）
+                            </p>
+                          );
+                        })()}
+                        <button
+                          type="submit"
+                          disabled={batchBusy !== null || batchFiles.length === 0}
+                          className="w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-amber-500 text-slate-950 text-xs font-semibold hover:bg-amber-400 disabled:opacity-45"
+                        >
+                          {batchBusy === '__files__' ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              正在上传并识别...
+                            </>
+                          ) : (
+                            <>
+                              <Upload className="w-3.5 h-3.5" />
+                              上传并批量识别
+                            </>
+                          )}
+                        </button>
+                      </form>
+
+                      {/* Card 2: ZIP upload */}
+                      <form
+                        onSubmit={handleAnalyzeBatchZip}
+                        className="space-y-2.5 p-3 rounded-xl bg-slate-800/45 border border-slate-700/70"
+                      >
+                        <div className="flex items-center gap-1.5 text-xs font-medium text-slate-100">
+                          <FileArchive className="w-3.5 h-3.5 text-amber-400" />
+                          <span>方式二：ZIP 压缩包上传</span>
+                        </div>
+                        <p className="text-[11px] text-slate-400 leading-relaxed">
+                          支持中文文件名与多级子目录（自动转为标签），包内同目录同名 <code className="text-slate-300">.mid / .musicxml</code> 自动配对。上限 300 MB。
+                        </p>
+                        <input
+                          type="file"
+                          accept=".zip,application/zip"
+                          onChange={(e) => setBatchZipFile(e.target.files?.[0] || null)}
+                          className="w-full text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-700 file:text-slate-100"
+                        />
+                        {batchZipFile && (
+                          <p className="text-[11px] text-amber-300 truncate">
+                            已选：{batchZipFile.name}（{formatBytesHuman(batchZipFile.size)}）
+                          </p>
+                        )}
+                        <button
+                          type="submit"
+                          disabled={batchBusy !== null || !batchZipFile}
+                          className="w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-slate-700 text-slate-100 text-xs font-medium hover:bg-slate-600 disabled:opacity-45"
+                        >
+                          {batchBusy === '__zip__' ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                              正在解压并识别...
+                            </>
+                          ) : (
+                            <>
+                              <FileArchive className="w-3.5 h-3.5 text-amber-400" />
+                              上传 ZIP 并识别
+                            </>
+                          )}
+                        </button>
+                      </form>
+
+                      {/* Card 3: Server directory scan */}
+                      <div className="space-y-2.5 p-3 rounded-xl bg-slate-800/45 border border-slate-700/70">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-1.5 text-xs font-medium text-slate-100">
+                            <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
+                            <span>方式三：服务端目录扫描</span>
+                          </span>
+                          <button
+                            type="button"
+                            disabled={batchDirLoading}
+                            onClick={() => void loadBatchDirectory()}
+                            className="inline-flex items-center gap-1 text-[11px] text-amber-300 hover:text-amber-200 disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${batchDirLoading ? 'animate-spin' : ''}`} />
+                            刷新列表
+                          </button>
+                        </div>
+
+                        <p className="text-[11px] text-slate-400 leading-relaxed">
+                          大批量文件直接放入飞牛目录{' '}
+                          <code className="text-slate-200 break-all">
+                            {batchDirInfo?.display_path || '/vol1/1000/Docker/piano/data/batch_import/'}
+                          </code>
+                          （导入不会删除原文件）。
+                        </p>
+
+                        {batchDirLoading ? (
+                          <div className="flex items-center gap-2 py-2 text-xs text-slate-400">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                            正在扫描服务端目录...
+                          </div>
+                        ) : !batchDirInfo ||
+                          (batchDirInfo.total_pdf_count === 0 && batchDirInfo.zip_files.length === 0) ? (
+                          <div className="rounded-lg border border-dashed border-slate-700 bg-slate-950/40 px-3 py-2.5 text-[11px] text-slate-500">
+                            batch_import 目录暂无 PDF 或 ZIP 文件
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {batchDirInfo.total_pdf_count > 0 && (
+                              <button
+                                type="button"
+                                disabled={batchBusy !== null}
+                                onClick={() => void handleAnalyzeBatchDir({ subdir: '' }, '__dir_all__')}
+                                className="w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 text-xs font-medium hover:bg-emerald-500/30 disabled:opacity-45"
+                              >
+                                {batchBusy === '__dir_all__' ? (
+                                  <>
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    扫描识别中...
+                                  </>
+                                ) : (
+                                  <>
+                                    <Layers className="w-3.5 h-3.5" />
+                                    扫描全部目录（{batchDirInfo.total_pdf_count} 个 PDF
+                                    {batchDirInfo.total_align_count > 0
+                                      ? ` / ${batchDirInfo.total_align_count} 对齐轨`
+                                      : ''}
+                                    ）
+                                  </>
+                                )}
+                              </button>
+                            )}
+
+                            {batchDirInfo.subdirs.map((sub) => {
+                              const busyKey = `dir:${sub.rel_path}`;
+                              return (
+                                <div
+                                  key={sub.rel_path}
+                                  className="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-900/60 border border-slate-700/60"
+                                >
+                                  <div className="min-w-0">
+                                    <p className="text-xs text-slate-100 truncate font-medium">
+                                      📁 {sub.name}
+                                    </p>
+                                    <p className="text-[10px] text-slate-400">
+                                      {sub.pdf_count} PDF
+                                      {sub.align_count > 0 ? ` · ${sub.align_count} 对齐轨` : ''}
+                                      {' · '}
+                                      {formatBytesHuman(sub.total_bytes)}
+                                    </p>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={batchBusy !== null || sub.pdf_count === 0}
+                                    onClick={() =>
+                                      void handleAnalyzeBatchDir({ subdir: sub.rel_path }, busyKey)
+                                    }
+                                    className="px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 text-[11px] font-medium hover:bg-amber-400 disabled:opacity-40 shrink-0"
+                                  >
+                                    {batchBusy === busyKey ? '识别中' : '扫描此目录'}
+                                  </button>
+                                </div>
+                              );
+                            })}
+
+                            {batchDirInfo.zip_files.map((zf) => {
+                              const busyKey = `zip:${zf.filename}`;
+                              return (
+                                <div
+                                  key={zf.filename}
+                                  className="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-900/60 border border-slate-700/60"
+                                >
+                                  <div className="min-w-0">
+                                    <p className="text-xs text-slate-100 truncate font-medium">
+                                      📦 {zf.filename}
+                                    </p>
+                                    <p className="text-[10px] text-slate-400">
+                                      {formatBytesHuman(zf.size_bytes)}
+                                    </p>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={batchBusy !== null}
+                                    onClick={() =>
+                                      void handleAnalyzeBatchDir({ zip_filename: zf.filename }, busyKey)
+                                    }
+                                    className="px-2.5 py-1 rounded-lg bg-sky-500/20 border border-sky-500/40 text-sky-200 text-[11px] font-medium hover:bg-sky-500/30 disabled:opacity-40 shrink-0"
+                                  >
+                                    {batchBusy === busyKey ? '解压中' : '解压识别'}
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {batchMsg && (
+                        <p
+                          className={`text-xs rounded-lg px-2.5 py-2 border ${
+                            batchMsg.isError
+                              ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                              : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                          }`}
+                        >
+                          {batchMsg.text}
+                        </p>
+                      )}
+                    </div>
+                  )}
 
                   {importMode === 'book' && (
                     <div className="space-y-3">
@@ -867,7 +1195,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                         </div>
 
                         <p className="text-[11px] text-slate-500 leading-relaxed">
-                          大文件推荐直接放入飞牛目录 <code className="text-slate-300">/vol1/1000/docker/piano/data/inbox/</code>，无需浏览器上传。
+                          大文件推荐直接放入飞牛目录 <code className="text-slate-300">/vol1/1000/Docker/piano/data/inbox/</code>，无需浏览器上传。
                         </p>
 
                         {inboxLoading ? (

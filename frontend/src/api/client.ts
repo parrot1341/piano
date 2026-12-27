@@ -1,6 +1,10 @@
 import {
   AlignmentEvent,
   AlignmentPack,
+  BatchAnalyzeResponse,
+  BatchCommitItemPayload,
+  BatchCommitResponse,
+  BatchDirectoryInfo,
   BookAnalyzeResponse,
   BookCommitPiecePayload,
   BookCommitResponse,
@@ -443,6 +447,78 @@ export const api = {
 
   cancelBookSession: (sessionId: string) =>
     request<{ ok: boolean }>(`/api/books/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    }),
+
+  getBatchDirectory: () =>
+    request<BatchDirectoryInfo>('/api/batch/directory', { cache: 'no-store' }, { timeoutMs: 6000 }),
+
+  analyzeBatchFiles: (files: File[]) => {
+    const form = new FormData();
+    for (const f of files) {
+      form.append('files', f, f.name);
+    }
+    return request<BatchAnalyzeResponse>('/api/batch/analyze-files', {
+      method: 'POST',
+      body: form,
+    });
+  },
+
+  analyzeBatchZip: (zipFile: File) => {
+    const form = new FormData();
+    form.append('zip_file', zipFile);
+    return request<BatchAnalyzeResponse>('/api/batch/analyze-zip', {
+      method: 'POST',
+      body: form,
+    });
+  },
+
+  analyzeBatchDirectory: (payload: { subdir?: string; zip_filename?: string | null }) =>
+    request<BatchAnalyzeResponse>('/api/batch/analyze-directory', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  fetchBatchItemPagePdf: async (
+    sessionId: string,
+    itemId: string,
+    pageNum: number
+  ): Promise<ArrayBuffer> => {
+    const headers = buildAuthHeaders();
+    const res = await fetch(
+      `/api/batch/sessions/${encodeURIComponent(sessionId)}/items/${encodeURIComponent(itemId)}/page/${pageNum}/pdf`,
+      { headers }
+    );
+    if (!res.ok) {
+      let msg = `预览第 ${pageNum} 页失败 (${res.status})`;
+      try {
+        const data = await res.json();
+        if (data?.detail) msg = data.detail;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(msg, res.status, false);
+    }
+    return res.arrayBuffer();
+  },
+
+  commitBatchImport: (
+    sessionId: string,
+    payload: {
+      items: BatchCommitItemPayload[];
+      batch_tag: string;
+      default_composer: string;
+      visibility: Visibility;
+      add_to_library: boolean;
+    }
+  ) =>
+    request<BatchCommitResponse>(`/api/batch/sessions/${encodeURIComponent(sessionId)}/commit`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  cancelBatchSession: (sessionId: string) =>
+    request<{ ok: boolean }>(`/api/batch/sessions/${encodeURIComponent(sessionId)}`, {
       method: 'DELETE',
     }),
 };

@@ -8,6 +8,7 @@ I/O helpers so unit tests run cleanly without pypdf installed).
 from __future__ import annotations
 
 import io
+import math
 import re
 import statistics
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 KEY_SIG_RE = re.compile(r"(?:[升降#b♯♭]?[A-Ga-g]|[A-Ga-g][#b♯♭]?)\s*[大小]调")
+JIANPU_KEY_RE = re.compile(r"1\s*=\s*([#b♯♭]?[A-Ga-g]|[A-Ga-g][#b♯♭]?)")
 PURE_KEY_SIG_RE = re.compile(r"^(?:[升降#b♯♭]?[A-Ga-g]|[A-Ga-g][#b♯♭]?)\s*[大小]调$")
 SUB_PAGE_NUM_RE = re.compile(r"^(?:[2-9]|[12]\d)$")
 PIANO_WORD_RE = re.compile(r"\bPiano\b", flags=re.IGNORECASE)
@@ -92,11 +94,136 @@ class DetectedPiece:
 
 
 def extract_key_signature(text: str) -> str:
-    """Extract normalized key signature such as 'd小调', 'C大调', '降B大调'."""
-    match = KEY_SIG_RE.search(text or "")
-    if not match:
-        return ""
-    return re.sub(r"\s+", "", match.group(0))
+    """Extract normalized key signature such as 'd小调', 'C大调', '降B大调', or Jianpu '1=D'."""
+    raw = text or ""
+    match = KEY_SIG_RE.search(raw)
+    if match:
+        return re.sub(r"\s+", "", match.group(0))
+    jianpu = JIANPU_KEY_RE.search(raw)
+    if jianpu:
+        return f"1={jianpu.group(1)}"
+    return ""
+
+
+def _safe_decrypt_reader(reader: Any) -> None:
+    """Attempt empty-password decryption for owner-locked PDFs (no open password)."""
+    if getattr(reader, "is_encrypted", False):
+        try:
+            reader.decrypt("")
+        except Exception:
+            pass
+
+
+def transform_pdf_point(
+    cm: Any,
+    tm: Any,
+    font_size: float,
+    x0_box: float,
+    y0_box: float,
+    width: float,
+    height: float,
+) -> tuple[float, float, float]:
+    """Apply PDF CTM (cm) * text matrix (tm) and return (x_norm, y_top_norm, eff_font_size)."""
+    try:
+        cm_vals = [float(cm[i]) for i in range(6)] if cm and len(cm) >= 6 else [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        tm_vals = [float(tm[i]) for i in range(6)] if tm and len(tm) >= 6 else [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        tx, ty = tm_vals[4], tm_vals[5]
+        abs_x = cm_vals[0] * tx + cm_vals[2] * ty + cm_vals[4]
+        abs_y = cm_vals[1] * tx + cm_vals[3] * ty + cm_vals[5]
+
+        # Combined linear 2x2 matrix: cm * tm
+        a = cm_vals[0] * tm_vals[0] + cm_vals[2] * tm_vals[1]
+        b = cm_vals[1] * tm_vals[0] + cm_vals[3] * tm_vals[1]
+        c = cm_vals[0] * tm_vals[2] + cm_vals[2] * tm_vals[3]
+        d = cm_vals[1] * tm_vals[2] + cm_vals[3] * tm_vals[3]
+        scale = max(math.hypot(a, b), math.hypot(c, d), 1e-6)
+
+        safe_w = max(1.0, float(width))
+        safe_h = max(1.0, float(height))
+        x_norm = max(0.0, min(1.0, (abs_x - x0_box) / safe_w))
+        y_top_norm = max(0.0, min(1.0, 1.0 - (abs_y - y0_box) / safe_h))
+        eff_size = abs(float(font_size or 0.0)) * scale
+        return x_norm, y_top_norm, eff_size
+    except Exception:
+        return 0.5, 0.5, abs(float(font_size or 0.0))
+
+
+def _is_cjk_char(ch: str) -> bool:
+    return bool(ch and CJK_RE.match(ch))
+
+
+def merge_line_spans(spans: list[TextSpan]) -> list[TextSpan]:
+    """Cluster same-line spans and merge adjacent CJK/Latin fragments (e.g. char-by-char titles)."""
+    cleaned = [s for s in spans if s.text and s.text.strip()]
+    if len(cleaned) <= 1:
+        return cleaned
+
+    sorted_by_y = sorted(cleaned, key=lambda s: (s.y_top_norm, s.x_norm))
+    lines: list[list[TextSpan]] = []
+    for sp in sorted_by_y:
+        placed = False
+        for line in lines:
+            avg_y = sum(item.y_top_norm for item in line) / len(line)
+            if abs(sp.y_top_norm - avg_y) <= 0.012:
+                line.append(sp)
+                placed = True
+                break
+        if not placed:
+            lines.append([sp])
+
+    merged: list[TextSpan] = []
+    for line in lines:
+        line.sort(key=lambda s: s.x_norm)
+        acc_text = line[0].text.strip()
+        acc_x = line[0].x_norm
+        acc_y_sum = line[0].y_top_norm
+        acc_count = 1
+        acc_size = line[0].font_size
+        prev_x = line[0].x_norm
+
+        for sp in line[1:]:
+            frag = sp.text.strip()
+            if not frag:
+                continue
+            dx = sp.x_norm - prev_x
+            s1 = max(acc_size, 0.0)
+            s2 = max(sp.font_size, 0.0)
+            sizes_close = (s1 == 0.0 or s2 == 0.0) or (max(s1, s2) / max(min(s1, s2), 1e-6) <= 1.45)
+
+            if 0.0 <= dx <= 0.14 and sizes_close:
+                join_no_space = _is_cjk_char(acc_text[-1]) or _is_cjk_char(frag[0])
+                acc_text = f"{acc_text}{frag}" if join_no_space else f"{acc_text} {frag}"
+                acc_y_sum += sp.y_top_norm
+                acc_count += 1
+                acc_size = max(acc_size, sp.font_size)
+                prev_x = sp.x_norm
+            else:
+                merged.append(
+                    TextSpan(
+                        text=acc_text,
+                        x_norm=acc_x,
+                        y_top_norm=acc_y_sum / acc_count,
+                        font_size=acc_size,
+                    )
+                )
+                acc_text = frag
+                acc_x = sp.x_norm
+                acc_y_sum = sp.y_top_norm
+                acc_count = 1
+                acc_size = sp.font_size
+                prev_x = sp.x_norm
+
+        merged.append(
+            TextSpan(
+                text=acc_text,
+                x_norm=acc_x,
+                y_top_norm=acc_y_sum / acc_count,
+                font_size=acc_size,
+            )
+        )
+
+    merged.sort(key=lambda s: (s.y_top_norm, s.x_norm))
+    return merged
 
 
 def _is_blacklisted_title(text: str) -> bool:
@@ -225,10 +352,11 @@ def _has_top_left_sub_page_number(page: PageTextInfo) -> bool:
 def score_piece_start_page(page: PageTextInfo) -> tuple[float, str]:
     """Compute heuristic score indicating whether a page begins a new piano piece."""
     text = page.full_text or ""
+    compact_text = re.sub(r"\s+", "", text)
     score = 0.0
     reasons: list[str] = []
 
-    template_hits = sum(1 for m in TEMPLATE_HEADER_MARKERS if m in text)
+    template_hits = sum(1 for m in TEMPLATE_HEADER_MARKERS if m in compact_text)
     if template_hits > 0:
         score += min(5.0, template_hits * 2.0)
         reasons.append("教学模板曲头")
@@ -423,57 +551,98 @@ def extract_pdf_outlines(reader: Any) -> list[tuple[str, int]]:
     return results
 
 
+def _extract_single_page_text_and_spans(page: Any) -> tuple[str, list[TextSpan]]:
+    box = page.mediabox
+    width = max(1.0, float(box.width))
+    height = max(1.0, float(box.height))
+    x0_box = float(box.left)
+    y0_box = float(box.bottom)
+
+    raw_spans: list[TextSpan] = []
+
+    def visitor_body(text: str, cm: Any, tm: Any, _font_dict: Any, font_size: float) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        x_norm, y_top_norm, eff_size = transform_pdf_point(
+            cm, tm, font_size, x0_box, y0_box, width, height
+        )
+        raw_spans.append(TextSpan(text=clean, x_norm=x_norm, y_top_norm=y_top_norm, font_size=eff_size))
+
+    full_text = ""
+    try:
+        full_text = page.extract_text(visitor_text=visitor_body) or ""
+    except Exception:
+        try:
+            full_text = page.extract_text() or ""
+        except Exception:
+            full_text = ""
+
+    return full_text, merge_line_spans(raw_spans)
+
+
 def extract_page_infos_from_pdf(pdf_path: Path) -> tuple[list[PageTextInfo], list[tuple[str, int]]]:
-    """Extract per-page text, approximate coordinates/font sizes, and outlines via lazy pypdf."""
+    """Extract per-page text, transformed coordinates/font sizes, and outlines via lazy pypdf."""
     from pypdf import PdfReader
 
     reader = PdfReader(str(pdf_path))
+    _safe_decrypt_reader(reader)
     outlines = extract_pdf_outlines(reader)
     pages: list[PageTextInfo] = []
 
     for idx, page in enumerate(reader.pages):
-        box = page.mediabox
-        width = max(1.0, float(box.width))
-        height = max(1.0, float(box.height))
-        x0_box = float(box.left)
-        y0_box = float(box.bottom)
-
-        spans: list[TextSpan] = []
-
-        def visitor_body(text: str, cm: Any, tm: Any, _font_dict: Any, font_size: float) -> None:
-            clean = (text or "").strip()
-            if not clean:
-                return
-            try:
-                tx = float(tm[4]) if tm and len(tm) >= 6 else 0.0
-                ty = float(tm[5]) if tm and len(tm) >= 6 else 0.0
-                sx = float(tm[0]) if tm and len(tm) >= 4 else 1.0
-                sy = float(tm[3]) if tm and len(tm) >= 4 else 1.0
-                cx = float(cm[4]) if cm and len(cm) >= 6 else 0.0
-                cy = float(cm[5]) if cm and len(cm) >= 6 else 0.0
-                abs_x = tx + cx
-                abs_y = ty + cy
-                x_norm = max(0.0, min(1.0, (abs_x - x0_box) / width))
-                y_top_norm = max(0.0, min(1.0, 1.0 - (abs_y - y0_box) / height))
-                eff_size = abs(float(font_size or 0.0)) * max(abs(sy), abs(sx), 1.0)
-            except Exception:
-                x_norm = 0.5
-                y_top_norm = 0.5
-                eff_size = abs(float(font_size or 0.0))
-            spans.append(TextSpan(text=clean, x_norm=x_norm, y_top_norm=y_top_norm, font_size=eff_size))
-
-        full_text = ""
-        try:
-            full_text = page.extract_text(visitor_text=visitor_body) or ""
-        except Exception:
-            try:
-                full_text = page.extract_text() or ""
-            except Exception:
-                full_text = ""
-
-        pages.append(PageTextInfo(page_num=idx + 1, full_text=full_text, spans=spans))
+        full_text, merged_spans = _extract_single_page_text_and_spans(page)
+        pages.append(PageTextInfo(page_num=idx + 1, full_text=full_text, spans=merged_spans))
 
     return pages, outlines
+
+
+def inspect_single_pdf_first_page(pdf_path: Path) -> dict[str, Any]:
+    """Inspect a single-piece PDF's page count, metadata, and page-1 title/key via lazy pypdf."""
+    from pypdf import PdfReader
+
+    reader = PdfReader(str(pdf_path))
+    _safe_decrypt_reader(reader)
+    page_count = len(reader.pages)
+
+    meta_title = ""
+    meta_author = ""
+    meta = getattr(reader, "metadata", None)
+    if meta is not None:
+        raw_title = getattr(meta, "title", None)
+        if not raw_title and isinstance(meta, dict):
+            raw_title = meta.get("/Title")
+        raw_author = getattr(meta, "author", None)
+        if not raw_author and isinstance(meta, dict):
+            raw_author = meta.get("/Author")
+        meta_title = str(raw_title).strip() if raw_title else ""
+        meta_author = str(raw_author).strip() if raw_author else ""
+
+    if page_count <= 0:
+        return {
+            "page_count": 0,
+            "pdf_text_title": "",
+            "pdf_text_title_score": 0.0,
+            "pdf_meta_title": meta_title,
+            "pdf_meta_author": meta_author,
+            "key_signature": "",
+            "text_chars": 0,
+        }
+
+    full_text, merged_spans = _extract_single_page_text_and_spans(reader.pages[0])
+    page_info = PageTextInfo(page_num=1, full_text=full_text, spans=merged_spans)
+    title, title_score = extract_page_title(page_info)
+    key_sig = extract_key_signature(full_text)
+
+    return {
+        "page_count": page_count,
+        "pdf_text_title": title,
+        "pdf_text_title_score": title_score,
+        "pdf_meta_title": meta_title,
+        "pdf_meta_author": meta_author,
+        "key_signature": key_sig,
+        "text_chars": len(full_text.strip()),
+    }
 
 
 def analyze_pdf_book(pdf_path: Path) -> tuple[int, str, list[DetectedPiece]]:
@@ -488,6 +657,7 @@ def extract_single_page_pdf_bytes(pdf_path: Path, page_num: int) -> bytes:
     from pypdf import PdfReader, PdfWriter
 
     reader = PdfReader(str(pdf_path))
+    _safe_decrypt_reader(reader)
     total = len(reader.pages)
     if page_num < 1 or page_num > total:
         raise ValueError(f"页码超出范围（1..{total}）")

@@ -1,5 +1,6 @@
 import json
 import re
+import shutil
 import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
@@ -32,9 +33,25 @@ from .auth import (
     require_admin,
     verify_password,
 )
+from .batch_importer import (
+    ALIGN_EXTENSIONS,
+    BatchRawFile,
+    PairedBatchEntry,
+    extract_zip_to_dir,
+    has_pdf_magic,
+    is_ignored_entry,
+    list_server_batch_directory,
+    normalize_rel_path,
+    normalize_title_for_dedup,
+    pair_files_by_directory_and_stem,
+    parse_filename_metadata,
+    resolve_item_metadata,
+    scan_server_batch_dir,
+)
 from .book_splitter import (
     analyze_pdf_book,
     extract_single_page_pdf_bytes,
+    inspect_single_pdf_first_page,
     slice_pdf_to_file,
 )
 from .config import settings
@@ -60,6 +77,14 @@ from .omr_worker import run_omr_pipeline
 from .schemas import (
     AlignAnchorsUpdate,
     AlignmentPackOut,
+    BatchAnalyzeDirectoryRequest,
+    BatchAnalyzeResponse,
+    BatchCandidateItemOut,
+    BatchCommitFailedItemOut,
+    BatchCommitRequest,
+    BatchCommitResponse,
+    BatchDirectoryInfoOut,
+    BatchSubdirOut,
     BookAnalyzeInboxRequest,
     BookAnalyzeResponse,
     BookCommitRequest,
@@ -109,6 +134,8 @@ async def lifespan(_app: FastAPI):
     settings.align_dir.mkdir(parents=True, exist_ok=True)
     settings.inbox_dir.mkdir(parents=True, exist_ok=True)
     settings.book_sessions_dir.mkdir(parents=True, exist_ok=True)
+    settings.batch_import_dir.mkdir(parents=True, exist_ok=True)
+    settings.batch_sessions_dir.mkdir(parents=True, exist_ok=True)
     Base.metadata.create_all(bind=engine)
     _bootstrap_admin()
     yield
@@ -1428,6 +1455,657 @@ def cancel_book_session(
 ):
     session = _load_book_session(session_id, current_user)
     _delete_book_session(session_id, session)
+    return {"ok": True}
+
+
+# ---------- Batch Score Import & Recognition ----------
+
+def _cleanup_stale_batch_sessions(max_age_hours: int = 24) -> None:
+    sess_dir = settings.batch_sessions_dir
+    if not sess_dir.exists():
+        return
+    sess_resolved = sess_dir.resolve()
+    cutoff = datetime.now(timezone.utc).timestamp() - max_age_hours * 3600
+    for meta_path in sess_dir.glob("*.json"):
+        try:
+            if meta_path.stat().st_mtime >= cutoff:
+                continue
+            sid = meta_path.stem
+            if _BOOK_SESSION_ID_RE.match(sid):
+                work_dir = (sess_dir / sid).resolve()
+                if work_dir.parent == sess_resolved and work_dir.is_dir():
+                    shutil.rmtree(work_dir, ignore_errors=True)
+            meta_path.unlink(missing_ok=True)
+        except Exception:
+            continue
+
+
+def _save_batch_session(session_id: str, data: dict) -> None:
+    settings.batch_sessions_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = settings.batch_sessions_dir / f"{session_id}.json"
+    meta_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def _load_batch_session(session_id: str, current_user: User) -> dict:
+    if not _BOOK_SESSION_ID_RE.match(session_id or ""):
+        raise HTTPException(status_code=400, detail="无效的批量导入会话 ID")
+    meta_path = settings.batch_sessions_dir / f"{session_id}.json"
+    if not meta_path.exists():
+        raise HTTPException(status_code=404, detail="批量导入会话不存在或已过期，请重新扫描或上传")
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=500, detail="批量导入会话数据损坏") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=500, detail="批量导入会话格式无效")
+    if current_user.role != "admin" and data.get("user_id") != current_user.id:
+        raise HTTPException(status_code=403, detail="无权访问该批量导入会话")
+    return data
+
+
+def _delete_batch_session(session_id: str) -> None:
+    sess_dir = settings.batch_sessions_dir
+    if not sess_dir.exists():
+        return
+    sess_resolved = sess_dir.resolve()
+    meta_path = sess_dir / f"{session_id}.json"
+    meta_path.unlink(missing_ok=True)
+    if _BOOK_SESSION_ID_RE.match(session_id or ""):
+        work_dir = (sess_dir / session_id).resolve()
+        try:
+            if work_dir.parent == sess_resolved and work_dir.is_dir():
+                shutil.rmtree(work_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _build_batch_analysis(
+    *,
+    session_id: str,
+    source_type: str,
+    source_label: str,
+    suggested_batch_tag: str,
+    paired_entries: list[PairedBatchEntry],
+    skipped_files: list[str],
+    db: Session,
+    current_user: User,
+) -> BatchAnalyzeResponse:
+    visible_scores = db.query(Score).all()
+    existing_by_title: dict[str, list[Score]] = {}
+    for sc in visible_scores:
+        if not _can_view_score(sc, current_user):
+            continue
+        key = normalize_title_for_dedup(sc.title)
+        if key:
+            existing_by_title.setdefault(key, []).append(sc)
+
+    items: list[BatchCandidateItemOut] = []
+    session_items: dict[str, dict] = {}
+    paired_align_count = 0
+    duplicate_count = 0
+    clean_batch_tag = suggested_batch_tag.strip()
+
+    for entry in paired_entries:
+        try:
+            pdf_info = inspect_single_pdf_first_page(entry.pdf_path)
+        except Exception as exc:
+            skipped_files.append(f"PDF 解析失败，已跳过: {entry.rel_path} ({exc})")
+            continue
+
+        page_count = int(pdf_info.get("page_count") or 0)
+        if page_count <= 0:
+            skipped_files.append(f"空 PDF（0 页），已跳过: {entry.rel_path}")
+            continue
+
+        fname_meta = parse_filename_metadata(entry.rel_path)
+        resolved = resolve_item_metadata(fname_meta, pdf_info)
+
+        tags: list[str] = []
+        for ft in fname_meta.get("folder_tags", []):
+            if clean_batch_tag and ft == clean_batch_tag:
+                continue
+            if ft not in tags:
+                tags.append(ft)
+
+        title = resolved["title"]
+        dup_score_id: int | None = None
+        dup_reason = ""
+        include = True
+        norm_title = normalize_title_for_dedup(title)
+        matches = existing_by_title.get(norm_title, []) if norm_title else []
+        if matches:
+            exact_same_pages = next((m for m in matches if int(m.page_count or 0) == page_count), None)
+            chosen = exact_same_pages or matches[0]
+            dup_score_id = chosen.id
+            duplicate_count += 1
+            if exact_same_pages is not None:
+                dup_reason = f"同名且同页数（#{chosen.id}）"
+                include = False
+            else:
+                dup_reason = f"曲库存在同名曲目（#{chosen.id}，{chosen.page_count} 页）"
+
+        paired_align_name = Path(entry.align_rel_path).name if entry.align_rel_path else None
+        if entry.align_path is not None:
+            paired_align_count += 1
+
+        session_items[entry.item_id] = {
+            "item_id": entry.item_id,
+            "rel_path": entry.rel_path,
+            "pdf_path": str(entry.pdf_path),
+            "align_path": str(entry.align_path) if entry.align_path else None,
+            "align_rel_path": entry.align_rel_path,
+            "page_count": page_count,
+        }
+
+        items.append(
+            BatchCandidateItemOut(
+                item_id=entry.item_id,
+                rel_path=entry.rel_path,
+                title=title,
+                detected_pdf_title=resolved["detected_pdf_title"],
+                title_source=resolved["title_source"],
+                composer=resolved["composer"],
+                key_signature=resolved["key_signature"],
+                difficulty="",
+                tags=tags,
+                page_count=page_count,
+                pdf_size_bytes=entry.pdf_size_bytes,
+                paired_align_name=paired_align_name,
+                duplicate_score_id=dup_score_id,
+                duplicate_reason=dup_reason,
+                include=include,
+                recognition_note=resolved["recognition_note"],
+            )
+        )
+
+    if not items:
+        _delete_batch_session(session_id)
+        detail = "未发现可导入的有效 PDF 乐谱"
+        if skipped_files:
+            detail = f"{detail}（跳过 {len(skipped_files)} 项）"
+        raise HTTPException(status_code=400, detail=detail)
+
+    _save_batch_session(
+        session_id,
+        {
+            "session_id": session_id,
+            "user_id": current_user.id,
+            "source_type": source_type,
+            "source_label": source_label,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "items": session_items,
+        },
+    )
+
+    return BatchAnalyzeResponse(
+        session_id=session_id,
+        source_type=source_type,  # type: ignore[arg-type]
+        source_label=source_label,
+        suggested_batch_tag=clean_batch_tag[:80],
+        items=items,
+        skipped_files=skipped_files,
+        total_pdf_count=len(items),
+        paired_align_count=paired_align_count,
+        duplicate_count=duplicate_count,
+    )
+
+
+@app.get("/api/batch/directory", response_model=BatchDirectoryInfoOut, tags=["batch"])
+def get_batch_directory_info(
+    _current_user: User = Depends(get_current_user),
+):
+    info = list_server_batch_directory(settings.batch_import_dir)
+    return BatchDirectoryInfoOut(
+        display_path="/vol1/1000/Docker/piano/data/batch_import/",
+        total_pdf_count=info["total_pdf_count"],
+        total_align_count=info["total_align_count"],
+        root_pdf_count=info["root_pdf_count"],
+        root_align_count=info["root_align_count"],
+        subdirs=[BatchSubdirOut(**d) for d in info["subdirs"]],
+        zip_files=[BookInboxFileOut(**z) for z in info["zip_files"]],
+    )
+
+
+@app.post("/api/batch/analyze-files", response_model=BatchAnalyzeResponse, tags=["batch"])
+async def analyze_batch_files(
+    files: list[UploadFile] = File(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _cleanup_stale_batch_sessions()
+    if not files:
+        raise HTTPException(status_code=400, detail="请至少选择一个 PDF 文件")
+
+    session_id = uuid.uuid4().hex
+    work_dir = settings.batch_sessions_dir / session_id / "files"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_entries: list[BatchRawFile] = []
+    skipped: list[str] = []
+    total_written = 0
+    file_counter = 0
+    chunk_size = 1024 * 1024
+
+    try:
+        for upload in files:
+            orig_name = normalize_rel_path(upload.filename or "")
+            if is_ignored_entry(orig_name):
+                continue
+
+            ext = Path(orig_name).suffix.lower()
+            if ext == ".pdf":
+                kind = "pdf"
+            elif ext in ALIGN_EXTENSIONS:
+                kind = "align"
+            else:
+                skipped.append(f"不支持的文件格式，已跳过: {orig_name}")
+                continue
+
+            if file_counter >= settings.max_batch_files:
+                skipped.append(f"已达到单批上限 {settings.max_batch_files} 个文件，后续文件已跳过")
+                break
+
+            file_counter += 1
+            dest_path = work_dir / f"{file_counter:04d}{ext}"
+            written = 0
+            with dest_path.open("wb") as out_fh:
+                while True:
+                    chunk = await upload.read(chunk_size)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    total_written += len(chunk)
+                    if total_written > settings.max_batch_upload_bytes:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"批量上传总体积超过限制（最大 {settings.max_batch_upload_bytes // (1024 * 1024)} MB）",
+                        )
+                    out_fh.write(chunk)
+
+            if kind == "pdf" and (written == 0 or not has_pdf_magic(dest_path)):
+                dest_path.unlink(missing_ok=True)
+                skipped.append(f"无效 PDF 文件头，已跳过: {orig_name}")
+                continue
+
+            raw_entries.append(
+                BatchRawFile(
+                    rel_path=orig_name,
+                    file_path=dest_path,
+                    size_bytes=written,
+                    kind=kind,
+                )
+            )
+    except HTTPException:
+        _delete_batch_session(session_id)
+        raise
+    except Exception as exc:
+        _delete_batch_session(session_id)
+        raise HTTPException(status_code=500, detail=f"接收批量文件失败：{exc}") from exc
+
+    paired, pair_skipped = pair_files_by_directory_and_stem(raw_entries)
+    skipped.extend(pair_skipped)
+    return _build_batch_analysis(
+        session_id=session_id,
+        source_type="files",
+        source_label=f"多文件上传（共 {len(files)} 项）",
+        suggested_batch_tag="",
+        paired_entries=paired,
+        skipped_files=skipped,
+        db=db,
+        current_user=current_user,
+    )
+
+
+@app.post("/api/batch/analyze-zip", response_model=BatchAnalyzeResponse, tags=["batch"])
+async def analyze_batch_zip(
+    zip_file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _cleanup_stale_batch_sessions()
+    if not zip_file.filename or not zip_file.filename.lower().endswith(".zip"):
+        raise HTTPException(status_code=400, detail="请上传 .zip 格式的压缩包")
+
+    session_id = uuid.uuid4().hex
+    sess_subdir = settings.batch_sessions_dir / session_id
+    sess_subdir.mkdir(parents=True, exist_ok=True)
+    temp_zip = sess_subdir / "upload.zip"
+    extracted_dir = sess_subdir / "extracted"
+    total_written = 0
+    chunk_size = 1024 * 1024
+
+    try:
+        with temp_zip.open("wb") as out_fh:
+            while True:
+                chunk = await zip_file.read(chunk_size)
+                if not chunk:
+                    break
+                total_written += len(chunk)
+                if total_written > settings.max_batch_upload_bytes:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"ZIP 压缩包超过体积限制（最大 {settings.max_batch_upload_bytes // (1024 * 1024)} MB）",
+                    )
+                out_fh.write(chunk)
+
+        if total_written == 0:
+            raise HTTPException(status_code=400, detail="上传的 ZIP 文件为空")
+
+        try:
+            raw_entries, skipped = extract_zip_to_dir(
+                temp_zip,
+                extracted_dir,
+                max_total_bytes=settings.max_batch_uncompressed_bytes,
+                max_files=settings.max_batch_files,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except HTTPException:
+        _delete_batch_session(session_id)
+        raise
+    except Exception as exc:
+        _delete_batch_session(session_id)
+        raise HTTPException(status_code=500, detail=f"解压 ZIP 失败：{exc}") from exc
+    finally:
+        temp_zip.unlink(missing_ok=True)
+
+    paired, pair_skipped = pair_files_by_directory_and_stem(raw_entries)
+    skipped.extend(pair_skipped)
+    zip_display_name = Path(zip_file.filename).name
+    suggested_tag = Path(zip_display_name).stem.strip()[:80]
+    return _build_batch_analysis(
+        session_id=session_id,
+        source_type="zip",
+        source_label=f"ZIP：{zip_display_name}",
+        suggested_batch_tag=suggested_tag,
+        paired_entries=paired,
+        skipped_files=skipped,
+        db=db,
+        current_user=current_user,
+    )
+
+
+@app.post("/api/batch/analyze-directory", response_model=BatchAnalyzeResponse, tags=["batch"])
+def analyze_batch_directory(
+    payload: BatchAnalyzeDirectoryRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _cleanup_stale_batch_sessions()
+    session_id = uuid.uuid4().hex
+    zip_name = (payload.zip_filename or "").strip()
+
+    if zip_name:
+        if (
+            Path(zip_name).name != zip_name
+            or ".." in zip_name
+            or not zip_name.lower().endswith(".zip")
+        ):
+            raise HTTPException(status_code=400, detail="无效的 ZIP 文件名")
+        root_resolved = settings.batch_import_dir.resolve()
+        zip_path = (settings.batch_import_dir / zip_name).resolve()
+        if zip_path.parent != root_resolved or not zip_path.is_file():
+            raise HTTPException(status_code=404, detail="batch_import 目录中未找到该 ZIP 文件")
+
+        extracted_dir = settings.batch_sessions_dir / session_id / "extracted"
+        try:
+            raw_entries, skipped = extract_zip_to_dir(
+                zip_path,
+                extracted_dir,
+                max_total_bytes=settings.max_batch_uncompressed_bytes,
+                max_files=settings.max_batch_files,
+            )
+        except ValueError as exc:
+            _delete_batch_session(session_id)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            _delete_batch_session(session_id)
+            raise HTTPException(status_code=500, detail=f"解压服务端 ZIP 失败：{exc}") from exc
+
+        paired, pair_skipped = pair_files_by_directory_and_stem(raw_entries)
+        skipped.extend(pair_skipped)
+        return _build_batch_analysis(
+            session_id=session_id,
+            source_type="directory_zip",
+            source_label=f"服务端 ZIP：{zip_name}",
+            suggested_batch_tag=Path(zip_name).stem.strip()[:80],
+            paired_entries=paired,
+            skipped_files=skipped,
+            db=db,
+            current_user=current_user,
+        )
+
+    subdir = normalize_rel_path(payload.subdir or "")
+    try:
+        raw_entries, skipped = scan_server_batch_dir(
+            settings.batch_import_dir,
+            subdir=subdir,
+            max_files=settings.max_batch_files,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    paired, pair_skipped = pair_files_by_directory_and_stem(raw_entries)
+    skipped.extend(pair_skipped)
+    source_label = f"服务端目录：{subdir}" if subdir else "服务端目录：batch_import（全部）"
+    suggested_tag = Path(subdir).name.strip()[:80] if subdir else ""
+    return _build_batch_analysis(
+        session_id=session_id,
+        source_type="directory",
+        source_label=source_label,
+        suggested_batch_tag=suggested_tag,
+        paired_entries=paired,
+        skipped_files=skipped,
+        db=db,
+        current_user=current_user,
+    )
+
+
+@app.get("/api/batch/sessions/{session_id}/items/{item_id}/page/{page_num}/pdf", tags=["batch"])
+def preview_batch_session_item_page(
+    session_id: str,
+    item_id: str,
+    page_num: int,
+    current_user: User = Depends(get_current_user),
+):
+    session = _load_batch_session(session_id, current_user)
+    items_map = session.get("items") or {}
+    entry = items_map.get(item_id)
+    if not isinstance(entry, dict):
+        raise HTTPException(status_code=404, detail="批量会话中未找到该条目")
+    src = Path(str(entry.get("pdf_path") or ""))
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="源 PDF 文件已不存在")
+    try:
+        pdf_bytes = extract_single_page_pdf_bytes(src, page_num)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@app.post(
+    "/api/batch/sessions/{session_id}/commit",
+    response_model=BatchCommitResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["batch"],
+)
+def commit_batch_import(
+    session_id: str,
+    payload: BatchCommitRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    session = _load_batch_session(session_id, current_user)
+    items_map = session.get("items") or {}
+
+    settings.pdf_dir.mkdir(parents=True, exist_ok=True)
+    settings.align_dir.mkdir(parents=True, exist_ok=True)
+
+    batch_tag = payload.batch_tag.strip()
+    default_composer = payload.default_composer.strip()
+    created_scores_out: list[ScoreOut] = []
+    failed_items: list[BatchCommitFailedItemOut] = []
+    align_ready_count = 0
+
+    for item in payload.items:
+        entry = items_map.get(item.item_id)
+        if not isinstance(entry, dict):
+            failed_items.append(
+                BatchCommitFailedItemOut(
+                    item_id=item.item_id,
+                    title=item.title,
+                    error="会话中未找到对应文件",
+                )
+            )
+            continue
+
+        src_pdf = Path(str(entry.get("pdf_path") or ""))
+        if not src_pdf.exists():
+            failed_items.append(
+                BatchCommitFailedItemOut(
+                    item_id=item.item_id,
+                    title=item.title,
+                    error="源 PDF 文件已丢失",
+                )
+            )
+            continue
+
+        out_pdf: Path | None = None
+        out_align: Path | None = None
+        out_pack: Path | None = None
+
+        try:
+            page_count = max(1, int(entry.get("page_count") or 1))
+            pdf_name = f"{uuid.uuid4().hex}.pdf"
+            out_pdf = settings.pdf_dir / pdf_name
+            shutil.copyfile(src_pdf, out_pdf)
+
+            merged_tags: list[str] = []
+            if batch_tag:
+                merged_tags.append(batch_tag)
+            for t in _split_tags(_join_tags(item.tags)):
+                if t not in merged_tags:
+                    merged_tags.append(t)
+
+            align_name: str | None = None
+            omr_status = "manual_only"
+            omr_message = "批量导入已就绪（可绑定对齐轨或待 P2 OMR 识别）"
+            job_engine = "batch-import-v1"
+            built_pack: dict | None = None
+
+            src_align_str = entry.get("align_path")
+            if src_align_str:
+                src_align = Path(str(src_align_str))
+                if src_align.exists():
+                    align_ext = src_align.suffix.lower() or ".mid"
+                    candidate_align_name = f"{uuid.uuid4().hex}{align_ext}"
+                    out_align = settings.align_dir / candidate_align_name
+                    shutil.copyfile(src_align, out_align)
+                    try:
+                        built_pack = build_alignment_pack(
+                            source_path=out_align,
+                            score_id=0,
+                            page_count=page_count,
+                        )
+                        align_name = candidate_align_name
+                    except Exception as align_exc:
+                        out_align.unlink(missing_ok=True)
+                        out_align = None
+                        omr_message = f"PDF 已导入，但自动配对对齐轨编译失败：{align_exc}"
+
+            score = Score(
+                title=item.title.strip()[:200],
+                composer=(item.composer.strip() or default_composer)[:160],
+                tags=_join_tags(merged_tags),
+                key_signature=item.key_signature.strip()[:32],
+                difficulty=item.difficulty.strip()[:32],
+                page_count=page_count,
+                pdf_filename=pdf_name,
+                align_filename=align_name,
+                omr_status=omr_status,
+                omr_message=omr_message,
+                visibility=payload.visibility,
+                uploaded_by=current_user.id,
+            )
+            db.add(score)
+            db.flush()
+
+            if built_pack is not None:
+                built_pack["score_id"] = score.id
+                out_pack = _align_pack_path(score.id)
+                out_pack.write_text(json.dumps(built_pack, ensure_ascii=False), encoding="utf-8")
+                score.omr_status = "ready"
+                score.omr_message = f"批量导入并已生成对齐特征包（共 {built_pack['total_measures']} 小节）"
+                job_engine = "align-v2"
+                align_ready_count += 1
+
+            lib_entry: UserLibrary | None = None
+            if payload.add_to_library:
+                lib_entry = UserLibrary(user_id=current_user.id, score_id=score.id)
+                db.add(lib_entry)
+
+            job = OMRJob(
+                score_id=score.id,
+                status="ready",
+                progress=100,
+                engine=job_engine,
+            )
+            db.add(job)
+            db.commit()
+            db.refresh(score)
+            if lib_entry is not None:
+                db.refresh(lib_entry)
+            created_scores_out.append(_serialize_score(score, lib_entry))
+        except Exception as exc:
+            db.rollback()
+            if out_pdf is not None:
+                out_pdf.unlink(missing_ok=True)
+            if out_align is not None:
+                out_align.unlink(missing_ok=True)
+            if out_pack is not None:
+                out_pack.unlink(missing_ok=True)
+            failed_items.append(
+                BatchCommitFailedItemOut(
+                    item_id=item.item_id,
+                    title=item.title,
+                    error=str(exc),
+                )
+            )
+
+    _delete_batch_session(session_id)
+
+    if not created_scores_out:
+        first_err = failed_items[0].error if failed_items else "无有效曲目"
+        raise HTTPException(status_code=500, detail=f"批量入库全部失败：{first_err}")
+
+    msg = f"批量入库完成：成功 {len(created_scores_out)} 首"
+    if align_ready_count > 0:
+        msg += f"（其中 {align_ready_count} 首已自动绑定对齐轨）"
+    if failed_items:
+        msg += f"，失败 {len(failed_items)} 首"
+
+    return BatchCommitResponse(
+        created_count=len(created_scores_out),
+        align_ready_count=align_ready_count,
+        failed_items=failed_items,
+        scores=created_scores_out,
+        message=msg,
+    )
+
+
+@app.delete("/api/batch/sessions/{session_id}", tags=["batch"])
+def cancel_batch_session(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    _load_batch_session(session_id, current_user)
+    _delete_batch_session(session_id)
     return {"ok": True}
 
 

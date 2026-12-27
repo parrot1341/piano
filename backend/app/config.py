@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     max_pdf_bytes: int = 50 * 1024 * 1024
     max_align_bytes: int = 10 * 1024 * 1024
     max_book_pdf_bytes: int = 300 * 1024 * 1024
+    max_batch_upload_bytes: int = 300 * 1024 * 1024
+    max_batch_uncompressed_bytes: int = 500 * 1024 * 1024
+    max_batch_files: int = 300
 
     model_config = SettingsConfigDict(env_prefix="PIANO_", env_file=".env", extra="ignore")
 
@@ -51,6 +54,14 @@ class Settings(BaseSettings):
     @property
     def book_sessions_dir(self) -> Path:
         return self.data_dir / "book_sessions"
+
+    @property
+    def batch_import_dir(self) -> Path:
+        return self.data_dir / "batch_import"
+
+    @property
+    def batch_sessions_dir(self) -> Path:
+        return self.data_dir / "batch_sessions"
 
 
 settings = Settings()

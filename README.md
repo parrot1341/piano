@@ -18,26 +18,27 @@ piano/
 │   │   │   ├── visualProgress.ts  # L1/L2 进度、双谱行高联动扩展、智能半页切分与投影映射
 │   │   │   ├── pageTurner.ts      # 单页 / 半页预翻（动态切分比例）/ 横屏双页状态机
 │   │   │   ├── offlineLogic.ts    # 离线缓存 URL 解析、曲库快照合并/检索与同步队列合并逻辑
-│   │   │   └── types.ts           # 领域模型、OverlayMode、曲集拆书类型与 CURRENT_LAYOUT_VERSION=2
+│   │   │   └── types.ts           # 领域模型、OverlayMode、曲集拆书与批量导入类型、CURRENT_LAYOUT_VERSION=2
 │   │   ├── platform/          # 平台适配层（AudioWorklet 4x 降采样 FFT、Wake Lock、CacheStorage 与离线存储）
 │   │   │   ├── audio.ts           # 实时音频特征采集（AudioWorklet + AnalyserNode 回退）
 │   │   │   ├── offlineCache.ts    # CacheStorage 离线缓存管理与持久化存储申请
 │   │   │   ├── offlineStore.ts    # localStorage 用户/曲库快照与离线补传队列
 │   │   │   └── wakeLock.ts        # Screen Wake Lock 防熄屏
 │   │   ├── api/               # REST API 客户端（含离线回退与 ApiError，对应后端 OpenAPI 契约）
-│   │   └── components/        # ScoreViewer、LibraryDrawer、AlignCalibratorModal 与 BookSplitterModal
+│   │   └── components/        # ScoreViewer、LibraryDrawer、AlignCalibratorModal、BookSplitterModal 与 BatchImportModal
 │   └── tests/                 # 核心算法 Node 单元测试（scoreFollower / systemDetector / offlineLogic）
 ├── backend/                   # FastAPI + SQLite + JWT + 对齐特征包编译 & 布局持久化
 │   ├── app/
 │   │   ├── align_builder.py   # 纯 Python 标准库解析 .mid/.zip(多乐章)/.musicxml/.mxl/.json 并生成对齐包
 │   │   ├── book_splitter.py   # 大型 PDF 曲集分析与拆书（书签/文本层版式启发式 + 懒加载 pypdf 切分）
+│   │   ├── batch_importer.py  # 批量曲谱导入与识别（多文件/ZIP 中文解压/服务端目录扫描 + 同名对齐轨配对）
 │   │   ├── importers/         # 外部曲谱导入（SSRF 防护 HTTP 客户端、Mutopia 搜索解析、JSON 去重注册表）
 │   │   ├── auth.py            # bcrypt + PyJWT 认证与管理员权限校验
 │   │   ├── models.py          # 用户、全局曲库、我的曲库、OMR 任务、演奏会话（预留打分）
-│   │   ├── schemas.py         # OpenAPI 请求/响应契约（含 layout_version、外部导入与曲集拆书模型）
+│   │   ├── schemas.py         # OpenAPI 请求/响应契约（含 layout_version、外部导入、曲集拆书与批量导入模型）
 │   │   ├── omr_worker.py      # 后台特征包编译流水线（阶段 3 接入 Homr/Audiveris）
 │   │   └── main.py            # RESTful API 与文档 (/docs, /openapi.json)
-│   └── tests/                 # 后端单元测试（test_align_builder / test_layout_schema / test_external_importers / test_book_splitter）
+│   └── tests/                 # 后端单元测试（test_align_builder / test_layout_schema / test_external_importers / test_book_splitter / test_batch_importer）
 ├── docs/                      # 项目盘点与开发计划 Word 文档
 ├── docker-compose.yml         # 飞牛 x64 一键部署（8088 HTTP + 9443 Caddy 局域网 HTTPS + 可选代理透传）
 ├── Caddyfile                  # 局域网自签 HTTPS（含 default_sni 适配 iPad IP 访问）
@@ -46,7 +47,7 @@ piano/
 
 ---
 
-## 已实现功能盘点（截至 Step 1 曲集拆书 & 双谱联动完成）
+## 已实现功能盘点（截至批量导入 & 识别完成）
 
 ### 1. 阶段 1：单页整合工作台与账号曲库闭环
 - **单页工作台**：曲库搜索、账号登录/注册、扫描版 PDF 上传导入、管理员面板与全屏乐谱演奏全部整合在同一页面（左侧抽屉 + 底部悬浮控制条），练琴时不跳转路由。
@@ -91,11 +92,19 @@ piano/
 
 ### 7. 大型 PDF 曲集自动拆书 + 双谱联动游标 & 智能半页切分
 - **零新增依赖与向后兼容**：复用已有 `pypdf`（在 I/O 函数内懒加载），无需新增 PyPI/npm 依赖或修改 `piano.db` 表结构；临时拆书会话存放在 `/data/book_sessions/`，不会删除 `/data/inbox/` 中的原文件。
-- **双渠道大文件导入**：支持浏览器流式上传最高 **300 MB** PDF（`nginx.conf` `client_max_body_size 300M` + 后端 1 MiB 分块写入），也推荐将 200+ 页大曲集直接放入飞牛目录 `/vol1/1000/docker/piano/data/inbox/`，在抽屉「导入 → **曲集拆书**」面板一键扫描分析。
-- **三级曲目切分识别**（`backend/app/book_splitter.py`）：按 `pdf_outline`（书签目录）→ `text_layout_heuristic`（文本层版式启发式：优先大字号居中曲名而非行内 `《...》` 引用、自动提取调号、跳过目录/前言、区分曲首 `Piano` 与续页 `Pno.`）→ `manual_fallback`（纯扫描件手动拆书）降级。
+- **双渠道大文件导入**：支持浏览器流式上传最高 **300 MB** PDF（`nginx.conf` `client_max_body_size 300M` + 后端 1 MiB 分块写入），也推荐将 200+ 页大曲集直接放入飞牛目录 `/vol1/1000/Docker/piano/data/inbox/`，在抽屉「导入 → **曲集拆书**」面板一键扫描分析。
+- **三级曲目切分识别**（`backend/app/book_splitter.py`）：按 `pdf_outline`（书签目录）→ `text_layout_heuristic`（文本层版式启发式：支持空密码权限解密、`cm * tm` 仿射坐标变换、同行逐字中文片段合并、简谱 `1=D` 调号兜底、空格分隔教学模板关键词、优先大字号居中曲名而非行内 `《...》` 引用）→ `manual_fallback`（纯扫描件手动拆书）降级。
 - **可视化校对与按需单页预览**（`BookSplitterModal.tsx`）：支持逐曲勾选、修改曲名/调号/起止页、并入上首、拆分、删除与手动新增曲目；右侧按需拉取单页 PDF 渲染（16 页内存缓存），并可一键设为选中曲的起始/结束页；确认提交时单次打开 `PdfReader` 批量切分入库，生成 `OMRJob(engine="book-split-v1", status="ready")`。
 - **双谱联动游标**：针对上下对齐的「五线谱 + 简谱」教学谱，切换底部 **`光标:双谱`** 后由 `expandSystemsForDualNotation` 将大谱表高亮框向下扩展覆盖对应简谱行；对紧凑 6 行古典谱（行间空白均 `< 0.055`）自动保持原始五线谱框体不被误扩。
 - **智能空白带半页切分**：`computeSmartSplitRatio` 在 `[0.32, 0.66]` 区间内将半页切分线吸附至最接近 `0.5` 的行间（或双谱组间）空白带，避免一刀切开同一行五线谱与简谱；`ScoreViewer` 通过 `flexGrow` / `flexBasis: 0` 动态分配上下半页高度，保证音符缩放比例一致。
+
+### 8. 批量导入与自动识别（多文件 / ZIP / 服务端目录）
+- **三种批量入口**（抽屉「导入 → **批量导入**」）：
+  - **多文件批量上传**：一次多选多个已拆分的 PDF 及同名对齐轨（`.mid` / `.midi` / `.musicxml` / `.xml` / `.mxl` / `.json`），上限 300 MB / 300 个文件。
+  - **ZIP 压缩包上传**：自动识别 UTF-8 与 Windows GBK/GB18030 中文文件名，忽略 `__MACOSX` 与隐藏文件，拦截 `../` 路径穿越与超限解压（解压上限 500 MB），多级子目录自动转为标签，包内同目录同名对齐轨自动配对。
+  - **服务端目录扫描**：大批量文件直接放入飞牛 `/vol1/1000/Docker/piano/data/batch_import/`，支持扫描全部目录、按子目录扫描或解压根目录 `.zip`；导入或取消绝不会删除原文件。
+- **自动元数据识别与去重**（`backend/app/batch_importer.py`）：自动清洗文件名前缀序号（`01_`、`第01首_`）与后缀调号，遇到 `page_1-4.pdf` / `scan_001.pdf` 等通用文件名时优先采用 PDF 首页文本层或元数据识别曲名并过滤软件垃圾元数据（如 `Microsoft Word` / `CamScanner`），同时比对现有曲库标记同名疑似重复项（同名且同页数默认取消勾选）。
+- **可视化校对与逐首容错入库**（`BatchImportModal.tsx`）：支持逐曲编辑曲名/调号/作曲家/标签、一键换用首页识别曲名、按需单页预览（16 页内存缓存）及批量选择（全选 / 仅选未入库 / 清空）；提交时逐首事务入库并自动编译同名对齐轨（单个对齐轨或文件异常不会中断其余曲目）。
 
 ---
 
@@ -105,6 +114,7 @@ piano/
 | :--- | :--- | :--- |
 | 系统 / 认证 | `GET /api/health`、`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me` | 健康检查、JWT 登录注册与会话校验 |
 | 曲库 / 文件 | `GET/POST /api/scores`、`GET/PATCH/DELETE /api/scores/{id}`、`GET /api/scores/{id}/pdf` | 搜索、上传扫描谱、元数据管理与 PDF 流式渲染 |
+| 批量导入 | `GET /api/batch/directory`、`POST /api/batch/analyze-files`、`POST /api/batch/analyze-zip`、`POST /api/batch/analyze-directory`、`GET /api/batch/sessions/{id}/items/{item}/page/{p}/pdf`、`POST /api/batch/sessions/{id}/commit`、`DELETE /api/batch/sessions/{id}` | 多文件 / ZIP / 服务端目录扫描识别、同名对齐轨配对、单页预览与逐首容错入库（需登录） |
 | 曲集拆书 | `GET /api/books/inbox`、`POST /api/books/analyze-inbox`、`POST /api/books/analyze-upload`、`GET /api/books/sessions/{id}/page/{p}/pdf`、`POST /api/books/sessions/{id}/commit`、`DELETE /api/books/sessions/{id}` | NAS inbox 扫描与 300 MB 上传分析、单页预览、批量切分入库与会话清理（需登录） |
 | 外部导入 | `GET /api/external/search`、`POST /api/external/import` | Mutopia 公版钢琴曲检索、直链 URL / Mutopia 一键配对下载与去重入库（需登录） |
 | 对齐 / 校准 | `GET /api/scores/{id}/align-pack`、`POST /api/scores/{id}/align`、`PUT /api/scores/{id}/align-anchors` | 懒编译/读取特征包、绑定/更新对齐轨、页码锚点校准 |
@@ -128,7 +138,7 @@ tailscale serve --bg --https=8443 http://127.0.0.1:8088
 
 ### 日常更新
 ```bash
-cd /vol1/1000/docker/piano && git pull && docker compose up -d --build
+cd /vol1/1000/Docker/piano && git pull && docker compose up -d --build
 ```
 - **若本地改过 `Caddyfile` 导致 pull 冲突**：`git checkout -- Caddyfile && git pull && docker compose up -d --build`
 - **若飞牛直连 GitHub 卡死**：
@@ -146,7 +156,7 @@ cd /vol1/1000/docker/piano && git pull && docker compose up -d --build
 ## 本地开发与测试基线
 
 ```bash
-# 后端编译与单元测试（当前 test_align_builder 3 + test_layout_schema 2 + test_external_importers 9 + test_book_splitter 5 = 19/19 通过）
+# 后端编译与单元测试（当前 test_align_builder 3 + test_layout_schema 2 + test_external_importers 9 + test_book_splitter 6 + test_batch_importer 6 = 26/26 通过）
 cd backend && python3 -m py_compile app/*.py app/importers/*.py && python3 -m unittest discover -s tests -v
 
 # 前端核心算法测试（当前 scoreFollower 5/5 + systemDetector 6/6 + offlineLogic 6/6 通过）
@@ -172,15 +182,17 @@ npm run build
 6. **密钥与数据安全**：本仓库为 Public，`.env`、`data/`、`caddy_data/`、`caddy_config/` 已在 `.gitignore` 中忽略；部署后请及时修改默认密钥/密码并定期备份 `./data`。
 7. **外部下载代理与安全**：若飞牛 NAS 访问 Mutopia 或外网直链超时，可在 `.env` 中取消注释 `HTTP_PROXY` / `HTTPS_PROXY`（也支持 `PIANO_HTTP_PROXY` / `PIANO_HTTPS_PROXY`）后执行 `docker compose up -d`。服务端默认屏蔽局域网/回环/CGNAT/链路本地地址，防止 SSRF 风险。
 8. **PWA 离线缓存键与更新**：客户端已统一去除 `align-pack` / `layout` 的 `?v=` 查询参数并在写入前清理历史变体，防止 `ignoreSearch: true` 命中旧版本；`nginx.conf` 对 `sw.js`、`index.html` 与 `manifest.webmanifest` 下发 `no-cache`，联网时自动拉取新版 Service Worker，离线时不影响已预缓存的外壳与 `pdf.worker.min-*.js`。为避免 `nginx:1.27-alpine` 默认把 `.mjs` 当作 `application/octet-stream` 返回导致 PDF.js worker 加载失败，构建时已将 `pdf.worker.min` 输出为 `.js`，同时在 `nginx.conf` 中显式将 `.mjs` 映射为 `text/javascript` 并禁止 `/assets/` 回退到 `index.html`。
-9. **200+ 页大曲集与拆书会话管理**：大文件推荐直接放入飞牛 `/vol1/1000/docker/piano/data/inbox/`，避免 iPad 浏览器长时间上传大文件；拆书提交或取消仅清理 `/data/book_sessions/` 下的临时会话，不会删除 `inbox/` 中的源 PDF。预览接口位于 `/api/books/` 下，不会被 Workbox 离线缓存规则误缓存。
+9. **200+ 页大曲集与拆书会话管理**：大文件推荐直接放入飞牛 `/vol1/1000/Docker/piano/data/inbox/`，避免 iPad 浏览器长时间上传大文件；拆书提交或取消仅清理 `/data/book_sessions/` 下的临时会话，不会删除 `inbox/` 中的源 PDF。预览接口位于 `/api/books/` 下，不会被 Workbox 离线缓存规则误缓存。
+10. **批量导入目录与临时会话**：手动拆分后的单曲 PDF、ZIP 或同名对齐轨可放入飞牛 `/vol1/1000/Docker/piano/data/batch_import/`；临时会话与解压文件存于 `/data/batch_sessions/`（24 小时自动清理），提交或取消绝不会删除 `batch_import/` 原文件。`nginx.conf` 已补齐 `proxy_send_timeout 300s`，防止大体积上传在弱网 Wi-Fi 下被提前断开。
 
 ---
 
 ## 后续开发计划（Roadmap）
 
 1. ~~**P1 — 外部渠道下载并入库**~~（已完成）：直链 URL 导入 + Mutopia 公有领域搜索一键配对拉取 PDF & MIDI（含多乐章 `.zip`）、可选代理透传、URL 去重、魔数校验与 SSRF 防护。
-2. ~~**P1.5 — PWA 完整离线运行支持**~~（已完成）：预缓存 `pdf.worker.min-*.mjs`、`NetworkFirst` 超时与 `ignoreSearch`、Nginx 校验头、会话/曲库快照镜像、主动单曲/批量缓存与 `离线可用` 徽章、离线状态提示及重连自动补传队列。
+2. ~~**P1.5 — PWA 完整离线运行支持**~~（已完成）：预缓存 `pdf.worker.min-*.js`、`NetworkFirst` 超时与 `ignoreSearch`、Nginx 校验头、会话/曲库快照镜像、主动单曲/批量缓存与 `离线可用` 徽章、离线状态提示及重连自动补传队列。
 3. ~~**Step 1 — 大型 PDF 曲集自动拆书 + 双谱联动游标 & 智能半页切分**~~（已完成）：支持 300 MB 上传 / NAS `inbox` 扫描、书签与文本层版式三级识别、按需单页预览与批量入库、`光标:双谱` 联动框选及空白带智能半页切分。
-4. **P2 — 阶段 3（OMR 扫描谱自动识别 & 教学双谱预处理）**：针对带彩色批注与浅灰水印的教学双谱，先做去色保留深色中性音符 + 仅裁剪五线谱区域，再在 x86_64 飞牛上以独立容器接入 **Homr / oemer / Audiveris** 批量队列，升级 `omr_worker.py` 完成「PDF → 预处理 → MusicXML → 复用 `build_alignment_pack`」。
-5. **P3 — 练琴体验与运维优化**：反复记号展开策略、行级边界可视化拖拽微调（解决紧凑排版末行紧贴底栏问题）、示范音频导入（Audio-to-Audio Chroma 模板）、可选 GitHub Actions 自动推送 x64 镜像至 GHCR。
-6. **P4 — 阶段 4（演奏打分与原生迁移）**：基于已预留的 `AlignmentEvent` 与 `practice_sessions` 实现独立 `ScoringEngine`；按需通过 **Capacitor** 套壳（替换为 `AVAudioEngine`）或基于 OpenAPI 契约重写原生 **SwiftUI** 客户端。
+4. ~~**批量导入与自动识别**~~（已完成）：支持多文件上传、ZIP 压缩包上传（兼容 UTF-8 / GB18030 中文与子目录标签）及服务端 `/vol1/1000/Docker/piano/data/batch_import/` 扫描、首页曲名/调号识别、同名对齐轨配对、重复检测与逐首容错入库。
+5. **P2 — 阶段 3（OMR 扫描谱自动识别 & 教学双谱预处理）**：针对带彩色批注与浅灰水印的教学双谱，先做去色保留深色中性音符 + 仅裁剪五线谱区域，再在 x86_64 飞牛上以独立容器接入 **Homr / oemer / Audiveris** 批量队列，升级 `omr_worker.py` 完成「PDF → 预处理 → MusicXML → 复用 `build_alignment_pack`」。
+6. **P3 — 练琴体验与运维优化**：反复记号展开策略、行级边界可视化拖拽微调（解决紧凑排版末行紧贴底栏问题）、示范音频导入（Audio-to-Audio Chroma 模板）、可选 GitHub Actions 自动推送 x64 镜像至 GHCR。
+7. **P4 — 阶段 4（演奏打分与原生迁移）**：基于已预留的 `AlignmentEvent` 与 `practice_sessions` 实现独立 `ScoringEngine`；按需通过 **Capacitor** 套壳（替换为 `AVAudioEngine`）或基于 OpenAPI 契约重写原生 **SwiftUI** 客户端。

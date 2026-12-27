@@ -278,4 +278,90 @@ class BookCommitResponse(BaseModel):
     message: str = ""
 
 
+class BatchSubdirOut(BaseModel):
+    name: str
+    rel_path: str
+    pdf_count: int
+    align_count: int
+    total_bytes: int
+    modified_at: str
+
+
+class BatchDirectoryInfoOut(BaseModel):
+    display_path: str
+    total_pdf_count: int
+    total_align_count: int
+    root_pdf_count: int
+    root_align_count: int
+    subdirs: list[BatchSubdirOut] = Field(default_factory=list)
+    zip_files: list[BookInboxFileOut] = Field(default_factory=list)
+
+
+class BatchAnalyzeDirectoryRequest(BaseModel):
+    subdir: str = ""
+    zip_filename: str | None = None
+
+
+class BatchCandidateItemOut(BaseModel):
+    item_id: str
+    rel_path: str
+    title: str
+    detected_pdf_title: str = ""
+    title_source: Literal["filename", "pdf_text", "pdf_meta"]
+    composer: str = ""
+    key_signature: str = ""
+    difficulty: str = ""
+    tags: list[str] = Field(default_factory=list)
+    page_count: int
+    pdf_size_bytes: int
+    paired_align_name: str | None = None
+    duplicate_score_id: int | None = None
+    duplicate_reason: str = ""
+    include: bool = True
+    recognition_note: str = ""
+
+
+class BatchAnalyzeResponse(BaseModel):
+    session_id: str
+    source_type: Literal["files", "zip", "directory", "directory_zip"]
+    source_label: str
+    suggested_batch_tag: str = ""
+    items: list[BatchCandidateItemOut] = Field(default_factory=list)
+    skipped_files: list[str] = Field(default_factory=list)
+    total_pdf_count: int
+    paired_align_count: int
+    duplicate_count: int
+
+
+class BatchCommitItemIn(BaseModel):
+    item_id: str = Field(..., min_length=1, max_length=32)
+    title: str = Field(..., min_length=1, max_length=200)
+    composer: str = Field(default="", max_length=160)
+    key_signature: str = Field(default="", max_length=32)
+    difficulty: str = Field(default="", max_length=32)
+    tags: str | list[str] | None = None
+
+
+class BatchCommitRequest(BaseModel):
+    items: list[BatchCommitItemIn] = Field(..., min_length=1)
+    batch_tag: str = Field(default="", max_length=80)
+    default_composer: str = Field(default="", max_length=160)
+    visibility: VisibilityType = "public"
+    add_to_library: bool = True
+
+
+class BatchCommitFailedItemOut(BaseModel):
+    item_id: str
+    title: str
+    error: str
+
+
+class BatchCommitResponse(BaseModel):
+    created_count: int
+    align_ready_count: int
+    failed_items: list[BatchCommitFailedItemOut] = Field(default_factory=list)
+    scores: list[ScoreOut] = Field(default_factory=list)
+    message: str = ""
+
+
 TokenResponse.model_rebuild()

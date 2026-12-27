@@ -236,3 +236,76 @@ export interface BookCommitResponse {
   scores: Score[];
   message: string;
 }
+
+export interface BatchSubdirInfo {
+  name: string;
+  rel_path: string;
+  pdf_count: number;
+  align_count: number;
+  total_bytes: number;
+  modified_at: string;
+}
+
+export interface BatchDirectoryInfo {
+  display_path: string;
+  total_pdf_count: number;
+  total_align_count: number;
+  root_pdf_count: number;
+  root_align_count: number;
+  subdirs: BatchSubdirInfo[];
+  zip_files: BookInboxFile[];
+}
+
+export interface BatchCandidateItem {
+  item_id: string;
+  rel_path: string;
+  title: string;
+  detected_pdf_title: string;
+  title_source: 'filename' | 'pdf_text' | 'pdf_meta';
+  composer: string;
+  key_signature: string;
+  difficulty: string;
+  tags: string[];
+  page_count: number;
+  pdf_size_bytes: number;
+  paired_align_name?: string | null;
+  duplicate_score_id?: number | null;
+  duplicate_reason: string;
+  include: boolean;
+  recognition_note: string;
+}
+
+export interface BatchAnalyzeResponse {
+  session_id: string;
+  source_type: 'files' | 'zip' | 'directory' | 'directory_zip';
+  source_label: string;
+  suggested_batch_tag: string;
+  items: BatchCandidateItem[];
+  skipped_files: string[];
+  total_pdf_count: number;
+  paired_align_count: number;
+  duplicate_count: number;
+}
+
+export interface BatchCommitItemPayload {
+  item_id: string;
+  title: string;
+  composer: string;
+  key_signature: string;
+  difficulty: string;
+  tags?: string | string[] | null;
+}
+
+export interface BatchCommitFailedItem {
+  item_id: string;
+  title: string;
+  error: string;
+}
+
+export interface BatchCommitResponse {
+  created_count: number;
+  align_ready_count: number;
+  failed_items: BatchCommitFailedItem[];
+  scores: Score[];
+  message: string;
+}

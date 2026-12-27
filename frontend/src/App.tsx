@@ -20,6 +20,7 @@ import {
   setStoredToken,
 } from './api/client';
 import { AlignCalibratorModal } from './components/AlignCalibratorModal';
+import { BatchImportModal } from './components/BatchImportModal';
 import { BookSplitterModal } from './components/BookSplitterModal';
 import { LibraryDrawer } from './components/LibraryDrawer';
 import { ScoreViewer } from './components/ScoreViewer';
@@ -29,6 +30,8 @@ import { ScoreFollower } from './core/scoreFollower';
 import {
   AlignmentEvent,
   AlignmentPack,
+  BatchAnalyzeResponse,
+  BatchCommitResponse,
   BookAnalyzeResponse,
   BookCommitResponse,
   CURRENT_LAYOUT_VERSION,
@@ -135,6 +138,7 @@ export default function App() {
   const [alignError, setAlignError] = useState<string | null>(null);
   const [calibratorOpen, setCalibratorOpen] = useState(false);
   const [bookAnalysis, setBookAnalysis] = useState<BookAnalyzeResponse | null>(null);
+  const [batchAnalysis, setBatchAnalysis] = useState<BatchAnalyzeResponse | null>(null);
 
   // L1 + L2 visual progress overlay mode (staff / dual / off)
   const [overlayMode, setOverlayMode] = useState<OverlayMode>(() => {
@@ -768,6 +772,16 @@ export default function App() {
     showSyncNotice(res.message);
   };
 
+  const handleBatchCommitted = async (res: BatchCommitResponse) => {
+    setBatchAnalysis(null);
+    await refreshScores();
+    if (res.scores.length > 0) {
+      handleSelectScore(res.scores[0]);
+    }
+    setDrawerOpen(false);
+    showSyncNotice(res.message);
+  };
+
   const handleSaveAnchors = async (pageStartMeasures: number[]) => {
     if (!activeScore) return;
     const updatedPack = await api.updateAlignAnchors(activeScore.id, pageStartMeasures);
@@ -1229,6 +1243,7 @@ export default function App() {
         onCacheVisibleScores={handleCacheVisibleScores}
         onRetryOnline={handleRetryOnline}
         onOpenBookSplitter={(analysis) => setBookAnalysis(analysis)}
+        onOpenBatchImport={(analysis) => setBatchAnalysis(analysis)}
       />
 
       {/* Songbook Auto-Splitter Modal */}
@@ -1236,6 +1251,13 @@ export default function App() {
         analysis={bookAnalysis}
         onClose={() => setBookAnalysis(null)}
         onCommitted={handleBookCommitted}
+      />
+
+      {/* Batch Score Import & Recognition Modal */}
+      <BatchImportModal
+        analysis={batchAnalysis}
+        onClose={() => setBatchAnalysis(null)}
+        onCommitted={handleBatchCommitted}
       />
 
       {/* Page-Measure & System Anchor Calibration Modal */}

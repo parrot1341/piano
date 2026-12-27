@@ -10,10 +10,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.book_splitter import (
     PageTextInfo,
     TextSpan,
+    _safe_decrypt_reader,
     analyze_extracted_pages,
     extract_key_signature,
+    extract_page_title,
     extract_single_page_pdf_bytes,
+    merge_line_spans,
+    score_piece_start_page,
     slice_pdf_to_file,
+    transform_pdf_point,
 )
 
 
@@ -23,7 +28,57 @@ class TestBookSplitter(unittest.TestCase):
         self.assertEqual(extract_key_signature("C 大调 4/4"), "C大调")
         self.assertEqual(extract_key_signature("降B大调练习"), "降B大调")
         self.assertEqual(extract_key_signature("G大调"), "G大调")
+        self.assertEqual(extract_key_signature("1 = D  4/4"), "1=D")
+        self.assertEqual(extract_key_signature("简谱 1=bB"), "1=bB")
         self.assertEqual(extract_key_signature("无调号文本"), "")
+
+    def test_transform_merge_decrypt_and_spaced_headers(self):
+        # Y-flipped & 2x scaled cm matrix (Qt/MuseScore style)
+        x_norm, y_top, eff_size = transform_pdf_point(
+            cm=[2.0, 0.0, 0.0, -2.0, 0.0, 800.0],
+            tm=[1.0, 0.0, 0.0, 1.0, 150.0, 350.0],
+            font_size=12.0,
+            x0_box=0.0,
+            y0_box=0.0,
+            width=600.0,
+            height=800.0,
+        )
+        self.assertAlmostEqual(x_norm, 0.5, places=3)
+        # abs_y = -2*350 + 800 = 100 -> y_top_norm = 1 - 100/800 = 0.875
+        self.assertAlmostEqual(y_top, 0.875, places=3)
+        self.assertAlmostEqual(eff_size, 24.0, places=3)
+
+        # Char-by-char CJK title spans merge cleanly
+        raw_spans = [
+            TextSpan("卡", 0.46, 0.12, 24.0),
+            TextSpan("农", 0.51, 0.122, 24.0),
+            TextSpan("正文小节文字", 0.30, 0.55, 11.0),
+        ]
+        merged = merge_line_spans(raw_spans)
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(merged[0].text, "卡农")
+        title, t_score = extract_page_title(PageTextInfo(1, "卡 农", merged))
+        self.assertEqual(title, "卡农")
+        self.assertGreaterEqual(t_score, 5.0)
+
+        # Spaced CJK template markers still score as piece start
+        p = PageTextInfo(
+            page_num=2,
+            full_text="右 手 重 点：橘色  左 手 重 点：绿色\nPiano\n",
+            spans=merged,
+        )
+        s, reason = score_piece_start_page(p)
+        self.assertGreaterEqual(s, 5.0)
+        self.assertIn("教学模板曲头", reason)
+
+        # Empty-password decryption called on encrypted reader
+        enc_reader = mock.MagicMock(is_encrypted=True)
+        _safe_decrypt_reader(enc_reader)
+        enc_reader.decrypt.assert_called_once_with("")
+
+        plain_reader = mock.MagicMock(is_encrypted=False)
+        _safe_decrypt_reader(plain_reader)
+        plain_reader.decrypt.assert_not_called()
 
     def test_heuristic_splits_teaching_songbook_accurately(self):
         pages = [

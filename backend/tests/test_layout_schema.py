@@ -11,6 +11,7 @@ from app.schemas import (
     BatchScoreIdsRequest,
     BatchScoreSkippedOut,
     PageLayoutSchema,
+    ScoreCountsOut,
     ScoreLayoutOut,
     ScoreLayoutUpdate,
     SystemBoxSchema,
@@ -90,6 +91,18 @@ class TestLayoutSchema(unittest.TestCase):
         )
         self.assertEqual(resp.succeeded_ids, [1])
         self.assertEqual(resp.skipped[0].score_id, 2)
+
+    def test_score_counts_schema(self):
+        counts = ScoreCountsOut(mine=5, public=12)
+        self.assertEqual(counts.mine, 5)
+        self.assertEqual(counts.public, 12)
+        default_counts = ScoreCountsOut()
+        self.assertEqual(default_counts.mine, 0)
+        self.assertEqual(default_counts.public, 0)
+        with self.assertRaises(ValidationError):
+            ScoreCountsOut(mine=-1, public=0)
+        with self.assertRaises(ValidationError):
+            ScoreCountsOut(mine=0, public=-2)
 
 
 if __name__ == "__main__":

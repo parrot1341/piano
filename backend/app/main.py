@@ -106,6 +106,7 @@ from .schemas import (
     PracticeSessionCreate,
     PracticeSessionOut,
     RegisterRequest,
+    ScoreCountsOut,
     ScoreLayoutOut,
     ScoreLayoutUpdate,
     ScoreOut,
@@ -407,6 +408,43 @@ async def upload_score(
     background_tasks.add_task(enqueue_omr_job, job.id)
 
     return _serialize_score(score, lib_entry)
+
+
+@app.get("/api/scores/counts", response_model=ScoreCountsOut, tags=["scores"])
+def get_score_counts(
+    q: str = Query(default=""),
+    tag: str = Query(default=""),
+    db: Session = Depends(get_db),
+    current_user: User | None = Depends(get_current_user_optional),
+):
+    keyword = q.strip()
+    tag_filter = tag.strip()
+
+    def apply_filters(qry):
+        if keyword:
+            like = f"%{keyword}%"
+            qry = qry.filter(
+                or_(
+                    Score.title.ilike(like),
+                    Score.composer.ilike(like),
+                    Score.tags.ilike(like),
+                )
+            )
+        if tag_filter:
+            qry = qry.filter(Score.tags.ilike(f"%{tag_filter}%"))
+        return qry
+
+    public_count = apply_filters(
+        db.query(Score).filter(Score.visibility == "public")
+    ).count()
+    mine_count = 0
+    if current_user:
+        mine_count = apply_filters(
+            db.query(Score)
+            .join(UserLibrary, UserLibrary.score_id == Score.id)
+            .filter(UserLibrary.user_id == current_user.id)
+        ).count()
+    return ScoreCountsOut(mine=mine_count, public=public_count)
 
 
 @app.get("/api/scores/{score_id}", response_model=ScoreOut, tags=["scores"])

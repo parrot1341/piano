@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   applyLocalScorePatch,
   classifySyncError,
+  countCachedScoresByScope,
   enqueueOfflineAction,
   extractScoreIdFromCacheUrl,
   filterCachedScores,
@@ -209,4 +210,30 @@ test('batch selection helpers prune, toggle, and invert visible scores cleanly',
   assert.deepEqual(invertVisibleScoreSelection([10, 20, 30], visible), []);
   assert.deepEqual(invertVisibleScoreSelection([99], visible), [10, 20, 30]);
 });
+
+test('countCachedScoresByScope respects auth state and search query', () => {
+  const cached = [
+    makeScore({ id: 1, title: 'Fur Elise', composer: 'Beethoven', visibility: 'public', in_my_library: true }),
+    makeScore({ id: 2, title: 'Prelude in C', composer: 'Bach', visibility: 'private', in_my_library: true }),
+    makeScore({ id: 3, title: 'Nocturne Op.9', composer: 'Chopin', visibility: 'public', in_my_library: false }),
+  ];
+
+  assert.deepEqual(countCachedScoresByScope(cached, { query: '', isAuthenticated: true }), {
+    mine: 2,
+    public: 2,
+  });
+  assert.deepEqual(countCachedScoresByScope(cached, { query: '', isAuthenticated: false }), {
+    mine: 0,
+    public: 2,
+  });
+  assert.deepEqual(countCachedScoresByScope(cached, { query: 'bach', isAuthenticated: true }), {
+    mine: 1,
+    public: 0,
+  });
+  assert.deepEqual(countCachedScoresByScope(cached, { query: 'chopin', isAuthenticated: true }), {
+    mine: 0,
+    public: 1,
+  });
+});
+
 

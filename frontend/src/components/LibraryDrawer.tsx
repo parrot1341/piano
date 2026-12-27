@@ -44,6 +44,7 @@ import {
   OfflineScoreCacheInfo,
   OfflineStorageSummary,
   Score,
+  ScoreCounts,
   User,
   Visibility,
 } from '../core/types';
@@ -56,6 +57,7 @@ interface LibraryDrawerProps {
   user: User | null;
   activeScoreId: number | null;
   scores: Score[];
+  scopeCounts: ScoreCounts;
   scope: 'mine' | 'public' | 'all';
   searchQuery: string;
   onScopeChange: (s: 'mine' | 'public' | 'all') => void;
@@ -93,6 +95,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   user,
   activeScoreId,
   scores,
+  scopeCounts,
   scope,
   searchQuery,
   onScopeChange,
@@ -846,23 +849,41 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                     <button
                       type="button"
                       onClick={() => onScopeChange('mine')}
-                      className={`flex-1 py-1.5 text-xs rounded-lg flex items-center justify-center gap-1 ${
+                      className={`flex-1 py-1.5 text-xs rounded-lg flex items-center justify-center gap-1.5 ${
                         scope === 'mine' ? 'bg-amber-500 text-slate-950 font-medium' : 'bg-slate-800 text-slate-300'
                       }`}
                     >
                       <Star className="w-3.5 h-3.5" />
-                      我的曲库
+                      <span>我的曲库</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded-full text-[10px] leading-none tabular-nums ${
+                          scope === 'mine'
+                            ? 'bg-slate-950/15 text-slate-950'
+                            : 'bg-slate-700/80 text-slate-300'
+                        }`}
+                      >
+                        {scopeCounts.mine}
+                      </span>
                     </button>
                   )}
                   <button
                     type="button"
                     onClick={() => onScopeChange('public')}
-                    className={`flex-1 py-1.5 text-xs rounded-lg flex items-center justify-center gap-1 ${
+                    className={`flex-1 py-1.5 text-xs rounded-lg flex items-center justify-center gap-1.5 ${
                       scope === 'public' ? 'bg-amber-500 text-slate-950 font-medium' : 'bg-slate-800 text-slate-300'
                     }`}
                   >
                     <Globe className="w-3.5 h-3.5" />
-                    公共曲库
+                    <span>公共曲库</span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded-full text-[10px] leading-none tabular-nums ${
+                        scope === 'public'
+                          ? 'bg-slate-950/15 text-slate-950'
+                          : 'bg-slate-700/80 text-slate-300'
+                      }`}
+                    >
+                      {scopeCounts.public}
+                    </span>
                   </button>
                 </div>
 

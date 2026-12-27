@@ -1,4 +1,4 @@
-import { OfflineLibraryPrefPatch, OfflineSyncItem, Score } from './types';
+import { OfflineLibraryPrefPatch, OfflineSyncItem, Score, ScoreCounts } from './types';
 
 function sortScoresDesc(scores: Score[]): Score[] {
   return [...scores].sort((a, b) => {
@@ -241,3 +241,24 @@ export function invertVisibleScoreSelection(
   }
   return out;
 }
+
+export function countCachedScoresByScope(
+  cachedScores: Score[],
+  options: { query: string; isAuthenticated: boolean }
+): ScoreCounts {
+  return {
+    mine: options.isAuthenticated
+      ? filterCachedScores(cachedScores, {
+          scope: 'mine',
+          query: options.query,
+          isAuthenticated: true,
+        }).length
+      : 0,
+    public: filterCachedScores(cachedScores, {
+      scope: 'public',
+      query: options.query,
+      isAuthenticated: options.isAuthenticated,
+    }).length,
+  };
+}
+

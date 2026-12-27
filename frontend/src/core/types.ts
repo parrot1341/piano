@@ -35,6 +35,11 @@ export interface Score {
   align_pack_url?: string | null;
 }
 
+export interface ScoreCounts {
+  mine: number;
+  public: number;
+}
+
 export interface PageAnchor {
   page: number;
   start_frame: number;

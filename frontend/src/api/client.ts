@@ -17,6 +17,7 @@ import {
   OMRJob,
   PageLayout,
   Score,
+  ScoreCounts,
   ScoreLayout,
   TurnMode,
   User,
@@ -168,6 +169,18 @@ export const api = {
     if (params.tag) qs.set('tag', params.tag);
     return request<Score[]>(
       `/api/scores?${qs.toString()}`,
+      { cache: 'no-store' },
+      { timeoutMs: 4500 }
+    );
+  },
+
+  getScoreCounts: (params: { q?: string; tag?: string } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.q) qs.set('q', params.q);
+    if (params.tag) qs.set('tag', params.tag);
+    const suffix = qs.toString();
+    return request<ScoreCounts>(
+      `/api/scores/counts${suffix ? `?${suffix}` : ''}`,
       { cache: 'no-store' },
       { timeoutMs: 4500 }
     );

@@ -24,7 +24,7 @@ import { BatchImportModal } from './components/BatchImportModal';
 import { BookSplitterModal } from './components/BookSplitterModal';
 import { LibraryDrawer } from './components/LibraryDrawer';
 import { ScoreViewer } from './components/ScoreViewer';
-import { classifySyncError, filterCachedScores } from './core/offlineLogic';
+import { classifySyncError, countCachedScoresByScope, filterCachedScores } from './core/offlineLogic';
 import { PageTurner } from './core/pageTurner';
 import { ScoreFollower } from './core/scoreFollower';
 import {
@@ -43,6 +43,7 @@ import {
   OverlayMode,
   PageLayout,
   Score,
+  ScoreCounts,
   TurnMode,
   User,
 } from './core/types';
@@ -112,6 +113,13 @@ export default function App() {
     const initialScope = initialUser ? 'mine' : 'public';
     return filterCachedScores(loadCachedScores(), {
       scope: initialScope,
+      query: '',
+      isAuthenticated: Boolean(initialUser),
+    });
+  });
+  const [scopeCounts, setScopeCounts] = useState<ScoreCounts>(() => {
+    const initialUser = getStoredToken() ? loadCachedUser() : null;
+    return countCachedScoresByScope(loadCachedScores(), {
       query: '',
       isAuthenticated: Boolean(initialUser),
     });
@@ -279,9 +287,16 @@ export default function App() {
   const refreshScores = useCallback(async () => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setIsOffline(true);
+      const cached = loadCachedScores();
       setScores(
-        filterCachedScores(loadCachedScores(), {
+        filterCachedScores(cached, {
           scope,
+          query: searchQuery,
+          isAuthenticated: Boolean(userRef.current),
+        })
+      );
+      setScopeCounts(
+        countCachedScoresByScope(cached, {
           query: searchQuery,
           isAuthenticated: Boolean(userRef.current),
         })
@@ -290,10 +305,25 @@ export default function App() {
     }
 
     try {
-      const list = await api.listScores({ scope, q: searchQuery });
+      const [list, counts] = await Promise.all([
+        api.listScores({ scope, q: searchQuery }),
+        api.getScoreCounts({ q: searchQuery }).catch(() => null),
+      ]);
       setIsOffline(false);
       mergeAndSaveScores(list, { scope, query: searchQuery });
       setScores(list);
+      if (counts) {
+        setScopeCounts(counts);
+      } else {
+        const fallback = countCachedScoresByScope(loadCachedScores(), {
+          query: searchQuery,
+          isAuthenticated: Boolean(userRef.current),
+        });
+        if (scope === 'mine' || scope === 'public') {
+          fallback[scope] = list.length;
+        }
+        setScopeCounts(fallback);
+      }
       if (loadOfflineQueue().length > 0) {
         void flushOfflineQueue();
       }
@@ -304,9 +334,16 @@ export default function App() {
         setUser(null);
         setPendingSyncCount(0);
         setScope('public');
+        const cached = loadCachedScores();
         setScores(
-          filterCachedScores(loadCachedScores(), {
+          filterCachedScores(cached, {
             scope: 'public',
+            query: searchQuery,
+            isAuthenticated: false,
+          })
+        );
+        setScopeCounts(
+          countCachedScoresByScope(cached, {
             query: searchQuery,
             isAuthenticated: false,
           })
@@ -316,9 +353,16 @@ export default function App() {
 
       if (isNetworkLikeError(err)) {
         setIsOffline(true);
+        const cached = loadCachedScores();
         setScores(
-          filterCachedScores(loadCachedScores(), {
+          filterCachedScores(cached, {
             scope,
+            query: searchQuery,
+            isAuthenticated: Boolean(userRef.current),
+          })
+        );
+        setScopeCounts(
+          countCachedScoresByScope(cached, {
             query: searchQuery,
             isAuthenticated: Boolean(userRef.current),
           })
@@ -1257,6 +1301,7 @@ export default function App() {
         user={user}
         activeScoreId={activeScore?.id ?? null}
         scores={scores}
+        scopeCounts={scopeCounts}
         scope={scope}
         searchQuery={searchQuery}
         onScopeChange={setScope}

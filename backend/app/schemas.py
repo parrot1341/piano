@@ -384,4 +384,9 @@ class BatchScoreActionResponse(BaseModel):
     message: str = ""
 
 
+class ScoreCountsOut(BaseModel):
+    mine: int = Field(default=0, ge=0)
+    public: int = Field(default=0, ge=0)
+
+
 TokenResponse.model_rebuild()

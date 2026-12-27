@@ -74,6 +74,7 @@ export default function App() {
   const [followMode, setFollowMode] = useState<FollowMode>('energy_fallback');
   const [sensitivity, setSensitivity] = useState<MicSensitivity>('normal');
   const [audioLevel, setAudioLevel] = useState(0);
+  const [rawRms, setRawRms] = useState(0);
   const [pageProgress, setPageProgress] = useState(0);
   const [cursorFrameFloat, setCursorFrameFloat] = useState(0);
   const [currentMeasure, setCurrentMeasure] = useState(1);
@@ -470,7 +471,8 @@ export default function App() {
 
       const mic = new MicrophoneAdapter();
       await mic.start((frame) => {
-        setAudioLevel(Math.min(1, frame.rms * 6));
+        setRawRms(frame.rms);
+        setAudioLevel(Math.min(1, Math.sqrt(frame.rms * 16)));
         follower.pushAudioFrame(frame);
       });
 
@@ -716,12 +718,18 @@ export default function App() {
 
           {isFollowing && (
             <div className="flex items-center gap-2 pl-1 pr-1 shrink-0">
-              <div className="w-12 h-2 bg-slate-800 rounded-full overflow-hidden">
+              <div
+                className="w-12 h-2 bg-slate-800 rounded-full overflow-hidden"
+                title={`实时输入 RMS: ${rawRms.toFixed(4)}`}
+              >
                 <div
                   className="h-full bg-emerald-400 transition-all duration-75"
                   style={{ width: `${Math.round(audioLevel * 100)}%` }}
                 />
               </div>
+              <span className="text-[10px] text-slate-400 font-mono whitespace-nowrap hidden sm:inline">
+                {rawRms.toFixed(3)}
+              </span>
               <span className="text-[11px] text-slate-300 min-w-[30px] text-right whitespace-nowrap">
                 {Math.round(pageProgress * 100)}%
               </span>

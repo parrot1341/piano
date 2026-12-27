@@ -253,7 +253,8 @@ export class MicrophoneAdapter {
           audio: {
             echoCancellation: false,
             noiseSuppression: false,
-            autoGainControl: false,
+            // iPadOS multi-mic arrays output very low raw RMS when AGC is disabled
+            autoGainControl: true,
           },
           video: false,
         });

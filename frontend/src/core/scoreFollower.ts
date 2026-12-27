@@ -27,9 +27,9 @@ export interface ScoreFollowerListener {
 }
 
 const SENSITIVITY_RMS_GATE: Record<MicSensitivity, number> = {
-  high: 0.012,
-  normal: 0.020,
-  low: 0.035,
+  high: 0.003,
+  normal: 0.008,
+  low: 0.020,
 };
 
 const GAMMA = 0.90;

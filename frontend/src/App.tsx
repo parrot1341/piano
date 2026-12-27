@@ -38,7 +38,25 @@ const SENSITIVITY_LABELS: Record<MicSensitivity, string> = {
   high: '高灵',
   low: '抗噪',
 };
+const SENSITIVITY_GAIN_MULT: Record<MicSensitivity, number> = {
+  normal: 1.0,
+  high: 2.0,
+  low: 0.5,
+};
 const OVERLAY_STORAGE_KEY = 'piano_show_overlay';
+
+function isIpadDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return (
+    /iPad/i.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
+
+function computeMicGain(sensitivity: MicSensitivity): number {
+  const deviceBase = isIpadDevice() ? 6.0 : 1.0;
+  return deviceBase * SENSITIVITY_GAIN_MULT[sensitivity];
+}
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -75,6 +93,7 @@ export default function App() {
   const [sensitivity, setSensitivity] = useState<MicSensitivity>('normal');
   const [audioLevel, setAudioLevel] = useState(0);
   const [rawRms, setRawRms] = useState(0);
+  const [audioEngine, setAudioEngine] = useState<'worklet' | 'analyser'>('worklet');
   const [pageProgress, setPageProgress] = useState(0);
   const [cursorFrameFloat, setCursorFrameFloat] = useState(0);
   const [currentMeasure, setCurrentMeasure] = useState(1);
@@ -239,6 +258,7 @@ export default function App() {
 
   useEffect(() => {
     followerRef.current?.setSensitivity(sensitivity);
+    micRef.current?.setGain(computeMicGain(sensitivity));
   }, [sensitivity]);
 
   // Cleanup audio & wake lock on unmount
@@ -470,11 +490,17 @@ export default function App() {
       follower.setCurrentPage(currentPage);
 
       const mic = new MicrophoneAdapter();
-      await mic.start((frame) => {
-        setRawRms(frame.rms);
-        setAudioLevel(Math.min(1, Math.sqrt(frame.rms * 16)));
-        follower.pushAudioFrame(frame);
-      });
+      await mic.start(
+        (frame) => {
+          setRawRms(frame.rms);
+          setAudioLevel(Math.min(1, Math.sqrt(frame.rms * 16)));
+          follower.pushAudioFrame(frame);
+        },
+        {
+          initialGain: computeMicGain(sensitivity),
+          onEngineChange: setAudioEngine,
+        }
+      );
 
       follower.start(pageProgress, currentPage);
       micRef.current = mic;
@@ -727,8 +753,11 @@ export default function App() {
                   style={{ width: `${Math.round(audioLevel * 100)}%` }}
                 />
               </div>
-              <span className="text-[10px] text-slate-400 font-mono whitespace-nowrap hidden sm:inline">
-                {rawRms.toFixed(3)}
+              <span
+                className="text-[10px] text-slate-400 font-mono whitespace-nowrap hidden sm:inline"
+                title={`引擎: ${audioEngine} · 增益: ${computeMicGain(sensitivity).toFixed(1)}x`}
+              >
+                {audioEngine === 'worklet' ? 'W' : 'A'} {rawRms.toFixed(3)}
               </span>
               <span className="text-[11px] text-slate-300 min-w-[30px] text-right whitespace-nowrap">
                 {Math.round(pageProgress * 100)}%

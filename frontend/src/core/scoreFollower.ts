@@ -128,7 +128,7 @@ export class ScoreFollower {
   private scratchScores: Float64Array = new Float64Array(0);
   private cursorFrame = 0;
   private lowConfFrames = 0;
-  private ambientFloor = 0.006;
+  private ambientFloor = 0.003;
 
   // Sustain-pedal decay guard
   private prevRms = 0;

@@ -216,6 +216,7 @@ export class MicrophoneAdapter {
   private stream: MediaStream | null = null;
   private ctx: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private preampNode: GainNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private muteGain: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
@@ -223,10 +224,29 @@ export class MicrophoneAdapter {
   private watchdogId: number | null = null;
   private blobUrl: string | null = null;
   private isStopped = false;
+  private gainValue = 1.0;
+  private activeEngine: 'worklet' | 'analyser' = 'worklet';
 
-  public async start(onFrame: (frame: AudioFrame) => void): Promise<void> {
+  public setGain(gain: number): void {
+    this.gainValue = Math.max(0.5, Math.min(20, gain));
+    if (this.preampNode && this.ctx) {
+      this.preampNode.gain.setValueAtTime(this.gainValue, this.ctx.currentTime);
+    }
+  }
+
+  public getActiveEngine(): 'worklet' | 'analyser' {
+    return this.activeEngine;
+  }
+
+  public async start(
+    onFrame: (frame: AudioFrame) => void,
+    options?: { initialGain?: number; onEngineChange?: (engine: 'worklet' | 'analyser') => void }
+  ): Promise<void> {
     if (this.ctx) return;
     this.isStopped = false;
+    if (options?.initialGain !== undefined) {
+      this.gainValue = Math.max(0.5, Math.min(20, options.initialGain));
+    }
 
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
       throw new Error(
@@ -298,6 +318,10 @@ export class MicrophoneAdapter {
     this.stream = stream;
     const source = ctx.createMediaStreamSource(stream);
     this.sourceNode = source;
+    const preamp = ctx.createGain();
+    preamp.gain.value = this.gainValue;
+    source.connect(preamp);
+    this.preampNode = preamp;
 
     // Primary path: AudioWorklet DSP pipeline with 1.2s silent-callback watchdog
     if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
@@ -330,20 +354,24 @@ export class MicrophoneAdapter {
         // Route through silent gain node so WebKit pulls the audio graph without feedback
         const muteGain = ctx.createGain();
         muteGain.gain.value = 0;
-        source.connect(node);
+        preamp.connect(node);
         node.connect(muteGain);
         muteGain.connect(ctx.destination);
 
         this.workletNode = node;
         this.muteGain = muteGain;
+        this.activeEngine = 'worklet';
+        options?.onEngineChange?.('worklet');
 
         // If iPadOS loads the worklet without error yet emits 0 frames, switch to AnalyserNode automatically
         this.watchdogId = window.setTimeout(() => {
           this.watchdogId = null;
-          if (this.isStopped || receivedWorkletFrame || !this.ctx || !this.sourceNode) return;
+          if (this.isStopped || receivedWorkletFrame || !this.ctx || !this.preampNode) return;
           this.teardownWorklet();
           this.ctx.resume().catch(() => {});
-          this.startAnalyserFallback(this.ctx, this.sourceNode, onFrame);
+          this.activeEngine = 'analyser';
+          options?.onEngineChange?.('analyser');
+          this.startAnalyserFallback(this.ctx, this.preampNode, onFrame);
         }, 1200);
         return;
       } catch {
@@ -355,7 +383,9 @@ export class MicrophoneAdapter {
       }
     }
 
-    this.startAnalyserFallback(ctx, source, onFrame);
+    this.activeEngine = 'analyser';
+    options?.onEngineChange?.('analyser');
+    this.startAnalyserFallback(ctx, preamp, onFrame);
   }
 
   private teardownWorklet(): void {
@@ -384,7 +414,7 @@ export class MicrophoneAdapter {
 
   private startAnalyserFallback(
     ctx: AudioContext,
-    source: MediaStreamAudioSourceNode,
+    inputNode: AudioNode,
     onFrame: (frame: AudioFrame) => void
   ): void {
     if (this.analyser) return;
@@ -393,7 +423,7 @@ export class MicrophoneAdapter {
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 16384;
     analyser.smoothingTimeConstant = 0.35;
-    source.connect(analyser);
+    inputNode.connect(analyser);
     this.analyser = analyser;
 
     const timeData = new Float32Array(2048);
@@ -482,6 +512,14 @@ export class MicrophoneAdapter {
     if (this.blobUrl) {
       URL.revokeObjectURL(this.blobUrl);
       this.blobUrl = null;
+    }
+    if (this.preampNode) {
+      try {
+        this.preampNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.preampNode = null;
     }
     if (this.sourceNode) {
       try {

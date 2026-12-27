@@ -73,6 +73,7 @@ from .importers import (
     validate_external_url,
 )
 from .models import OMRJob, PracticeSession, Score, User, UserLibrary
+from .omr_engine import check_omr_service_health, has_pdftoppm
 from .omr_worker import run_omr_pipeline
 from .schemas import (
     AlignAnchorsUpdate,
@@ -778,6 +779,40 @@ def list_score_omr_jobs(
         .all()
     )
     return [OMRJobOut.model_validate(j) for j in jobs]
+
+
+@app.get("/api/omr/status", tags=["omr"])
+def get_omr_service_status(
+    _current_user: User = Depends(get_current_user),
+):
+    info = check_omr_service_health(settings.omr_service_url)
+    info["pdftoppm_available"] = has_pdftoppm()
+    return info
+
+
+@app.get("/api/scores/{score_id}/omr/preview/{page_num}", tags=["omr"])
+def get_score_omr_preview_page(
+    score_id: int,
+    page_num: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    score = db.query(Score).filter(Score.id == score_id).first()
+    if not score:
+        raise HTTPException(status_code=404, detail="乐谱不存在")
+    if not _can_view_score(score, current_user):
+        raise HTTPException(status_code=403, detail="无权查看")
+    total = max(1, int(score.page_count or 1))
+    if page_num < 1 or page_num > total:
+        raise HTTPException(status_code=400, detail=f"页码超出范围（1..{total}）")
+
+    clean_png = settings.omr_work_dir / f"score_{score.id}" / "clean" / f"page-{page_num:03d}.png"
+    if not clean_png.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="尚未生成该页预处理图（请先配置并执行 OMR 识别任务）",
+        )
+    return FileResponse(path=str(clean_png), media_type="image/png")
 
 
 # ---------- External Score Search & Import ----------

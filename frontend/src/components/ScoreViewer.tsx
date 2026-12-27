@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { PageTurner } from '../core/pageTurner';
+import { PageTurner, resolveTapTurnDirection } from '../core/pageTurner';
 import { buildFallbackSystems, detectPageSystems } from '../core/systemDetector';
 import { FollowMode, PageLayout, TurnMode } from '../core/types';
 import {
@@ -329,7 +329,17 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [tapFlash, setTapFlash] = useState<'top' | 'bottom' | 'left' | 'right' | null>(null);
+  const tapFlashTimerRef = useRef<number | null>(null);
   const scannedScoreIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (tapFlashTimerRef.current !== null) {
+        window.clearTimeout(tapFlashTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -479,21 +489,88 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
   const isTopFocused = turnMode === 'half' && showOverlay && visualProgress?.activeHalf === 'top' && !halfView.isPreTurned;
   const isBottomFocused = turnMode === 'half' && showOverlay && visualProgress?.activeHalf === 'bottom';
 
+  const isTapFullScreenMode = turnMode === 'single' || turnMode === 'spread';
+
+  const handleStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isTapFullScreenMode) return;
+    // Ignore clicks on explicit interactive child elements
+    if ((e.target as HTMLElement | null)?.closest('button, a, input, select, textarea')) {
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const dir = resolveTapTurnDirection({
+      turnMode,
+      x,
+      y,
+      width: rect.width,
+      height: rect.height,
+    });
+    if (!dir) return;
+
+    const isPortrait = rect.height > rect.width;
+    const flashZone: 'top' | 'bottom' | 'left' | 'right' = isPortrait
+      ? dir === 'prev'
+        ? 'top'
+        : 'bottom'
+      : dir === 'prev'
+        ? 'left'
+        : 'right';
+
+    setTapFlash(flashZone);
+    if (tapFlashTimerRef.current !== null) {
+      window.clearTimeout(tapFlashTimerRef.current);
+    }
+    tapFlashTimerRef.current = window.setTimeout(() => setTapFlash(null), 220);
+
+    if (dir === 'prev') {
+      onPrevPage();
+    } else {
+      onNextPage();
+    }
+  };
+
   return (
-    <div className="relative w-full h-full flex items-center justify-center overflow-hidden bg-slate-900">
-      {/* Left/Right tap zones for quick manual page turns on iPad */}
-      <button
-        type="button"
-        aria-label="上一页"
-        onClick={onPrevPage}
-        className="absolute left-0 top-0 bottom-0 w-16 z-10 cursor-pointer focus:outline-none hover:bg-white/5 transition-colors"
-      />
-      <button
-        type="button"
-        aria-label="下一页"
-        onClick={onNextPage}
-        className="absolute right-0 top-0 bottom-0 w-16 z-10 cursor-pointer focus:outline-none hover:bg-white/5 transition-colors"
-      />
+    <div
+      onClick={handleStageClick}
+      className={`relative w-full h-full flex items-center justify-center overflow-hidden bg-slate-900 select-none ${
+        isTapFullScreenMode ? 'cursor-pointer' : ''
+      }`}
+    >
+      {/* Subtle tap feedback flash for portrait (top/bottom) and landscape (left/right) turns */}
+      {tapFlash && (
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute z-30 bg-white/10 transition-opacity duration-200 ${
+            tapFlash === 'top'
+              ? 'inset-x-0 top-0 h-1/2 border-b border-white/20'
+              : tapFlash === 'bottom'
+                ? 'inset-x-0 bottom-0 h-1/2 border-t border-white/20'
+                : tapFlash === 'left'
+                  ? 'inset-y-0 left-0 w-1/2 border-r border-white/20'
+                  : 'inset-y-0 right-0 w-1/2 border-l border-white/20'
+          }`}
+        />
+      )}
+
+      {/* Edge tap zones reserved for half-page mode (single/spread use full-screen portrait/landscape halves) */}
+      {!isTapFullScreenMode && (
+        <>
+          <button
+            type="button"
+            aria-label="上一页"
+            onClick={onPrevPage}
+            className="absolute left-0 top-0 bottom-0 w-16 z-10 cursor-pointer focus:outline-none hover:bg-white/5 transition-colors"
+          />
+          <button
+            type="button"
+            aria-label="下一页"
+            onClick={onNextPage}
+            className="absolute right-0 top-0 bottom-0 w-16 z-10 cursor-pointer focus:outline-none hover:bg-white/5 transition-colors"
+          />
+        </>
+      )}
 
       {/* L1 Edge Vertical Progress Rail with 68% Pre-Turn and 92% Auto-Turn ticks */}
       {showOverlay && (

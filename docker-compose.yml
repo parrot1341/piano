@@ -15,6 +15,8 @@ services:
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1}
       PIANO_HTTP_PROXY: ${PIANO_HTTP_PROXY:-}
       PIANO_HTTPS_PROXY: ${PIANO_HTTPS_PROXY:-}
+      PIANO_OMR_SERVICE_URL: ${PIANO_OMR_SERVICE_URL:-}
+      PIANO_OMR_TIMEOUT_SEC: ${PIANO_OMR_TIMEOUT_SEC:-300}
     volumes:
       # 飞牛 fnOS 建议挂载到共享存储目录，便于备份乐谱与数据库
       - ./data:/data
@@ -48,3 +50,14 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./caddy_data:/data
       - ./caddy_config:/config
+
+  # 可选 OMR 自动识别容器（默认不启动，需时执行 docker compose --profile omr up -d --build）
+  omr:
+    profiles: ["omr"]
+    build:
+      context: ./omr-service
+      dockerfile: Dockerfile
+    container_name: piano-omr
+    restart: unless-stopped
+    expose:
+      - "8090"

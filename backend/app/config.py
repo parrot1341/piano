@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     max_batch_uncompressed_bytes: int = 500 * 1024 * 1024
     max_batch_files: int = 300
 
+    # Optional external OMR microservice (e.g. http://omr:8090 with --profile omr)
+    omr_service_url: str | None = None
+    omr_timeout_sec: int = 300
+
     model_config = SettingsConfigDict(env_prefix="PIANO_", env_file=".env", extra="ignore")
 
     @property
@@ -62,6 +66,10 @@ class Settings(BaseSettings):
     @property
     def batch_sessions_dir(self) -> Path:
         return self.data_dir / "batch_sessions"
+
+    @property
+    def omr_work_dir(self) -> Path:
+        return self.data_dir / "omr_work"
 
 
 settings = Settings()

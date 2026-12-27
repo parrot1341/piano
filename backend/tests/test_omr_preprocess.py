@@ -1,0 +1,114 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.omr_engine import (
+    OMREngineError,
+    _encode_multipart,
+    call_omr_recognize_images,
+    check_omr_service_health,
+)
+from app.omr_preprocess import (
+    PreprocessConfig,
+    apply_staff_band_mask,
+    clean_rgb_bytes_to_mask,
+    detect_staff_bands_from_mask,
+    strip_outer_dark_borders,
+)
+
+
+class TestOMRPreprocess(unittest.TestCase):
+    def test_clean_rgb_strips_color_and_watermark_keeps_black_ink(self):
+        # 4x1 image: [black ink, orange annotation, light-gray watermark, white bg]
+        pixels = bytes([
+            15, 15, 15,      # dark neutral ink -> KEEP (0)
+            240, 120, 30,    # orange annotation -> REMOVE (255)
+            215, 215, 215,   # light-gray watermark -> REMOVE (255)
+            255, 255, 255,   # white background -> 255
+        ])
+        mask, kept, rem_color, rem_wm = clean_rgb_bytes_to_mask(pixels, 4, 1)
+        self.assertEqual(list(mask), [0, 255, 255, 255])
+        self.assertEqual(kept, 1)
+        self.assertEqual(rem_color, 1)
+        self.assertEqual(rem_wm, 1)
+
+    def test_strip_outer_dark_borders(self):
+        # 20x10 mask with 2 solid black columns on each side and white center
+        w, h = 20, 10
+        mask = bytearray([255]) * (w * h)
+        for y in range(h):
+            for x in (0, 1, 18, 19):
+                mask[y * w + x] = 0
+        # Add one dark pixel in the middle that must NOT be stripped
+        mask[5 * w + 10] = 0
+
+        removed = strip_outer_dark_borders(mask, w, h, max_border_fraction=0.15)
+        self.assertEqual(removed, 4)
+        self.assertEqual(mask[0], 255)
+        self.assertEqual(mask[19], 255)
+        self.assertEqual(mask[5 * w + 10], 0)
+
+    def test_detect_staff_bands_and_mask_jianpu(self):
+        # Synthetic 100x200 page with one 5-line grand staff at y=30..70 and short Jianpu noise at y=130..145
+        w, h = 100, 200
+        mask = bytearray([255]) * (w * h)
+        for y in (30, 34, 38, 42, 46, 56, 60, 64, 68, 72):
+            for x in range(10, 90):
+                mask[y * w + x] = 0
+        # Short Jianpu digits (below staff_line_row_ratio=0.28)
+        for y in (130, 134, 138):
+            for x in range(40, 50):
+                mask[y * w + x] = 0
+
+        cfg = PreprocessConfig(pad_top_ratio=0.02, pad_bottom_ratio=0.02)
+        bands = detect_staff_bands_from_mask(mask, w, h, config=cfg)
+        self.assertEqual(len(bands), 1)
+        y0, y1 = bands[0]
+        self.assertLessEqual(y0, 30)
+        self.assertGreaterEqual(y1, 72)
+
+        apply_staff_band_mask(mask, w, h, bands)
+        # Staff ink preserved, Jianpu noise wiped out
+        self.assertEqual(mask[30 * w + 20], 0)
+        self.assertEqual(mask[130 * w + 45], 255)
+
+
+class TestOMREngineAdapter(unittest.TestCase):
+    def test_health_unconfigured(self):
+        info = check_omr_service_health(None)
+        self.assertFalse(info["configured"])
+        self.assertFalse(info["available"])
+
+    def test_encode_multipart_and_recognize_json_response(self):
+        body, ctype = _encode_multipart([("files", "p1.png", b"\x89PNG", "image/png")])
+        self.assertIn("multipart/form-data; boundary=", ctype)
+        self.assertIn(b"filename=\"p1.png\"", body)
+        self.assertIn(b"\x89PNG", body)
+
+        fake_xml = "<score-partwise><part id='P1'><measure number='1'/></part></score-partwise>"
+        fake_resp = mock.MagicMock()
+        fake_resp.headers = {"Content-Type": "application/json"}
+        fake_resp.read.return_value = json.dumps({"engine": "homr-v1", "musicxml": fake_xml}).encode("utf-8")
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.__exit__.return_value = False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "clean-001.png"
+            p.write_bytes(b"\x89PNG\r\n\x1a\n")
+            with mock.patch("urllib.request.urlopen", return_value=fake_resp):
+                xml_bytes, engine = call_omr_recognize_images("http://omr:8090", [p])
+        self.assertEqual(engine, "homr-v1")
+        self.assertIn(b"<score-partwise>", xml_bytes)
+
+    def test_recognize_requires_service_url_and_images(self):
+        with self.assertRaises(OMREngineError):
+            call_omr_recognize_images("", [])
+
+
+if __name__ == "__main__":
+    unittest.main()

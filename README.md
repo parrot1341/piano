@@ -16,7 +16,7 @@ piano/
 │   │   │   ├── scoreFollower.ts   # 12 维 Chroma + Onset 折扣前向 Viterbi / Online DTW 跟弹引擎
 │   │   │   ├── systemDetector.ts  # 大谱表自动检测 v2（水平投影 + 5 线峰值 + 纵线桥接 + 离群过滤）
 │   │   │   ├── visualProgress.ts  # L1/L2 进度、双谱行高联动扩展、智能半页切分与投影映射
-│   │   │   ├── pageTurner.ts      # 单页 / 半页预翻（动态切分比例）/ 横屏双页状态机
+│   │   │   ├── pageTurner.ts      # 单页 / 半页预翻（动态切分比例）/ 双页状态机 + 竖/横屏点击翻页判断
 │   │   │   ├── offlineLogic.ts    # 离线缓存 URL 解析、曲库快照合并/检索与同步队列合并逻辑
 │   │   │   └── types.ts           # 领域模型、OverlayMode、曲集拆书与批量导入类型、CURRENT_LAYOUT_VERSION=2
 │   │   ├── platform/          # 平台适配层（AudioWorklet 4x 降采样 FFT、Wake Lock、CacheStorage 与离线存储）
@@ -26,19 +26,22 @@ piano/
 │   │   │   └── wakeLock.ts        # Screen Wake Lock 防熄屏
 │   │   ├── api/               # REST API 客户端（含离线回退与 ApiError，对应后端 OpenAPI 契约）
 │   │   └── components/        # ScoreViewer、LibraryDrawer、AlignCalibratorModal、BookSplitterModal 与 BatchImportModal
-│   └── tests/                 # 核心算法 Node 单元测试（scoreFollower / systemDetector / offlineLogic）
+│   └── tests/                 # 核心算法 Node 单元测试（scoreFollower / systemDetector / offlineLogic / pageTurner）
 ├── backend/                   # FastAPI + SQLite + JWT + 对齐特征包编译 & 布局持久化
 │   ├── app/
 │   │   ├── align_builder.py   # 纯 Python 标准库解析 .mid/.zip(多乐章)/.musicxml/.mxl/.json 并生成对齐包
 │   │   ├── book_splitter.py   # 大型 PDF 曲集分析与拆书（书签/文本层版式启发式 + 懒加载 pypdf 切分）
 │   │   ├── batch_importer.py  # 批量曲谱导入与识别（多文件/ZIP 中文解压/服务端目录扫描 + 同名对齐轨配对）
+│   │   ├── omr_preprocess.py  # 教学双谱 OMR 预处理（去彩色批注/去水印/去黑边/隔离五线谱行）
+│   │   ├── omr_engine.py      # 纯标准库 OMR 微服务 HTTP 适配器（对接 Homr / oemer / Audiveris）
 │   │   ├── importers/         # 外部曲谱导入（SSRF 防护 HTTP 客户端、Mutopia 搜索解析、JSON 去重注册表）
 │   │   ├── auth.py            # bcrypt + PyJWT 认证与管理员权限校验
 │   │   ├── models.py          # 用户、全局曲库、我的曲库、OMR 任务、演奏会话（预留打分）
 │   │   ├── schemas.py         # OpenAPI 请求/响应契约（含 layout_version、外部导入、曲集拆书与批量导入模型）
-│   │   ├── omr_worker.py      # 后台特征包编译流水线（阶段 3 接入 Homr/Audiveris）
+│   │   ├── omr_worker.py      # 后台对齐特征包编译与 P2 OMR 自动识别流水线
 │   │   └── main.py            # RESTful API 与文档 (/docs, /openapi.json)
-│   └── tests/                 # 后端单元测试（test_align_builder / test_layout_schema / test_external_importers / test_book_splitter / test_batch_importer）
+│   └── tests/                 # 后端单元测试（align / layout / external / book_splitter / batch_importer / omr_preprocess）
+├── omr-service/               # 可选 Homr OMR 独立识别容器（docker compose --profile omr 启用）
 ├── docs/                      # 项目盘点与开发计划 Word 文档
 ├── docker-compose.yml         # 飞牛 x64 一键部署（8088 HTTP + 9443 Caddy 局域网 HTTPS + 可选代理透传）
 ├── Caddyfile                  # 局域网自签 HTTPS（含 default_sni 适配 iPad IP 访问）
@@ -106,6 +109,11 @@ piano/
 - **自动元数据识别与去重**（`backend/app/batch_importer.py`）：自动清洗文件名前缀序号（`01_`、`第01首_`）与后缀调号，遇到 `page_1-4.pdf` / `scan_001.pdf` 等通用文件名时优先采用 PDF 首页文本层或元数据识别曲名并过滤软件垃圾元数据（如 `Microsoft Word` / `CamScanner`），同时比对现有曲库标记同名疑似重复项（同名且同页数默认取消勾选）。
 - **可视化校对与逐首容错入库**（`BatchImportModal.tsx`）：支持逐曲编辑曲名/调号/作曲家/标签、一键换用首页识别曲名、按需单页预览（16 页内存缓存）及批量选择（全选 / 仅选未入库 / 清空）；提交时逐首事务入库并自动编译同名对齐轨（单个对齐轨或文件异常不会中断其余曲目）。
 
+### 9. P2：教学双谱 OMR 预处理、可选 Homr 容器 & 竖/横屏点击翻页
+- **教学双谱预处理**（`backend/app/omr_preprocess.py`）：针对带彩色批注（橘/绿/粉）与浅灰水印的「五线谱 + 简谱」教学谱，纯 Python + 懒加载 Pillow 完成 **色度去彩批注 → 亮度去浅灰水印（`max_luminance=185`）→ 去左右黑边 → 水平投影隔离五线谱行（去除简谱）**。
+- **可选 OMR 容器服务**（`omr-service/` + `docker-compose.yml` `profiles: ["omr"]`）：默认 `docker compose up -d --build` 保持轻量不拉取 OMR 依赖；需要自动识谱时执行 `docker compose --profile omr up -d --build` 并在 `.env` 配置 `PIANO_OMR_SERVICE_URL=http://omr:8090`，即可由 `omr_worker.py` 自动完成「PDF → 预处理 → Homr → MusicXML → `build_alignment_pack`」。
+- **单页 / 双页全屏点击翻页**（`pageTurner.ts` + `ScoreViewer.tsx`）：演奏时在**单页**或**双页**模式下，**竖屏**点击上半屏 = 上一页、下半屏 = 下一页；**横屏**点击左半屏 = 上一页、右半屏 = 下一页（附 220 ms 轻微半屏闪烁反馈）；半页预翻模式保留左右边缘热区避免误触。
+
 ---
 
 ## 核心 API 一览（契约见 `/docs` 与 `/openapi.json`）
@@ -120,7 +128,7 @@ piano/
 | 对齐 / 校准 | `GET /api/scores/{id}/align-pack`、`POST /api/scores/{id}/align`、`PUT /api/scores/{id}/align-anchors` | 懒编译/读取特征包、绑定/更新对齐轨、页码锚点校准 |
 | 谱面布局 | `GET/PUT /api/scores/{id}/layout` | 读取/保存大谱表行坐标与行级小节微调（含 `layout_version=2`） |
 | 我的曲库 | `POST/DELETE/PATCH /api/library/{id}` | 收藏入库/移出、保存翻页模式与上次页码 |
-| OMR / 会话 | `POST /api/scores/{id}/omr/retry`、`GET /api/scores/{id}/omr/jobs`、`POST/GET /api/sessions` | 异步任务监控、预留给未来打分引擎的练习日志 |
+| OMR / 会话 | `GET /api/omr/status`、`GET /api/scores/{id}/omr/preview/{p}`、`POST /api/scores/{id}/omr/retry`、`GET /api/scores/{id}/omr/jobs`、`POST/GET /api/sessions` | OMR 服务健康检测、去色预处理图预览、异步识别任务与未来打分练习日志 |
 | 管理员 | `GET/PATCH /api/admin/users`、`GET /api/admin/omr-jobs` | 用户启停/改角色/重置密码与任务列表 |
 
 ---
@@ -140,12 +148,16 @@ tailscale serve --bg --https=8443 http://127.0.0.1:8088
 ```bash
 cd /vol1/1000/Docker/piano && git pull && docker compose up -d --build
 ```
+- **如需启用 P2 OMR 自动识别容器**（可选，需在 `.env` 设置 `PIANO_OMR_SERVICE_URL=http://omr:8090`）：
+  ```bash
+  docker compose --profile omr up -d --build
+  ```
 - **若本地改过 `Caddyfile` 导致 pull 冲突**：`git checkout -- Caddyfile && git pull && docker compose up -d --build`
 - **若飞牛直连 GitHub 卡死**：
   ```bash
   curl -L https://github.com/parrot1341/piano/archive/refs/heads/main.tar.gz -o /tmp/p.tar.gz
   tar -xzf /tmp/p.tar.gz -C /tmp
-  cp -r /tmp/piano-main/{backend,frontend,docker-compose.yml,README.md} .
+  cp -r /tmp/piano-main/{backend,frontend,omr-service,docker-compose.yml,README.md} .
   rm -rf /tmp/piano-main /tmp/p.tar.gz
   docker compose up -d --build
   ```
@@ -156,15 +168,16 @@ cd /vol1/1000/Docker/piano && git pull && docker compose up -d --build
 ## 本地开发与测试基线
 
 ```bash
-# 后端编译与单元测试（当前 test_align_builder 3 + test_layout_schema 2 + test_external_importers 9 + test_book_splitter 6 + test_batch_importer 6 = 26/26 通过）
-cd backend && python3 -m py_compile app/*.py app/importers/*.py && python3 -m unittest discover -s tests -v
+# 后端编译与单元测试（当前 32/32 通过）
+cd backend && python3 -m py_compile app/*.py app/importers/*.py ../omr-service/server.py && python3 -m unittest discover -s tests -v
 
-# 前端核心算法测试（当前 scoreFollower 5/5 + systemDetector 6/6 + offlineLogic 6/6 通过）
+# 前端核心算法测试（当前 scoreFollower 5/5 + systemDetector 6/6 + offlineLogic 6/6 + pageTurner 4/4 通过）
 cd frontend && npm install
 ./node_modules/.bin/esbuild tests/scoreFollower.test.ts --bundle --platform=node --format=esm --outfile=/tmp/scoreFollower.test.mjs && node --test /tmp/scoreFollower.test.mjs
 ./node_modules/.bin/esbuild tests/systemDetector.test.ts --bundle --platform=node --format=esm --outfile=/tmp/systemDetector.test.mjs && node --test /tmp/systemDetector.test.mjs
 ./node_modules/.bin/esbuild tests/offlineLogic.test.ts --bundle --platform=node --format=esm --outfile=/tmp/offlineLogic.test.mjs && node --test /tmp/offlineLogic.test.mjs
-rm -f /tmp/scoreFollower.test.mjs /tmp/systemDetector.test.mjs /tmp/offlineLogic.test.mjs
+./node_modules/.bin/esbuild tests/pageTurner.test.ts --bundle --platform=node --format=esm --outfile=/tmp/pageTurner.test.mjs && node --test /tmp/pageTurner.test.mjs
+rm -f /tmp/scoreFollower.test.mjs /tmp/systemDetector.test.mjs /tmp/offlineLogic.test.mjs /tmp/pageTurner.test.mjs
 
 # 前端生产构建（tsc -b && vite build + PWA）
 npm run build
@@ -193,6 +206,6 @@ npm run build
 2. ~~**P1.5 — PWA 完整离线运行支持**~~（已完成）：预缓存 `pdf.worker.min-*.js`、`NetworkFirst` 超时与 `ignoreSearch`、Nginx 校验头、会话/曲库快照镜像、主动单曲/批量缓存与 `离线可用` 徽章、离线状态提示及重连自动补传队列。
 3. ~~**Step 1 — 大型 PDF 曲集自动拆书 + 双谱联动游标 & 智能半页切分**~~（已完成）：支持 300 MB 上传 / NAS `inbox` 扫描、书签与文本层版式三级识别、按需单页预览与批量入库、`光标:双谱` 联动框选及空白带智能半页切分。
 4. ~~**批量导入与自动识别**~~（已完成）：支持多文件上传、ZIP 压缩包上传（兼容 UTF-8 / GB18030 中文与子目录标签）及服务端 `/vol1/1000/Docker/piano/data/batch_import/` 扫描、首页曲名/调号识别、同名对齐轨配对、重复检测与逐首容错入库。
-5. **P2 — 阶段 3（OMR 扫描谱自动识别 & 教学双谱预处理）**：针对带彩色批注与浅灰水印的教学双谱，先做去色保留深色中性音符 + 仅裁剪五线谱区域，再在 x86_64 飞牛上以独立容器接入 **Homr / oemer / Audiveris** 批量队列，升级 `omr_worker.py` 完成「PDF → 预处理 → MusicXML → 复用 `build_alignment_pack`」。
+5. ~~**P2 — 阶段 3（OMR 预处理 & 可选 Homr 容器接入）+ 竖/横屏点击翻页**~~（已完成）：完成教学双谱去色/去水印/去黑边/隔离五线谱预处理（已在真实样例图上验证）、可选 `omr-service/` 容器（`--profile omr`）与 `omr_worker.py` 全链路串联、以及单/双页模式竖屏上下/横屏左右点击翻页。
 6. **P3 — 练琴体验与运维优化**：反复记号展开策略、行级边界可视化拖拽微调（解决紧凑排版末行紧贴底栏问题）、示范音频导入（Audio-to-Audio Chroma 模板）、可选 GitHub Actions 自动推送 x64 镜像至 GHCR。
 7. **P4 — 阶段 4（演奏打分与原生迁移）**：基于已预留的 `AlignmentEvent` 与 `practice_sessions` 实现独立 `ScoringEngine`；按需通过 **Capacitor** 套壳（替换为 `AVAudioEngine`）或基于 OpenAPI 契约重写原生 **SwiftUI** 客户端。

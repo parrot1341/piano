@@ -1,18 +1,32 @@
 """
-Asynchronous alignment pack builder & future OMR job runner.
+Asynchronous alignment pack builder & containerized OMR job runner.
 
 Phase 2: Compiles bound .mid/.musicxml/.mxl/.json alignment tracks into
          80 ms 12-dim L2-normalized Chroma + Onset + Page Anchor JSON packs
          (`settings.align_dir / f"score_{score.id}.align.json"`).
-Phase 3: When no alignment track is bound, invoke a containerized OMR engine
-         (Homr / oemer / Audiveris) on the x86_64 fnOS host to generate MusicXML
-         and feed it straight into `build_alignment_pack`.
+Phase 3 (P2): When no alignment track is bound (or retry is requested with OMR
+         service configured), runs dual-notation preprocessing (strips colored
+         teaching annotations, watermarks, and Jianpu lines) and delegates to
+         the optional `omr-service` HTTP container (`PIANO_OMR_SERVICE_URL`)
+         to produce MusicXML and feed it straight into `build_alignment_pack`.
 """
+from __future__ import annotations
+
 import json
+import uuid
+from pathlib import Path
+
 from .align_builder import build_alignment_pack
 from .config import settings
 from .database import SessionLocal
 from .models import OMRJob, Score
+from .omr_engine import (
+    call_omr_recognize_images,
+    call_omr_recognize_pdf,
+    has_pdftoppm,
+    render_pdf_to_pngs,
+)
+from .omr_preprocess import preprocess_teaching_score_image
 
 
 def run_omr_pipeline(job_id: int) -> None:
@@ -26,14 +40,17 @@ def run_omr_pipeline(job_id: int) -> None:
             return
 
         job.status = "processing"
-        job.progress = 25
+        job.progress = 20
         score.omr_status = "processing"
         if score.align_filename:
             score.omr_message = "正在解析对齐轨并生成 12 维 Chroma 特征包..."
+        elif settings.omr_service_url:
+            score.omr_message = "正在执行教学双谱去色预处理并调用 OMR 识别..."
         else:
             score.omr_message = "正在检查扫描页面..."
         db.commit()
 
+        # 1. If an alignment track is already bound, compile it directly (Phase 2 fast path)
         if score.align_filename:
             source_path = settings.align_dir / score.align_filename
             if not source_path.exists():
@@ -52,13 +69,82 @@ def run_omr_pipeline(job_id: int) -> None:
             job.status = "ready"
             score.omr_status = "ready"
             score.omr_message = f"对齐特征包已就绪（共 {pack['total_measures']} 小节）"
-        else:
-            job.engine = "stub-v1"
+            db.commit()
+            return
+
+        # 2. If no alignment track is bound, run Phase 3 OMR when service URL is configured
+        service_url = (settings.omr_service_url or "").strip()
+        if service_url:
+            pdf_path = settings.pdf_dir / score.pdf_filename
+            if not pdf_path.exists():
+                raise FileNotFoundError(f"PDF 文件缺失: {score.pdf_filename}")
+
+            work_dir = settings.omr_work_dir / f"score_{score.id}"
+            raw_dir = work_dir / "raw"
+            clean_dir = work_dir / "clean"
+            clean_paths: list[Path] = []
+            stats_list: list[dict] = []
+
+            if has_pdftoppm():
+                raw_pngs = render_pdf_to_pngs(
+                    pdf_path,
+                    raw_dir,
+                    dpi=220,
+                    max_pages=max(1, min(20, score.page_count or 1)),
+                )
+                for idx, raw_png in enumerate(raw_pngs, start=1):
+                    out_png = clean_dir / f"page-{idx:03d}.png"
+                    st = preprocess_teaching_score_image(raw_png, out_png)
+                    clean_paths.append(out_png)
+                    stats_list.append(st.to_dict())
+
+                job.progress = 55
+                score.omr_message = f"已完成 {len(clean_paths)} 页去色/裁谱预处理，正在识别音符..."
+                db.commit()
+
+                musicxml_bytes, engine_name = call_omr_recognize_images(
+                    service_url,
+                    clean_paths,
+                    timeout_sec=settings.omr_timeout_sec,
+                )
+            else:
+                job.progress = 40
+                score.omr_message = "正在提交 PDF 至 OMR 容器进行渲染与识别..."
+                db.commit()
+                musicxml_bytes, engine_name = call_omr_recognize_pdf(
+                    service_url,
+                    pdf_path,
+                    timeout_sec=settings.omr_timeout_sec,
+                )
+
+            settings.align_dir.mkdir(parents=True, exist_ok=True)
+            align_filename = f"{uuid.uuid4().hex}.musicxml"
+            align_path = settings.align_dir / align_filename
+            align_path.write_bytes(musicxml_bytes)
+
+            pack = build_alignment_pack(
+                source_path=align_path,
+                score_id=score.id,
+                page_count=max(1, score.page_count or 1),
+            )
+            pack_path = settings.align_dir / f"score_{score.id}.align.json"
+            pack_path.write_text(json.dumps(pack, ensure_ascii=False), encoding="utf-8")
+
+            score.align_filename = align_filename
+            job.engine = engine_name
             job.progress = 100
             job.status = "ready"
-            score.omr_status = "manual_only"
-            score.omr_message = "PDF 已入库（绑定 .mid/.musicxml 对齐轨即可启用精准跟弹；阶段 3 将接入 OMR 自动识别）"
+            score.omr_status = "ready"
+            score.omr_message = f"OMR 自动识别完成（{engine_name}，共 {pack['total_measures']} 小节）"
+            db.commit()
+            return
 
+        # 3. Graceful fallback when no alignment track and no OMR service configured
+        job.engine = "stub-v1"
+        job.progress = 100
+        job.status = "ready"
+        score.omr_status = "manual_only"
+        score.omr_message = "PDF 已入库（绑定 .mid/.musicxml 对齐轨即可精准跟弹；或启动 --profile omr 并配置 PIANO_OMR_SERVICE_URL 启用自动 OMR）"
         db.commit()
     except Exception as exc:  # pragma: no cover
         db.rollback()

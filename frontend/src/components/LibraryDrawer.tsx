@@ -13,9 +13,12 @@ import {
   Shield,
   Music,
   Link2,
+  Download,
+  ExternalLink,
+  Loader2,
 } from 'lucide-react';
 import { api } from '../api/client';
-import { OMRJob, Score, User, Visibility } from '../core/types';
+import { ExternalSearchItem, OMRJob, Score, User, Visibility } from '../core/types';
 
 interface LibraryDrawerProps {
   open: boolean;
@@ -34,6 +37,9 @@ interface LibraryDrawerProps {
 }
 
 type DrawerTab = 'library' | 'import' | 'admin';
+type ImportMode = 'local' | 'mutopia' | 'url';
+
+const MUTOPIA_QUICK_PICKS = ['Elise', 'BWV 846', 'Chopin', 'Moonlight'];
 
 export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   open,
@@ -51,6 +57,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   onAuthChange,
 }) => {
   const [tab, setTab] = useState<DrawerTab>('library');
+  const [importMode, setImportMode] = useState<ImportMode>('local');
   const [alignBusyId, setAlignBusyId] = useState<number | null>(null);
   const [alignFeedback, setAlignFeedback] = useState<string | null>(null);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
@@ -68,6 +75,23 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const [alignFile, setAlignFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [importMsg, setImportMsg] = useState<string | null>(null);
+
+  // Mutopia search & import state
+  const [mutopiaQuery, setMutopiaQuery] = useState('');
+  const [mutopiaSearching, setMutopiaSearching] = useState(false);
+  const [mutopiaItems, setMutopiaItems] = useState<ExternalSearchItem[]>([]);
+  const [mutopiaSearched, setMutopiaSearched] = useState(false);
+  const [mutopiaImportingId, setMutopiaImportingId] = useState<string | null>(null);
+  const [mutopiaMsg, setMutopiaMsg] = useState<{ text: string; isError?: boolean } | null>(null);
+
+  // Direct URL import state
+  const [urlPdf, setUrlPdf] = useState('');
+  const [urlAlign, setUrlAlign] = useState('');
+  const [urlTitle, setUrlTitle] = useState('');
+  const [urlComposer, setUrlComposer] = useState('');
+  const [urlTags, setUrlTags] = useState('');
+  const [urlImporting, setUrlImporting] = useState(false);
+  const [urlMsg, setUrlMsg] = useState<{ text: string; isError?: boolean } | null>(null);
 
   // Admin state
   const [adminUsers, setAdminUsers] = useState<User[]>([]);
@@ -130,6 +154,108 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
       setImportMsg(err instanceof Error ? err.message : '上传失败');
     } finally {
       setUploading(false);
+    }
+  };
+
+  const runMutopiaSearch = async (queryText: string) => {
+    const trimmed = queryText.trim();
+    if (!trimmed) {
+      setMutopiaMsg({ text: '请输入曲名、作曲家或作品号（如 Elise、BWV 846、Chopin）', isError: true });
+      return;
+    }
+    setMutopiaQuery(trimmed);
+    setMutopiaSearching(true);
+    setMutopiaMsg(null);
+    try {
+      const res = await api.searchExternalScores(trimmed, 'mutopia', 15);
+      setMutopiaItems(res.items);
+      setMutopiaSearched(true);
+      if (res.items.length === 0) {
+        setMutopiaMsg({ text: `未在 Mutopia 钢琴曲库中找到与“${trimmed}”匹配的作品` });
+      }
+    } catch (err) {
+      setMutopiaMsg({
+        text: err instanceof Error ? err.message : '搜索失败，请检查 NAS 网络或代理配置',
+        isError: true,
+      });
+    } finally {
+      setMutopiaSearching(false);
+    }
+  };
+
+  const handleMutopiaImport = async (item: ExternalSearchItem) => {
+    setMutopiaImportingId(item.external_id);
+    setMutopiaMsg(null);
+    try {
+      const res = await api.importExternalScore({
+        source: 'mutopia',
+        external_id: item.external_id,
+        pdf_url: item.pdf_url,
+        align_url: item.align_url ?? null,
+        title: item.title,
+        composer: item.composer,
+        tags: item.style ? [item.style, 'Mutopia'] : ['Mutopia'],
+        visibility,
+        add_to_library: true,
+      });
+      setMutopiaItems((prev) =>
+        prev.map((x) =>
+          x.external_id === item.external_id
+            ? { ...x, already_imported_score_id: res.score.id }
+            : x
+        )
+      );
+      setMutopiaMsg({ text: res.message, isError: res.align_status === 'failed' });
+      await onRefreshScores();
+      onSelectScore(res.score);
+      if (res.align_status !== 'failed') {
+        setTab('library');
+      }
+    } catch (err) {
+      setMutopiaMsg({
+        text: err instanceof Error ? err.message : '导入失败',
+        isError: true,
+      });
+    } finally {
+      setMutopiaImportingId(null);
+    }
+  };
+
+  const handleUrlImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!urlPdf.trim()) {
+      setUrlMsg({ text: '请填写 PDF 直链 URL', isError: true });
+      return;
+    }
+    setUrlImporting(true);
+    setUrlMsg(null);
+    try {
+      const res = await api.importExternalScore({
+        source: 'url',
+        pdf_url: urlPdf.trim(),
+        align_url: urlAlign.trim() || null,
+        title: urlTitle.trim() || null,
+        composer: urlComposer.trim() || null,
+        tags: urlTags.trim() || null,
+        visibility,
+        add_to_library: true,
+      });
+      setUrlPdf('');
+      setUrlAlign('');
+      setUrlTitle('');
+      setUrlComposer('');
+      setUrlTags('');
+      setUrlMsg({ text: res.message });
+      await onRefreshScores();
+      onSelectScore(res.score);
+      setTab('library');
+    } catch (err) {
+      setUrlMsg({
+        text: err instanceof Error ? err.message : '直链下载失败',
+        isError: true,
+      });
+    } finally {
+      setUrlImporting(false);
     }
   };
 
@@ -475,78 +601,372 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
           {tab === 'import' && (
             <div className="space-y-4">
               {!user ? (
-                <p className="text-sm text-slate-400">请先在上方登录后再上传扫描版乐谱。</p>
+                <p className="text-sm text-slate-400">请先在上方登录后再导入乐谱。</p>
               ) : (
-                <form onSubmit={handleUpload} className="space-y-3">
-                  <div>
-                    <label className="block text-xs text-slate-300 mb-1">曲名 *</label>
-                    <input
-                      value={title}
-                      onChange={(e) => setTitle(e.target.value)}
-                      placeholder="例如：月光奏鸣曲 第一乐章"
-                      className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
-                      required
-                    />
+                <>
+                  {/* 3-mode import switcher */}
+                  <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-950/70 border border-slate-800">
+                    {(
+                      [
+                        { key: 'local', label: '本地上传' },
+                        { key: 'mutopia', label: 'Mutopia 曲库' },
+                        { key: 'url', label: '直链 URL' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.key}
+                        type="button"
+                        onClick={() => setImportMode(m.key)}
+                        className={`py-1.5 px-2 rounded-lg text-xs font-medium transition-colors ${
+                          importMode === m.key
+                            ? 'bg-amber-500 text-slate-950'
+                            : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
                   </div>
-                  <div>
-                    <label className="block text-xs text-slate-300 mb-1">作曲家</label>
-                    <input
-                      value={composer}
-                      onChange={(e) => setComposer(e.target.value)}
-                      placeholder="例如：贝多芬"
-                      className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-300 mb-1">标签（逗号分隔）</label>
-                    <input
-                      value={tags}
-                      onChange={(e) => setTags(e.target.value)}
-                      placeholder="古典, 奏鸣曲, 练习曲"
-                      className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-300 mb-1">可见范围</label>
-                    <select
-                      value={visibility}
-                      onChange={(e) => setVisibility(e.target.value as Visibility)}
-                      className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
-                    >
-                      <option value="public">公共曲库（其他账号可挑选入库）</option>
-                      <option value="private">仅自己可见</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-300 mb-1">扫描版乐谱 PDF *</label>
-                    <input
-                      type="file"
-                      accept="application/pdf,.pdf"
-                      onChange={(e) => setPdfFile(e.target.files?.[0] || null)}
-                      className="w-full text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-700 file:text-slate-100"
-                      required
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-300 mb-1">
-                      可选对齐轨（.mid / .musicxml / .json）
-                    </label>
-                    <input
-                      type="file"
-                      accept=".mid,.midi,.musicxml,.xml,.mxl,.json"
-                      onChange={(e) => setAlignFile(e.target.files?.[0] || null)}
-                      className="w-full text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-700 file:text-slate-100"
-                    />
-                  </div>
-                  {importMsg && <p className="text-xs text-amber-300">{importMsg}</p>}
-                  <button
-                    type="submit"
-                    disabled={uploading}
-                    className="w-full py-2.5 rounded-xl bg-amber-500 text-slate-950 font-medium text-sm hover:bg-amber-400 disabled:opacity-50"
-                  >
-                    {uploading ? '正在上传并排队识别...' : '上传并加入曲库'}
-                  </button>
-                </form>
+
+                  {importMode === 'local' && (
+                    <form onSubmit={handleUpload} className="space-y-3">
+                      <div>
+                        <label className="block text-xs text-slate-300 mb-1">曲名 *</label>
+                        <input
+                          value={title}
+                          onChange={(e) => setTitle(e.target.value)}
+                          placeholder="例如：月光奏鸣曲 第一乐章"
+                          className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-300 mb-1">作曲家</label>
+                        <input
+                          value={composer}
+                          onChange={(e) => setComposer(e.target.value)}
+                          placeholder="例如：贝多芬"
+                          className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-300 mb-1">标签（逗号分隔）</label>
+                        <input
+                          value={tags}
+                          onChange={(e) => setTags(e.target.value)}
+                          placeholder="古典, 奏鸣曲, 练习曲"
+                          className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-300 mb-1">可见范围</label>
+                        <select
+                          value={visibility}
+                          onChange={(e) => setVisibility(e.target.value as Visibility)}
+                          className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                        >
+                          <option value="public">公共曲库（其他账号可挑选入库）</option>
+                          <option value="private">仅自己可见</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-300 mb-1">扫描版乐谱 PDF *</label>
+                        <input
+                          type="file"
+                          accept="application/pdf,.pdf"
+                          onChange={(e) => setPdfFile(e.target.files?.[0] || null)}
+                          className="w-full text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-700 file:text-slate-100"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-300 mb-1">
+                          可选对齐轨（.mid / .musicxml / .json）
+                        </label>
+                        <input
+                          type="file"
+                          accept=".mid,.midi,.musicxml,.xml,.mxl,.json"
+                          onChange={(e) => setAlignFile(e.target.files?.[0] || null)}
+                          className="w-full text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-700 file:text-slate-100"
+                        />
+                      </div>
+                      {importMsg && <p className="text-xs text-amber-300">{importMsg}</p>}
+                      <button
+                        type="submit"
+                        disabled={uploading}
+                        className="w-full py-2.5 rounded-xl bg-amber-500 text-slate-950 font-medium text-sm hover:bg-amber-400 disabled:opacity-50"
+                      >
+                        {uploading ? '正在上传并排队识别...' : '上传并加入曲库'}
+                      </button>
+                    </form>
+                  )}
+
+                  {importMode === 'mutopia' && (
+                    <div className="space-y-3">
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          runMutopiaSearch(mutopiaQuery);
+                        }}
+                        className="flex gap-2"
+                      >
+                        <div className="relative flex-1">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            value={mutopiaQuery}
+                            onChange={(e) => setMutopiaQuery(e.target.value)}
+                            placeholder="搜索英文曲名/作曲家/编号"
+                            className="w-full pl-8 pr-2.5 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100 focus:outline-none focus:border-amber-400"
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={mutopiaSearching}
+                          className="px-3.5 py-2 rounded-lg bg-amber-500 text-slate-950 text-xs font-medium hover:bg-amber-400 disabled:opacity-50 shrink-0"
+                        >
+                          {mutopiaSearching ? '搜索中' : '搜索'}
+                        </button>
+                      </form>
+
+                      {/* Quick picks */}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-slate-500">快捷：</span>
+                        {MUTOPIA_QUICK_PICKS.map((chip) => (
+                          <button
+                            key={chip}
+                            type="button"
+                            onClick={() => runMutopiaSearch(chip)}
+                            className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700 hover:border-amber-400/60 hover:text-amber-300"
+                          >
+                            {chip}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">导入可见范围</label>
+                        <select
+                          value={visibility}
+                          onChange={(e) => setVisibility(e.target.value as Visibility)}
+                          className="w-full px-2.5 py-1.5 text-xs rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                        >
+                          <option value="public">公共曲库（其他账号可挑选入库）</option>
+                          <option value="private">仅自己可见</option>
+                        </select>
+                      </div>
+
+                      {mutopiaMsg && (
+                        <p
+                          className={`text-xs rounded-lg px-2.5 py-2 border ${
+                            mutopiaMsg.isError
+                              ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                              : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                          }`}
+                        >
+                          {mutopiaMsg.text}
+                        </p>
+                      )}
+
+                      {mutopiaSearching ? (
+                        <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-400">
+                          <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                          正在检索 Mutopia 公版钢琴曲库...
+                        </div>
+                      ) : mutopiaItems.length > 0 ? (
+                        <div className="space-y-2">
+                          {mutopiaItems.map((item) => {
+                            const isBusy = mutopiaImportingId === item.external_id;
+                            const imported = Boolean(item.already_imported_score_id);
+                            return (
+                              <div
+                                key={item.external_id}
+                                className="p-2.5 rounded-xl bg-slate-800/60 border border-slate-700/70 space-y-2"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <p className="text-sm font-medium text-slate-100 leading-snug break-words">
+                                      {item.title}
+                                    </p>
+                                    <p className="text-xs text-slate-400 mt-0.5 truncate">
+                                      {item.composer || '未知作曲家'}
+                                      {item.opus ? ` · ${item.opus}` : ''}
+                                    </p>
+                                  </div>
+                                  {item.info_url && (
+                                    <a
+                                      href={item.info_url}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      title="查看 Mutopia 详情"
+                                      className="p-1 text-slate-500 hover:text-slate-200 shrink-0"
+                                    >
+                                      <ExternalLink className="w-3.5 h-3.5" />
+                                    </a>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-1">
+                                    {item.align_kind === 'midi' && (
+                                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
+                                        含 MIDI
+                                      </span>
+                                    )}
+                                    {item.align_kind === 'midi_zip' && (
+                                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300">
+                                        MIDI 压缩包
+                                      </span>
+                                    )}
+                                    {item.align_kind === 'none' && (
+                                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700 text-slate-300">
+                                        仅 PDF
+                                      </span>
+                                    )}
+                                    {item.style && (
+                                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900/70 text-slate-400">
+                                        {item.style}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => handleMutopiaImport(item)}
+                                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium shrink-0 disabled:opacity-50 ${
+                                      imported
+                                        ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 border border-emerald-500/30'
+                                        : 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                                    }`}
+                                  >
+                                    {isBusy ? (
+                                      <>
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                        导入中
+                                      </>
+                                    ) : imported ? (
+                                      '已入库 · 打开'
+                                    ) : (
+                                      <>
+                                        <Download className="w-3 h-3" />
+                                        一键导入
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : !mutopiaSearched ? (
+                        <p className="text-xs text-slate-500 leading-relaxed">
+                          由飞牛 NAS 服务端直连 Mutopia 公版钢琴曲库检索，并自动配对下载 A4 PDF 与 MIDI 对齐轨（支持多乐章 MIDI 压缩包）。
+                        </p>
+                      ) : null}
+                    </div>
+                  )}
+
+                  {importMode === 'url' && (
+                    <form onSubmit={handleUrlImport} className="space-y-3">
+                      <div>
+                        <label className="block text-xs text-slate-300 mb-1">PDF 直链 URL *</label>
+                        <input
+                          type="url"
+                          value={urlPdf}
+                          onChange={(e) => setUrlPdf(e.target.value)}
+                          placeholder="https://example.com/score.pdf"
+                          className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-300 mb-1">
+                          对齐轨直链 URL（可选）
+                        </label>
+                        <input
+                          type="url"
+                          value={urlAlign}
+                          onChange={(e) => setUrlAlign(e.target.value)}
+                          placeholder=".mid / .musicxml / .mxl / .json / MIDI .zip"
+                          className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-300 mb-1">
+                          曲名（可选，留空自动从链接提取）
+                        </label>
+                        <input
+                          value={urlTitle}
+                          onChange={(e) => setUrlTitle(e.target.value)}
+                          placeholder="例如：Clair de Lune"
+                          className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-xs text-slate-300 mb-1">作曲家</label>
+                          <input
+                            value={urlComposer}
+                            onChange={(e) => setUrlComposer(e.target.value)}
+                            placeholder="例如：德彪西"
+                            className="w-full px-2.5 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-slate-300 mb-1">标签</label>
+                          <input
+                            value={urlTags}
+                            onChange={(e) => setUrlTags(e.target.value)}
+                            placeholder="古典, 印象派"
+                            className="w-full px-2.5 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-300 mb-1">可见范围</label>
+                        <select
+                          value={visibility}
+                          onChange={(e) => setVisibility(e.target.value as Visibility)}
+                          className="w-full px-3 py-2 text-sm rounded-lg bg-slate-800 border border-slate-700 text-slate-100"
+                        >
+                          <option value="public">公共曲库（其他账号可挑选入库）</option>
+                          <option value="private">仅自己可见</option>
+                        </select>
+                      </div>
+                      {urlMsg && (
+                        <p
+                          className={`text-xs rounded-lg px-2.5 py-2 border ${
+                            urlMsg.isError
+                              ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                              : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                          }`}
+                        >
+                          {urlMsg.text}
+                        </p>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={urlImporting}
+                        className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-amber-500 text-slate-950 font-medium text-sm hover:bg-amber-400 disabled:opacity-50"
+                      >
+                        {urlImporting ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            正在下载并校验入库...
+                          </>
+                        ) : (
+                          <>
+                            <Download className="w-4 h-4" />
+                            下载并入库
+                          </>
+                        )}
+                      </button>
+                      <p className="text-[11px] text-slate-500 leading-relaxed">
+                        服务端已启用 SSRF 防护与文件头校验；单文件上限 PDF 50 MB / 对齐轨 10 MB。若 NAS 无法访问外网，可在 .env 中配置 HTTP_PROXY / HTTPS_PROXY。
+                      </p>
+                    </form>
+                  )}
+                </>
               )}
             </div>
           )}

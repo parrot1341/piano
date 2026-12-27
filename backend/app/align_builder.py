@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import struct
 import xml.etree.ElementTree as ET
 import zipfile
@@ -428,6 +429,87 @@ def parse_midi_file(data: bytes) -> ParsedScore:
         source_type="midi",
         notes=notes,
         measures=measures,
+        total_duration_sec=total_dur,
+        explicit_page_start_measures=[],
+    )
+
+
+def _natural_sort_key(name: str) -> list[int | str]:
+    parts = re.split(r"(\d+)", name.lower())
+    return [int(p) if p.isdigit() else p for p in parts]
+
+
+def parse_midi_zip_file(path: Path) -> ParsedScore:
+    """Parse a .zip archive containing one or more movement MIDI files in natural order."""
+    try:
+        zf = zipfile.ZipFile(path, "r")
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"MIDI 压缩包损坏: {exc}") from exc
+
+    with zf:
+        members = [
+            info
+            for info in zf.infolist()
+            if not info.is_dir()
+            and "__MACOSX/" not in info.filename
+            and info.filename.lower().endswith((".mid", ".midi"))
+        ]
+        if not members:
+            raise ValueError("MIDI 压缩包内未找到 .mid / .midi 文件")
+
+        total_uncompressed = sum(m.file_size for m in members)
+        if total_uncompressed > 50 * 1024 * 1024:
+            raise ValueError("MIDI 压缩包解压体积超过 50 MB 限制")
+
+        members.sort(key=lambda m: _natural_sort_key(Path(m.filename).name))
+
+        all_notes: list[NoteEvent] = []
+        all_measures: list[MeasureSpan] = []
+        time_offset = 0.0
+        measure_offset = 0
+        movement_gap_sec = 0.8
+
+        for idx, info in enumerate(members):
+            parsed = parse_midi_file(zf.read(info.filename))
+            for note in parsed.notes:
+                all_notes.append(
+                    NoteEvent(
+                        start_sec=note.start_sec + time_offset,
+                        end_sec=note.end_sec + time_offset,
+                        pitch=note.pitch,
+                        velocity=note.velocity,
+                        measure=note.measure + measure_offset,
+                        beat=note.beat,
+                    )
+                )
+            for span in parsed.measures:
+                all_measures.append(
+                    MeasureSpan(
+                        measure=span.measure + measure_offset,
+                        start_sec=span.start_sec + time_offset,
+                        end_sec=span.end_sec + time_offset,
+                        beats_per_measure=span.beats_per_measure,
+                    )
+                )
+            if parsed.measures:
+                measure_offset += max(m.measure for m in parsed.measures)
+            if idx + 1 < len(members):
+                time_offset += parsed.total_duration_sec + movement_gap_sec
+            else:
+                time_offset += parsed.total_duration_sec
+
+    if not all_notes:
+        raise ValueError("MIDI 压缩包中未解析到任何音符")
+
+    all_notes.sort(key=lambda n: (n.start_sec, n.pitch))
+    total_dur = max(
+        max(n.end_sec for n in all_notes),
+        all_measures[-1].end_sec if all_measures else 1.0,
+    )
+    return ParsedScore(
+        source_type="midi_zip",
+        notes=all_notes,
+        measures=all_measures,
         total_duration_sec=total_dur,
         explicit_page_start_measures=[],
     )
@@ -984,13 +1066,16 @@ def build_alignment_pack(
     page_count: int = 1,
     custom_page_start_measures: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Build a normalized AlignmentPack dict from a .mid, .musicxml/.xml/.mxl, or .json file."""
+    """Build a normalized AlignmentPack dict from a .mid, .zip, .musicxml/.xml/.mxl, or .json file."""
     if not source_path.exists():
         raise FileNotFoundError(f"对齐文件不存在: {source_path}")
 
     ext = source_path.suffix.lower()
     if ext in (".mid", ".midi"):
         parsed = parse_midi_file(source_path.read_bytes())
+        return _synthesize_pack(parsed, score_id, page_count, custom_page_start_measures)
+    if ext == ".zip":
+        parsed = parse_midi_zip_file(source_path)
         return _synthesize_pack(parsed, score_id, page_count, custom_page_start_measures)
     if ext in (".musicxml", ".xml", ".mxl"):
         parsed = parse_musicxml_file(source_path)

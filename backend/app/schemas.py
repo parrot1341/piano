@@ -176,4 +176,51 @@ class PracticeSessionOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+ExternalSourceType = Literal["mutopia", "url"]
+ExternalAlignKind = Literal["midi", "midi_zip", "musicxml", "json", "none"]
+
+
+class ExternalSearchItem(BaseModel):
+    source: ExternalSourceType = "mutopia"
+    external_id: str
+    title: str
+    composer: str = ""
+    opus: str = ""
+    instrument: str = ""
+    style: str = ""
+    pdf_url: str
+    align_url: str | None = None
+    align_kind: ExternalAlignKind = "none"
+    info_url: str = ""
+    already_imported_score_id: int | None = None
+
+
+class ExternalSearchResponse(BaseModel):
+    source: ExternalSourceType = "mutopia"
+    query: str
+    items: list[ExternalSearchItem] = Field(default_factory=list)
+
+
+class ExternalImportRequest(BaseModel):
+    source: ExternalSourceType
+    external_id: str | None = None
+    pdf_url: str | None = None
+    align_url: str | None = None
+    title: str | None = Field(default=None, max_length=200)
+    composer: str | None = Field(default=None, max_length=160)
+    tags: str | list[str] | None = None
+    key_signature: str = Field(default="", max_length=32)
+    difficulty: str = Field(default="", max_length=32)
+    visibility: VisibilityType = "public"
+    add_to_library: bool = True
+    force_duplicate: bool = False
+
+
+class ExternalImportResponse(BaseModel):
+    score: ScoreOut
+    deduplicated: bool = False
+    align_status: Literal["ready", "none", "failed"] = "none"
+    message: str = ""
+
+
 TokenResponse.model_rebuild()

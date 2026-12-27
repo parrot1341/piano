@@ -24,22 +24,23 @@ piano/
 │   └── tests/                 # 核心算法 Node 单元测试（scoreFollower / systemDetector）
 ├── backend/                   # FastAPI + SQLite + JWT + 对齐特征包编译 & 布局持久化
 │   ├── app/
-│   │   ├── align_builder.py   # 纯 Python 标准库解析 .mid/.musicxml/.mxl/.json 并生成对齐包
+│   │   ├── align_builder.py   # 纯 Python 标准库解析 .mid/.zip(多乐章)/.musicxml/.mxl/.json 并生成对齐包
+│   │   ├── importers/         # 外部曲谱导入（SSRF 防护 HTTP 客户端、Mutopia 搜索解析、JSON 去重注册表）
 │   │   ├── auth.py            # bcrypt + PyJWT 认证与管理员权限校验
 │   │   ├── models.py          # 用户、全局曲库、我的曲库、OMR 任务、演奏会话（预留打分）
-│   │   ├── schemas.py         # OpenAPI 请求/响应契约（含 layout_version）
+│   │   ├── schemas.py         # OpenAPI 请求/响应契约（含 layout_version 与外部导入模型）
 │   │   ├── omr_worker.py      # 后台特征包编译流水线（阶段 3 接入 Homr/Audiveris）
 │   │   └── main.py            # RESTful API 与文档 (/docs, /openapi.json)
-│   └── tests/                 # 后端单元测试（test_align_builder / test_layout_schema）
+│   └── tests/                 # 后端单元测试（test_align_builder / test_layout_schema / test_external_importers）
 ├── docs/                      # 项目盘点与开发计划 Word 文档
-├── docker-compose.yml         # 飞牛 x64 一键部署（8088 HTTP + 9443 Caddy 局域网 HTTPS）
+├── docker-compose.yml         # 飞牛 x64 一键部署（8088 HTTP + 9443 Caddy 局域网 HTTPS + 可选代理透传）
 ├── Caddyfile                  # 局域网自签 HTTPS（含 default_sni 适配 iPad IP 访问）
-└── .env.example               # 环境变量模板
+└── .env.example               # 环境变量模板（含可选 HTTP_PROXY / HTTPS_PROXY）
 ```
 
 ---
 
-## 已实现功能盘点（截至 `f25730f`）
+## 已实现功能盘点（截至 P1 完成）
 
 ### 1. 阶段 1：单页整合工作台与账号曲库闭环
 - **单页工作台**：曲库搜索、账号登录/注册、扫描版 PDF 上传导入、管理员面板与全屏乐谱演奏全部整合在同一页面（左侧抽屉 + 底部悬浮控制条），练琴时不跳转路由。
@@ -54,20 +55,27 @@ piano/
 
 ### 3. 阶段 2：传统钢琴实时跟弹与对齐特征包
 - **零新增依赖对齐特征包编译器**（`backend/app/align_builder.py`）：
-  - 仅依赖 Python 3.12 标准库，支持标准 **MIDI**（Format 0/1/2、变速表、拍号表、CC 64 延音踏板建模与 GM 鼓轨过滤）、**MusicXML / 压缩 `.mxl`**（多声部 `<backup>`/`<forward>`、和弦 `<chord/>`、延音线 `<tie>`、`<print new-page="yes"/>` 分页锚点）以及预置 **`.json`**。
+  - 仅依赖 Python 3.12 标准库，支持标准 **MIDI**（Format 0/1/2、变速表、拍号表、CC 64 延音踏板建模与 GM 鼓轨过滤）、**多乐章 MIDI `.zip`**（自然排序串联 + 0.8s 乐章间隔 + 小节顺延）、**MusicXML / 压缩 `.mxl`**（多声部 `<backup>`/`<forward>`、和弦 `<chord/>`、延音线 `<tie>`、`<print new-page="yes"/>` 分页锚点）以及预置 **`.json`**。
   - 生成 80 ms 帧率 12 维 **L2 归一化谐波 Chroma + 起音包络 + 页码锚点**，保存为 `score_{id}.align.json`（兼容旧 `piano.db`，首次读取自动懒编译）。
 - **实时音频 DSP**（`frontend/src/platform/audio.ts`）：
-  - 自包含 `AudioWorklet`：5 抽头抗混叠低通滤波 + 4x 降采样 + 2048 点 FFT + 慢速底噪估计 + CLP 对数压缩 + 半波整流 Spectral Flux 起音检测，含高分辨率 `AnalyserNode`（`fftSize=16384`）自动回退。
+  - 自包含 `AudioWorklet`：5 抽头抗混叠低通滤波 + 4x 降采样 + 2048 点 FFT + 慢速底噪估计 + CLP 对数压缩 + 半波整流 Spectral Flux 起音检测，含高分辨率 `AnalyserNode`（`fftSize=16384`）自动回退与 1.2s 静默看门狗。
+  - 针对 iPad 多麦阵列低原始电平优化：开启 `autoGainControl` + 软件前置 `GainNode`（iPad 自动 `6x` 基线：`标准 6x / 高灵 12x / 抗噪 3x`），底栏实时显示引擎标记（`W`/`A`）与 RMS 电平。
 - **DTW 跟弹对齐引擎**（`frontend/src/core/scoreFollower.ts`）：
   - 因果窗口折扣前向 Viterbi / Online DTW，防反复主题跨页误跳，适配 0.35x~2.5x 变速。
   - 内置静音门限、**延音踏板衰减冻结保护**、局部失配恢复窗口、以及 **1/2 房子小幅跳过容错**（`4..40` 帧局部带惩罚跳转）。
   - 双页模式按双页跨度计算进度，避免左页结束提前翻页；无对齐轨时自动回退至音量估算模式。
-- **工作台控制**：顶部胶囊显示 `DTW 精准跟弹` / `音量估算`、小节 `M/Total`、置信度指示灯与延音保持状态；底部支持灵敏度切换（`标准 / 高灵 / 抗噪`）；曲库卡片支持一键**绑定/更新对齐轨**。
+- **工作台控制**：顶部胶囊显示 `DTW 精准跟弹` / `音量估算`、小节 `M/Total`、置信度指示灯与延音保持状态；底部横屏自适应（`100dvh` + `safe-area-inset-*` + 居中换行）支持灵敏度切换（`标准 / 高灵 / 抗噪`）；曲库卡片支持一键**绑定/更新对齐轨**。
 
 ### 4. L1 + L2 谱面演奏进度可视化
 - **L1 边缘进度轨**：乐谱右侧垂直进度条，标出 **68% 半页预翻刻度** 与 **92% 自动翻页刻度**，颜色随置信度与延音状态动态变化，半页模式下高亮焦点半页。
 - **L2 大谱表自动检测 v2**（`frontend/src/core/systemDetector.ts`）：800px 后台逐页扫描，使用水平投影 + **5 线周期性峰检查** + 纵线桥接 + 四分位左侧校验 + 离群高度过滤，彻底剔除居中标题、作曲家与底部版权边框；配合 `layout_version=2` 自动失效并刷新飞牛上的旧缓存。
 - **叠加层与校准**：`ResizeObserver` 紧贴 `<canvas>` 渲染 `mix-blend-multiply` 行高亮带、带 `M{小节}` 标签的平滑竖线游标与下一行入口预提示；底部支持一键 **`光标:开/关`**；`页码校准` 弹窗支持页级与**行级微调（K行）**并持久化至 NAS。
+
+### 5. P1：外部曲谱与对齐轨下载自动入库
+- **零新增依赖**：仅复用 Python 标准库与已有 `pypdf`（懒加载合并多 PDF 压缩包），无需修改 `backend/requirements.txt` 或现有 `piano.db` 表结构。
+- **Mutopia 公有领域搜索与配对拉取**：在左侧抽屉「导入」Tab 切换到「Mutopia 曲库」，支持关键词检索、快捷芯片（`Elise` / `BWV 846` / `Chopin` / `Moonlight`）、显示 `含 MIDI` / `MIDI 压缩包` / `仅 PDF` 与 `已入库` 状态，一键配对拉取 A4 PDF + MIDI（支持如《月光奏鸣曲》多乐章 `*-mids.zip`）。
+- **直链 URL 下载入库**：支持传入 PDF 直链（或 PDF `.zip`）与可选对齐轨直链（`.mid` / `.midi` / `.musicxml` / `.xml` / `.mxl` / `.json` / MIDI `.zip`），自动校验文件头魔数、编译 `align.json` 并入库。
+- **飞牛生产级防护**：支持可选 `HTTP_PROXY` / `HTTPS_PROXY`（可在 `.env` 配置并经 `docker-compose.yml` 透传），严格 SSRF 防护（拦截私网/回环/链路本地/CGNAT 地址并校验每次重定向），流式大小限制（PDF 50 MB / 对齐轨 10 MB），以及原子 JSON 去重索引（`/data/external_sources.json`，删谱时自动清理）。
 
 ---
 
@@ -77,6 +85,7 @@ piano/
 | :--- | :--- | :--- |
 | 系统 / 认证 | `GET /api/health`、`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me` | 健康检查、JWT 登录注册与会话校验 |
 | 曲库 / 文件 | `GET/POST /api/scores`、`GET/PATCH/DELETE /api/scores/{id}`、`GET /api/scores/{id}/pdf` | 搜索、上传扫描谱、元数据管理与 PDF 流式渲染 |
+| 外部导入 | `GET /api/external/search`、`POST /api/external/import` | Mutopia 公版钢琴曲检索、直链 URL / Mutopia 一键配对下载与去重入库（需登录） |
 | 对齐 / 校准 | `GET /api/scores/{id}/align-pack`、`POST /api/scores/{id}/align`、`PUT /api/scores/{id}/align-anchors` | 懒编译/读取特征包、绑定/更新对齐轨、页码锚点校准 |
 | 谱面布局 | `GET/PUT /api/scores/{id}/layout` | 读取/保存大谱表行坐标与行级小节微调（含 `layout_version=2`） |
 | 我的曲库 | `POST/DELETE/PATCH /api/library/{id}` | 收藏入库/移出、保存翻页模式与上次页码 |
@@ -91,6 +100,7 @@ piano/
 ```bash
 cp .env.example .env
 # 编辑 .env，务必修改 PIANO_SECRET_KEY、管理员密码与 PIANO_LAN_IP
+# 如 NAS 无法直连海外站点，可取消注释并配置 HTTP_PROXY / HTTPS_PROXY
 docker compose up -d --build
 tailscale serve --bg --https=8443 http://127.0.0.1:8088
 ```
@@ -104,7 +114,7 @@ cd /vol1/1000/docker/piano && git pull && docker compose up -d --build
   ```bash
   curl -L https://github.com/parrot1341/piano/archive/refs/heads/main.tar.gz -o /tmp/p.tar.gz
   tar -xzf /tmp/p.tar.gz -C /tmp
-  cp -r /tmp/piano-main/{backend,frontend,README.md} .
+  cp -r /tmp/piano-main/{backend,frontend,docker-compose.yml,README.md} .
   rm -rf /tmp/piano-main /tmp/p.tar.gz
   docker compose up -d --build
   ```
@@ -115,8 +125,8 @@ cd /vol1/1000/docker/piano && git pull && docker compose up -d --build
 ## 本地开发与测试基线
 
 ```bash
-# 后端编译与单元测试（当前 5/5 通过）
-cd backend && python3 -m py_compile app/*.py && python3 -m unittest discover -s tests -v
+# 后端编译与单元测试
+cd backend && python3 -m py_compile app/*.py app/importers/*.py && python3 -m unittest discover -s tests -v
 
 # 前端核心算法测试（当前 scoreFollower 5/5 + systemDetector 3/3 通过）
 cd frontend && npm install
@@ -136,15 +146,16 @@ npm run build
 2. **Caddy 纯 IP HTTPS 与 SNI**：浏览器访问纯 IP（如 `192.168.1.104:9443`）不发送 SNI，`Caddyfile` 必须保留 `default_sni`，否则报 `tlsv1 alert internal error`。
 3. **AudioContext 手势与节点拉取**：`AudioContext` 必须在用户点击手势内创建/恢复；`AudioWorkletNode` 需串联静音 `GainNode(0)` 到 `ctx.destination`，保证 WebKit 持续触发回调。
 4. **传统钢琴与反复记号**：踩延音踏板保持期间由衰减冻结保护防止游标漂移；不同来源 MIDI 对反复记号处理不一（例如 Mutopia《致爱丽丝》未展开反复、1/8 弱起小节计为 `M1`），验证纯跟弹精度建议优先使用无反复无弱起的 **BWV 846**。
-5. **无 Alembic 的 SQLite 兼容性**：对齐特征包与布局 JSON 独立存储于 `/data/uploads/align/`，升级无需手动迁移飞牛上的 `piano.db`；后续若修改行检测算法，同步递增 `CURRENT_LAYOUT_VERSION` 即可自动刷新旧缓存。
+5. **无 Alembic 的 SQLite 兼容性**：对齐特征包、布局 JSON 与外部来源去重索引（`external_sources.json`）独立存储于 `/data/`，升级无需手动迁移飞牛上的 `piano.db`；后续若修改行检测算法，同步递增 `CURRENT_LAYOUT_VERSION` 即可自动刷新旧缓存。
 6. **密钥与数据安全**：本仓库为 Public，`.env`、`data/`、`caddy_data/`、`caddy_config/` 已在 `.gitignore` 中忽略；部署后请及时修改默认密钥/密码并定期备份 `./data`。
-7. **PWA 离线运行注意事项**：当前 `vite.config.ts` 的 `globPatterns` 尚未包含 `.mjs`（`pdf.worker.min.mjs` 约 1.37 MB），且 `/api/scores`、`/api/auth/me` 未做离线镜像；详见下方 **P1.5** 开发计划。
+7. **外部下载代理与安全**：若飞牛 NAS 访问 Mutopia 或外网直链超时，可在 `.env` 中取消注释 `HTTP_PROXY` / `HTTPS_PROXY`（也支持 `PIANO_HTTP_PROXY` / `PIANO_HTTPS_PROXY`）后执行 `docker compose up -d`。服务端默认屏蔽局域网/回环/CGNAT/链路本地地址，防止 SSRF 风险。
+8. **PWA 离线运行注意事项**：当前 `vite.config.ts` 的 `globPatterns` 尚未包含 `.mjs`（`pdf.worker.min.mjs` 约 1.37 MB），且 `/api/scores`、`/api/auth/me` 未做离线镜像；详见下方 **P1.5** 开发计划。
 
 ---
 
 ## 后续开发计划（Roadmap）
 
-1. **P1 — 外部渠道下载并入库**：后端新增 `backend/app/importers/`（直链 URL 导入 + Mutopia 公有领域搜索一键配对拉取 PDF & MIDI），支持可选 `HTTP_PROXY`/`HTTPS_PROXY` 代理环境变量、URL 去重、魔数校验与 SSRF 防护；前端在「导入扫描谱」Tab 内新增「外部导入」子选项。
+1. ~~**P1 — 外部渠道下载并入库**~~（已完成）：直链 URL 导入 + Mutopia 公有领域搜索一键配对拉取 PDF & MIDI（含多乐章 `.zip`）、可选代理透传、URL 去重、魔数校验与 SSRF 防护。
 2. **P1.5 — PWA 完整离线运行支持**（预估 < 1 天）：
    - 修复 Workbox 预缓存 `globPatterns` 补入 `.mjs`（并提高 `maximumFileSizeToCacheInBytes` 至 3 MB 以上以容纳 `pdf.worker.min.mjs`）。
    - 为 `NetworkFirst` 缓存增加 `networkTimeoutSeconds: 3` 与 `ignoreSearch`（避免 `?v=...` 查询参数导致离线命中失败）。

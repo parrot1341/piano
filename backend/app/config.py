@@ -15,6 +15,13 @@ class Settings(BaseSettings):
     bootstrap_admin_username: str = "admin"
     bootstrap_admin_password: str = "piano123"
 
+    # Optional external download settings (also falls back to HTTP_PROXY / HTTPS_PROXY env vars)
+    http_proxy: str | None = None
+    https_proxy: str | None = None
+    external_timeout_sec: int = 25
+    max_pdf_bytes: int = 50 * 1024 * 1024
+    max_align_bytes: int = 10 * 1024 * 1024
+
     model_config = SettingsConfigDict(env_prefix="PIANO_", env_file=".env", extra="ignore")
 
     @property
@@ -31,6 +38,10 @@ class Settings(BaseSettings):
     @property
     def align_dir(self) -> Path:
         return self.data_dir / "uploads" / "align"
+
+    @property
+    def external_sources_path(self) -> Path:
+        return self.data_dir / "external_sources.json"
 
 
 settings = Settings()

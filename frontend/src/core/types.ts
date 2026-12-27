@@ -124,3 +124,34 @@ export interface HalfPageView {
   /** Visual split line ratio (0..1) */
   splitRatio: number;
 }
+
+export type ExternalSourceType = 'mutopia' | 'url';
+export type ExternalAlignKind = 'midi' | 'midi_zip' | 'musicxml' | 'json' | 'none';
+
+export interface ExternalSearchItem {
+  source: ExternalSourceType;
+  external_id: string;
+  title: string;
+  composer: string;
+  opus: string;
+  instrument: string;
+  style: string;
+  pdf_url: string;
+  align_url?: string | null;
+  align_kind: ExternalAlignKind;
+  info_url: string;
+  already_imported_score_id?: number | null;
+}
+
+export interface ExternalSearchResponse {
+  source: ExternalSourceType;
+  query: string;
+  items: ExternalSearchItem[];
+}
+
+export interface ExternalImportResponse {
+  score: Score;
+  deduplicated: boolean;
+  align_status: 'ready' | 'none' | 'failed';
+  message: string;
+}

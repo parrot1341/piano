@@ -1,4 +1,6 @@
 import json
+import re
+import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -32,11 +34,31 @@ from .auth import (
 )
 from .config import settings
 from .database import Base, SessionLocal, engine, get_db
+from .importers import (
+    DownloadError,
+    UnsafeURLError,
+    detect_and_validate_align_bytes,
+    extract_or_merge_pdf,
+    fetch_bytes,
+    fetch_mutopia_piece,
+    find_duplicate,
+    is_mutopia_url,
+    make_mutopia_key,
+    make_url_key,
+    record_source,
+    remove_by_score_id,
+    search_mutopia,
+    validate_external_url,
+)
 from .models import OMRJob, PracticeSession, Score, User, UserLibrary
 from .omr_worker import run_omr_pipeline
 from .schemas import (
     AlignAnchorsUpdate,
     AlignmentPackOut,
+    ExternalImportRequest,
+    ExternalImportResponse,
+    ExternalSearchItem,
+    ExternalSearchResponse,
     LibraryPreferenceUpdate,
     LoginRequest,
     OMRJobOut,
@@ -419,6 +441,7 @@ def delete_score(
 
     db.delete(score)
     db.commit()
+    remove_by_score_id(score_id)
     return {"ok": True}
 
 
@@ -713,6 +736,323 @@ def list_score_omr_jobs(
         .all()
     )
     return [OMRJobOut.model_validate(j) for j in jobs]
+
+
+# ---------- External Score Search & Import ----------
+
+
+def _derive_title_from_url(url: str) -> str:
+    path = urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+    stem = Path(path).stem
+    stem = re.sub(r"[-_]+", " ", stem)
+    stem = re.sub(r"\s+", " ", stem).strip()
+    return stem[:200] if stem else "未命名乐谱"
+
+
+def _build_dedup_response(
+    score: Score,
+    db: Session,
+    current_user: User,
+    add_to_library: bool,
+) -> ExternalImportResponse:
+    lib_entry = (
+        db.query(UserLibrary)
+        .filter(UserLibrary.user_id == current_user.id, UserLibrary.score_id == score.id)
+        .first()
+    )
+    if add_to_library and not lib_entry:
+        lib_entry = UserLibrary(user_id=current_user.id, score_id=score.id)
+        db.add(lib_entry)
+        db.commit()
+        db.refresh(lib_entry)
+    return ExternalImportResponse(
+        score=_serialize_score(score, lib_entry),
+        deduplicated=True,
+        align_status=("ready" if score.align_filename else "none"),
+        message=f"《{score.title}》已在曲库中，已直接为你打开",
+    )
+
+
+@app.get("/api/external/search", response_model=ExternalSearchResponse, tags=["external"])
+def external_search_scores(
+    source: str = Query(default="mutopia", pattern="^(mutopia)$"),
+    q: str = Query(..., min_length=1, max_length=120),
+    limit: int = Query(default=15, ge=1, le=30),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        raw_items = search_mutopia(q, limit=limit)
+    except (UnsafeURLError, ValueError) as exc:
+        if isinstance(exc, DownloadError):
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    items: list[ExternalSearchItem] = []
+    for item in raw_items:
+        dup_id = find_duplicate(make_mutopia_key(item.external_id), db)
+        visible_dup_id: int | None = None
+        if dup_id is not None:
+            existing = db.query(Score).filter(Score.id == dup_id).first()
+            if existing and _can_view_score(existing, current_user):
+                visible_dup_id = existing.id
+
+        align_kind = item.align_kind if item.align_kind in ("midi", "midi_zip", "none") else "none"
+        items.append(
+            ExternalSearchItem(
+                source="mutopia",
+                external_id=item.external_id,
+                title=item.title,
+                composer=item.composer,
+                opus=item.opus,
+                instrument=item.instrument,
+                style=item.style,
+                pdf_url=item.pdf_url,
+                align_url=item.align_url,
+                align_kind=align_kind,
+                info_url=item.info_url,
+                already_imported_score_id=visible_dup_id,
+            )
+        )
+
+    return ExternalSearchResponse(source="mutopia", query=q.strip(), items=items)
+
+
+@app.post(
+    "/api/external/import",
+    response_model=ExternalImportResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["external"],
+)
+def external_import_score(
+    payload: ExternalImportRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    source = payload.source
+    external_id = (payload.external_id or "").strip()
+    pdf_url = (payload.pdf_url or "").strip()
+    align_url = (payload.align_url or "").strip() or None
+    title = (payload.title or "").strip()
+    composer = (payload.composer or "").strip()
+    extra_tags = _split_tags(_join_tags(payload.tags))
+
+    if source == "mutopia":
+        if not external_id or not external_id.isdigit():
+            raise HTTPException(status_code=400, detail="Mutopia 导入需要有效的数字 external_id")
+
+        dedup_key = make_mutopia_key(external_id)
+        if not payload.force_duplicate:
+            dup_id = find_duplicate(dedup_key, db)
+            if dup_id is not None:
+                existing = db.query(Score).filter(Score.id == dup_id).first()
+                if existing and _can_view_score(existing, current_user):
+                    return _build_dedup_response(existing, db, current_user, payload.add_to_library)
+
+        if pdf_url:
+            if not is_mutopia_url(pdf_url):
+                raise HTTPException(status_code=400, detail="Mutopia PDF 链接必须来自 mutopiaproject.org")
+            if align_url and not is_mutopia_url(align_url):
+                raise HTTPException(status_code=400, detail="Mutopia 对齐轨链接必须来自 mutopiaproject.org")
+            if not title:
+                try:
+                    piece = fetch_mutopia_piece(external_id)
+                    title = piece.title
+                    composer = composer or piece.composer
+                    if piece.style and piece.style not in extra_tags:
+                        extra_tags.append(piece.style)
+                except (UnsafeURLError, ValueError) as exc:
+                    if isinstance(exc, DownloadError):
+                        raise HTTPException(status_code=502, detail=str(exc)) from exc
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            try:
+                piece = fetch_mutopia_piece(external_id)
+            except (UnsafeURLError, ValueError) as exc:
+                if isinstance(exc, DownloadError):
+                    raise HTTPException(status_code=502, detail=str(exc)) from exc
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            pdf_url = piece.pdf_url
+            align_url = align_url or piece.align_url
+            title = title or piece.title
+            composer = composer or piece.composer
+            if piece.style and piece.style not in extra_tags:
+                extra_tags.append(piece.style)
+
+        if "Mutopia" not in extra_tags:
+            extra_tags.append("Mutopia")
+        title = title or f"Mutopia #{external_id}"
+    else:
+        if not pdf_url:
+            raise HTTPException(status_code=400, detail="直链导入必须提供 PDF URL")
+        try:
+            pdf_url = validate_external_url(pdf_url)
+            if align_url:
+                align_url = validate_external_url(align_url)
+        except DownloadError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except UnsafeURLError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        dedup_key = make_url_key(pdf_url, align_url or "")
+        if not payload.force_duplicate:
+            dup_id = find_duplicate(dedup_key, db)
+            if dup_id is not None:
+                existing = db.query(Score).filter(Score.id == dup_id).first()
+                if existing and _can_view_score(existing, current_user):
+                    return _build_dedup_response(existing, db, current_user, payload.add_to_library)
+
+        title = title or _derive_title_from_url(pdf_url)
+
+    # Download & validate PDF
+    try:
+        pdf_raw, final_pdf_url, _pdf_ctype = fetch_bytes(
+            pdf_url, max_bytes=settings.max_pdf_bytes
+        )
+        pdf_bytes = extract_or_merge_pdf(pdf_raw, final_pdf_url)
+    except DownloadError as exc:
+        raise HTTPException(status_code=502, detail=f"PDF 下载失败：{exc}") from exc
+    except (UnsafeURLError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"PDF 校验失败：{exc}") from exc
+
+    settings.pdf_dir.mkdir(parents=True, exist_ok=True)
+    settings.align_dir.mkdir(parents=True, exist_ok=True)
+
+    pdf_name = f"{uuid.uuid4().hex}.pdf"
+    pdf_path = settings.pdf_dir / pdf_name
+    pdf_path.write_bytes(pdf_bytes)
+
+    page_count = 1
+    try:
+        reader = PdfReader(str(pdf_path))
+        page_count = max(1, len(reader.pages))
+    except Exception:
+        page_count = 1
+
+    align_name: str | None = None
+    align_path: Path | None = None
+    align_pack: dict | None = None
+    align_status = "none"
+    align_err_msg = ""
+
+    if align_url:
+        try:
+            align_raw, final_align_url, _align_ctype = fetch_bytes(
+                align_url, max_bytes=settings.max_align_bytes
+            )
+            align_ext, align_bytes = detect_and_validate_align_bytes(
+                align_raw, final_align_url
+            )
+            align_name = f"{uuid.uuid4().hex}{align_ext}"
+            align_path = settings.align_dir / align_name
+            align_path.write_bytes(align_bytes)
+
+            align_pack = build_alignment_pack(
+                source_path=align_path,
+                score_id=0,
+                page_count=page_count,
+            )
+            align_status = "ready"
+        except DownloadError as exc:
+            if align_path is not None:
+                align_path.unlink(missing_ok=True)
+            align_name = None
+            align_path = None
+            if source == "url":
+                pdf_path.unlink(missing_ok=True)
+                raise HTTPException(status_code=502, detail=f"对齐轨下载失败：{exc}") from exc
+            align_status = "failed"
+            align_err_msg = str(exc)
+        except (UnsafeURLError, ValueError) as exc:
+            if align_path is not None:
+                align_path.unlink(missing_ok=True)
+            align_name = None
+            align_path = None
+            if source == "url":
+                pdf_path.unlink(missing_ok=True)
+                raise HTTPException(status_code=400, detail=f"对齐轨校验/解析失败：{exc}") from exc
+            align_status = "failed"
+            align_err_msg = str(exc)
+        except Exception as exc:
+            if align_path is not None:
+                align_path.unlink(missing_ok=True)
+            align_name = None
+            align_path = None
+            if source == "url":
+                pdf_path.unlink(missing_ok=True)
+                raise HTTPException(status_code=400, detail=f"对齐轨解析失败：{exc}") from exc
+            align_status = "failed"
+            align_err_msg = str(exc)
+
+    if align_status == "ready" and align_pack is not None:
+        omr_status = "ready"
+        omr_message = f"外部导入完成，对齐特征包已就绪（共 {align_pack['total_measures']} 小节）"
+        resp_message = f"已导入《{title}》并生成对齐特征包（共 {align_pack['total_measures']} 小节）"
+    elif align_status == "failed":
+        omr_status = "manual_only"
+        omr_message = f"已导入 PDF（对齐轨失败：{align_err_msg}）"
+        resp_message = f"已导入《{title}》PDF，但对齐轨下载/解析失败：{align_err_msg}"
+    else:
+        omr_status = "manual_only"
+        omr_message = "外部 PDF 已入库（无对齐轨，可手动绑定 .mid/.musicxml 启用精准跟弹）"
+        resp_message = f"已导入《{title}》（仅 PDF，未附带对齐轨）"
+
+    score = Score(
+        title=title[:200],
+        composer=composer[:160],
+        tags=_join_tags(extra_tags),
+        key_signature=payload.key_signature.strip(),
+        difficulty=payload.difficulty.strip(),
+        page_count=page_count,
+        pdf_filename=pdf_name,
+        align_filename=align_name,
+        omr_status=omr_status,
+        omr_message=omr_message,
+        visibility=payload.visibility,
+        uploaded_by=current_user.id,
+    )
+    db.add(score)
+    db.commit()
+    db.refresh(score)
+
+    if align_status == "ready" and align_pack is not None:
+        align_pack["score_id"] = score.id
+        _align_pack_path(score.id).write_text(
+            json.dumps(align_pack, ensure_ascii=False), encoding="utf-8"
+        )
+
+    lib_entry: UserLibrary | None = None
+    if payload.add_to_library:
+        lib_entry = UserLibrary(user_id=current_user.id, score_id=score.id)
+        db.add(lib_entry)
+
+    job = OMRJob(
+        score_id=score.id,
+        status="ready",
+        progress=100,
+        engine="external-import-v1",
+        error_message=align_err_msg,
+    )
+    db.add(job)
+    db.commit()
+    if lib_entry is not None:
+        db.refresh(lib_entry)
+
+    record_source(
+        dedup_key,
+        score.id,
+        source=source,
+        external_id=external_id,
+        pdf_url=pdf_url,
+        align_url=align_url or "",
+    )
+
+    return ExternalImportResponse(
+        score=_serialize_score(score, lib_entry),
+        deduplicated=False,
+        align_status=align_status,
+        message=resp_message,
+    )
 
 
 # ---------- Personal Library ----------

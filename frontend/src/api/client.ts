@@ -2,6 +2,9 @@ import {
   AlignmentEvent,
   AlignmentPack,
   CURRENT_LAYOUT_VERSION,
+  ExternalImportResponse,
+  ExternalSearchResponse,
+  ExternalSourceType,
   OMRJob,
   PageLayout,
   Score,
@@ -179,4 +182,28 @@ export const api = {
     }),
 
   adminListOmrJobs: () => request<OMRJob[]>('/api/admin/omr-jobs'),
+
+  searchExternalScores: (q: string, source: ExternalSourceType = 'mutopia', limit = 15) => {
+    const qs = new URLSearchParams({ source, q, limit: String(limit) });
+    return request<ExternalSearchResponse>(`/api/external/search?${qs.toString()}`);
+  },
+
+  importExternalScore: (payload: {
+    source: ExternalSourceType;
+    external_id?: string | null;
+    pdf_url?: string | null;
+    align_url?: string | null;
+    title?: string | null;
+    composer?: string | null;
+    tags?: string | string[] | null;
+    key_signature?: string;
+    difficulty?: string;
+    visibility?: Visibility;
+    add_to_library?: boolean;
+    force_duplicate?: boolean;
+  }) =>
+    request<ExternalImportResponse>('/api/external/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

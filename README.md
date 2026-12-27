@@ -171,7 +171,7 @@ npm run build
 5. **无 Alembic 的 SQLite 兼容性**：对齐特征包、布局 JSON 与外部来源去重索引（`external_sources.json`）独立存储于 `/data/`，升级无需手动迁移飞牛上的 `piano.db`；后续若修改行检测算法，同步递增 `CURRENT_LAYOUT_VERSION` 即可自动刷新旧缓存。
 6. **密钥与数据安全**：本仓库为 Public，`.env`、`data/`、`caddy_data/`、`caddy_config/` 已在 `.gitignore` 中忽略；部署后请及时修改默认密钥/密码并定期备份 `./data`。
 7. **外部下载代理与安全**：若飞牛 NAS 访问 Mutopia 或外网直链超时，可在 `.env` 中取消注释 `HTTP_PROXY` / `HTTPS_PROXY`（也支持 `PIANO_HTTP_PROXY` / `PIANO_HTTPS_PROXY`）后执行 `docker compose up -d`。服务端默认屏蔽局域网/回环/CGNAT/链路本地地址，防止 SSRF 风险。
-8. **PWA 离线缓存键与更新**：客户端已统一去除 `align-pack` / `layout` 的 `?v=` 查询参数并在写入前清理历史变体，防止 `ignoreSearch: true` 命中旧版本；`nginx.conf` 对 `sw.js`、`index.html` 与 `manifest.webmanifest` 下发 `no-cache`，联网时自动拉取新版 Service Worker，离线时不影响已预缓存的外壳与 `pdf.worker.min-*.mjs`。
+8. **PWA 离线缓存键与更新**：客户端已统一去除 `align-pack` / `layout` 的 `?v=` 查询参数并在写入前清理历史变体，防止 `ignoreSearch: true` 命中旧版本；`nginx.conf` 对 `sw.js`、`index.html` 与 `manifest.webmanifest` 下发 `no-cache`，联网时自动拉取新版 Service Worker，离线时不影响已预缓存的外壳与 `pdf.worker.min-*.js`。为避免 `nginx:1.27-alpine` 默认把 `.mjs` 当作 `application/octet-stream` 返回导致 PDF.js worker 加载失败，构建时已将 `pdf.worker.min` 输出为 `.js`，同时在 `nginx.conf` 中显式将 `.mjs` 映射为 `text/javascript` 并禁止 `/assets/` 回退到 `index.html`。
 9. **200+ 页大曲集与拆书会话管理**：大文件推荐直接放入飞牛 `/vol1/1000/docker/piano/data/inbox/`，避免 iPad 浏览器长时间上传大文件；拆书提交或取消仅清理 `/data/book_sessions/` 下的临时会话，不会删除 `inbox/` 中的源 PDF。预览接口位于 `/api/books/` 下，不会被 Workbox 离线缓存规则误缓存。
 
 ---

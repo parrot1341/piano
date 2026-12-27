@@ -13,32 +13,110 @@ import {
   User,
   Visibility,
 } from '../core/types';
+import {
+  ALIGN_CACHE_NAME,
+  LAYOUT_CACHE_NAME,
+  PDF_CACHE_NAME,
+  getAlignCachePath,
+  getLayoutCachePath,
+  getPdfCachePath,
+  invalidateScoreAlignCache,
+  putJsonInRuntimeCache,
+  putResponseClean,
+  readCachedJson,
+  readCachedPdfBytes,
+} from '../platform/offlineCache';
 
 const TOKEN_KEY = 'piano_auth_token';
 
+export class ApiError extends Error {
+  status: number;
+  isNetworkError: boolean;
+
+  constructor(message: string, status: number, isNetworkError = false) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.isNetworkError = isNetworkError;
+  }
+}
+
+export function isNetworkLikeError(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    (err.isNetworkError || err.status === 0 || err.status >= 502)
+  );
+}
+
 export function getStoredToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
+  try {
+    return localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
 }
 
 export function setStoredToken(token: string | null): void {
-  if (token) {
-    localStorage.setItem(TOKEN_KEY, token);
-  } else {
-    localStorage.removeItem(TOKEN_KEY);
+  try {
+    if (token) {
+      localStorage.setItem(TOKEN_KEY, token);
+    } else {
+      localStorage.removeItem(TOKEN_KEY);
+    }
+  } catch {
+    // ignore storage errors
   }
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+function hasActiveSwController(): boolean {
+  return typeof navigator !== 'undefined' && Boolean(navigator.serviceWorker?.controller);
+}
+
+function isBrowserOffline(): boolean {
+  return typeof navigator !== 'undefined' && !navigator.onLine;
+}
+
+function buildAuthHeaders(extra: HeadersInit = {}): Headers {
   const token = getStoredToken();
-  const headers = new Headers(options.headers || {});
+  const headers = new Headers(extra);
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
+  return headers;
+}
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  extra: { timeoutMs?: number } = {}
+): Promise<T> {
+  const headers = buildAuthHeaders(options.headers || {});
   if (!(options.body instanceof FormData) && options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(path, { ...options, headers });
+  let controller: AbortController | null = null;
+  let timerId: number | null = null;
+  if (extra.timeoutMs && extra.timeoutMs > 0 && typeof AbortController !== 'undefined') {
+    controller = new AbortController();
+    timerId = window.setTimeout(() => controller?.abort(), extra.timeoutMs);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...options,
+      headers,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch {
+    throw new ApiError('无法连接服务器（当前可能处于离线状态）', 0, true);
+  } finally {
+    if (timerId !== null) {
+      window.clearTimeout(timerId);
+    }
+  }
+
   if (!res.ok) {
     let message = `请求失败 (${res.status})`;
     try {
@@ -47,13 +125,18 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     } catch {
       // ignore non-json error body
     }
-    throw new Error(message);
+    throw new ApiError(message, res.status, false);
   }
   return res.json() as Promise<T>;
 }
 
 export const api = {
-  health: () => request<{ status: string; service: string; version: string }>('/api/health'),
+  health: () =>
+    request<{ status: string; service: string; version: string }>(
+      '/api/health',
+      { cache: 'no-store' },
+      { timeoutMs: 3500 }
+    ),
 
   login: (username: string, password: string) =>
     request<{ access_token: string; user: User }>('/api/auth/login', {
@@ -67,14 +150,18 @@ export const api = {
       body: JSON.stringify({ username, password, display_name }),
     }),
 
-  me: () => request<User>('/api/auth/me'),
+  me: () => request<User>('/api/auth/me', { cache: 'no-store' }, { timeoutMs: 4000 }),
 
   listScores: (params: { scope?: 'all' | 'mine' | 'public'; q?: string; tag?: string } = {}) => {
     const qs = new URLSearchParams();
     if (params.scope) qs.set('scope', params.scope);
     if (params.q) qs.set('q', params.q);
     if (params.tag) qs.set('tag', params.tag);
-    return request<Score[]>(`/api/scores?${qs.toString()}`);
+    return request<Score[]>(
+      `/api/scores?${qs.toString()}`,
+      { cache: 'no-store' },
+      { timeoutMs: 4500 }
+    );
   },
 
   uploadScore: (payload: {
@@ -116,59 +203,150 @@ export const api = {
     scoreId: number,
     patch: { preferred_turn_mode?: TurnMode; last_page?: number; notes?: string }
   ) =>
-    request<Score>(`/api/library/${scoreId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    }),
+    request<Score>(
+      `/api/library/${scoreId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+      { timeoutMs: 5000 }
+    ),
 
   retryOmr: (scoreId: number) =>
     request<OMRJob>(`/api/scores/${scoreId}/omr/retry`, { method: 'POST' }),
 
   fetchPdfBytes: async (scoreId: number): Promise<ArrayBuffer> => {
-    const token = getStoredToken();
-    const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
-    const res = await fetch(`/api/scores/${scoreId}/pdf`, { headers });
-    if (!res.ok) throw new Error('无法加载乐谱 PDF');
-    return res.arrayBuffer();
+    const path = getPdfCachePath(scoreId);
+    if (isBrowserOffline()) {
+      const cached = await readCachedPdfBytes(scoreId);
+      if (cached) return cached;
+      throw new ApiError(
+        '当前处于离线状态，该乐谱尚未缓存到本地，请联网后点击「缓存到本地」再打开',
+        0,
+        true
+      );
+    }
+
+    const headers = buildAuthHeaders();
+    try {
+      const res = await fetch(path, { headers });
+      if (res.ok) {
+        if (!hasActiveSwController()) {
+          void putResponseClean(PDF_CACHE_NAME, path, res.clone());
+        }
+        return res.arrayBuffer();
+      }
+      if (res.status >= 500) {
+        const cached = await readCachedPdfBytes(scoreId);
+        if (cached) return cached;
+      }
+      throw new ApiError('无法加载乐谱 PDF', res.status, false);
+    } catch (err) {
+      if (err instanceof ApiError && err.status > 0 && err.status < 500) {
+        throw err;
+      }
+      const cached = await readCachedPdfBytes(scoreId);
+      if (cached) return cached;
+      throw new ApiError('无法连接服务器，且该乐谱尚未缓存到本地', 0, true);
+    }
   },
 
-  getAlignPack: (scoreId: number, cacheKey?: string) => {
-    const qs = cacheKey ? `?v=${encodeURIComponent(cacheKey)}` : '';
-    return request<AlignmentPack>(`/api/scores/${scoreId}/align-pack${qs}`);
+  getAlignPack: async (scoreId: number, _cacheKey?: string): Promise<AlignmentPack> => {
+    const path = getAlignCachePath(scoreId);
+    if (isBrowserOffline()) {
+      const cached = await readCachedJson<AlignmentPack>(ALIGN_CACHE_NAME, path);
+      if (cached) return cached;
+      throw new ApiError('离线模式下未找到该乐谱的对齐特征包缓存', 0, true);
+    }
+
+    try {
+      const pack = await request<AlignmentPack>(path, { cache: 'no-cache' });
+      if (!hasActiveSwController()) {
+        void putJsonInRuntimeCache(ALIGN_CACHE_NAME, path, pack);
+      }
+      return pack;
+    } catch (err) {
+      if (err instanceof ApiError && err.status > 0 && err.status < 500) {
+        throw err;
+      }
+      const cached = await readCachedJson<AlignmentPack>(ALIGN_CACHE_NAME, path);
+      if (cached) return cached;
+      throw err;
+    }
   },
 
-  uploadAlignTrack: (scoreId: number, alignFile: File) => {
+  uploadAlignTrack: async (scoreId: number, alignFile: File): Promise<Score> => {
     const form = new FormData();
     form.append('align_file', alignFile);
-    return request<Score>(`/api/scores/${scoreId}/align`, { method: 'POST', body: form });
+    const updated = await request<Score>(`/api/scores/${scoreId}/align`, {
+      method: 'POST',
+      body: form,
+    });
+    void invalidateScoreAlignCache(scoreId);
+    return updated;
   },
 
-  updateAlignAnchors: (scoreId: number, pageStartMeasures: number[]) =>
-    request<AlignmentPack>(`/api/scores/${scoreId}/align-anchors`, {
+  updateAlignAnchors: async (
+    scoreId: number,
+    pageStartMeasures: number[]
+  ): Promise<AlignmentPack> => {
+    const pack = await request<AlignmentPack>(`/api/scores/${scoreId}/align-anchors`, {
       method: 'PUT',
       body: JSON.stringify({ page_start_measures: pageStartMeasures }),
-    }),
-
-  getScoreLayout: (scoreId: number, cacheKey?: string) => {
-    const qs = cacheKey ? `?v=${encodeURIComponent(cacheKey)}` : '';
-    return request<ScoreLayout>(`/api/scores/${scoreId}/layout${qs}`);
+    });
+    void putJsonInRuntimeCache(ALIGN_CACHE_NAME, getAlignCachePath(scoreId), pack);
+    return pack;
   },
 
-  saveScoreLayout: (scoreId: number, payload: { page_count: number; pages: PageLayout[] }) =>
-    request<ScoreLayout>(`/api/scores/${scoreId}/layout`, {
+  getScoreLayout: async (scoreId: number, _cacheKey?: string): Promise<ScoreLayout> => {
+    const path = getLayoutCachePath(scoreId);
+    if (isBrowserOffline()) {
+      const cached = await readCachedJson<ScoreLayout>(LAYOUT_CACHE_NAME, path);
+      if (cached) return cached;
+      throw new ApiError('离线模式下未找到布局缓存', 0, true);
+    }
+
+    try {
+      const layout = await request<ScoreLayout>(path, { cache: 'no-cache' });
+      if (!hasActiveSwController()) {
+        void putJsonInRuntimeCache(LAYOUT_CACHE_NAME, path, layout);
+      }
+      return layout;
+    } catch (err) {
+      if (err instanceof ApiError && err.status > 0 && err.status < 500) {
+        throw err;
+      }
+      const cached = await readCachedJson<ScoreLayout>(LAYOUT_CACHE_NAME, path);
+      if (cached) return cached;
+      throw err;
+    }
+  },
+
+  saveScoreLayout: async (
+    scoreId: number,
+    payload: { page_count: number; pages: PageLayout[] }
+  ): Promise<ScoreLayout> => {
+    const layout = await request<ScoreLayout>(`/api/scores/${scoreId}/layout`, {
       method: 'PUT',
       body: JSON.stringify({ layout_version: CURRENT_LAYOUT_VERSION, ...payload }),
-    }),
+    });
+    void putJsonInRuntimeCache(LAYOUT_CACHE_NAME, getLayoutCachePath(scoreId), layout);
+    return layout;
+  },
 
   savePracticeSession: (payload: {
     score_id: number;
     duration_seconds: number;
     alignment_events: AlignmentEvent[];
   }) =>
-    request('/api/sessions', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    request(
+      '/api/sessions',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      { timeoutMs: 6000 }
+    ),
 
   adminListUsers: () => request<User[]>('/api/admin/users'),
 

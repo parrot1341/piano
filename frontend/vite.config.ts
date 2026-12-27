@@ -7,7 +7,7 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['icon.svg'],
+      includeAssets: [],
       manifest: {
         name: 'Piano Studio 钢琴练习工作台',
         short_name: 'Piano',
@@ -27,14 +27,19 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,svg,png,woff2}'],
+        globPatterns: ['**/*.{js,mjs,css,html,svg,png,woff2,ico}'],
+        maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+        navigateFallbackDenylist: [/^\/api\//, /^\/docs/, /^\/openapi\.json/],
         runtimeCaching: [
           {
             urlPattern: /\/api\/scores\/\d+\/pdf/,
             handler: 'NetworkFirst',
             options: {
               cacheName: 'piano-pdfs',
-              expiration: { maxEntries: 30, maxAgeSeconds: 60 * 60 * 24 * 30 },
+              networkTimeoutSeconds: 3,
+              matchOptions: { ignoreSearch: true },
+              cacheableResponse: { statuses: [200] },
+              expiration: { maxEntries: 80, maxAgeSeconds: 60 * 60 * 24 * 90 },
             },
           },
           {
@@ -42,7 +47,10 @@ export default defineConfig({
             handler: 'NetworkFirst',
             options: {
               cacheName: 'piano-align-packs',
-              expiration: { maxEntries: 30, maxAgeSeconds: 60 * 60 * 24 * 30 },
+              networkTimeoutSeconds: 3,
+              matchOptions: { ignoreSearch: true },
+              cacheableResponse: { statuses: [200] },
+              expiration: { maxEntries: 80, maxAgeSeconds: 60 * 60 * 24 * 90 },
             },
           },
           {
@@ -50,7 +58,10 @@ export default defineConfig({
             handler: 'NetworkFirst',
             options: {
               cacheName: 'piano-layouts',
-              expiration: { maxEntries: 30, maxAgeSeconds: 60 * 60 * 24 * 30 },
+              networkTimeoutSeconds: 3,
+              matchOptions: { ignoreSearch: true },
+              cacheableResponse: { statuses: [200] },
+              expiration: { maxEntries: 80, maxAgeSeconds: 60 * 60 * 24 * 90 },
             },
           },
         ],

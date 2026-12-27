@@ -155,3 +155,39 @@ export interface ExternalImportResponse {
   align_status: 'ready' | 'none' | 'failed';
   message: string;
 }
+
+export interface OfflineScoreCacheInfo {
+  pdfCached: boolean;
+  alignCached: boolean;
+  layoutCached: boolean;
+}
+
+export interface OfflineStorageSummary {
+  persisted: boolean;
+  usageBytes?: number;
+  quotaBytes?: number;
+}
+
+export interface OfflineLibraryPrefPatch {
+  last_page?: number;
+  preferred_turn_mode?: TurnMode;
+}
+
+export type OfflineSyncItem =
+  | {
+      id: string;
+      kind: 'library_pref';
+      score_id: number;
+      patch: OfflineLibraryPrefPatch;
+      queuedAt: number;
+    }
+  | {
+      id: string;
+      kind: 'practice_session';
+      payload: {
+        score_id: number;
+        duration_seconds: number;
+        alignment_events: AlignmentEvent[];
+      };
+      queuedAt: number;
+    };

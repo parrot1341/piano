@@ -16,9 +16,23 @@ import {
   Download,
   ExternalLink,
   Loader2,
+  WifiOff,
+  HardDrive,
+  CloudDownload,
 } from 'lucide-react';
 import { api } from '../api/client';
-import { ExternalSearchItem, OMRJob, Score, User, Visibility } from '../core/types';
+import { formatBytesHuman } from '../core/offlineLogic';
+import {
+  ExternalSearchItem,
+  OMRJob,
+  OfflineScoreCacheInfo,
+  OfflineStorageSummary,
+  Score,
+  User,
+  Visibility,
+} from '../core/types';
+import { removeScoreFromOfflineCache } from '../platform/offlineCache';
+import { deleteCachedScore } from '../platform/offlineStore';
 
 interface LibraryDrawerProps {
   open: boolean;
@@ -34,6 +48,16 @@ interface LibraryDrawerProps {
   onRefreshScores: () => Promise<void>;
   onScoreUpdated?: (score: Score) => void;
   onAuthChange: (user: User | null, token?: string | null) => void;
+  isOffline: boolean;
+  cachedScoresMap: Record<number, OfflineScoreCacheInfo>;
+  cachingScoreId: number | null;
+  batchCachingText: string | null;
+  storageSummary: OfflineStorageSummary | null;
+  pendingSyncCount: number;
+  onCacheScore: (score: Score) => Promise<void>;
+  onRemoveCachedScore: (score: Score) => Promise<void>;
+  onCacheVisibleScores: () => Promise<void>;
+  onRetryOnline: () => Promise<void>;
 }
 
 type DrawerTab = 'library' | 'import' | 'admin';
@@ -55,6 +79,16 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   onRefreshScores,
   onScoreUpdated,
   onAuthChange,
+  isOffline,
+  cachedScoresMap,
+  cachingScoreId,
+  batchCachingText,
+  storageSummary,
+  pendingSyncCount,
+  onCacheScore,
+  onRemoveCachedScore,
+  onCacheVisibleScores,
+  onRetryOnline,
 }) => {
   const [tab, setTab] = useState<DrawerTab>('library');
   const [importMode, setImportMode] = useState<ImportMode>('local');
@@ -98,11 +132,11 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const [adminJobs, setAdminJobs] = useState<OMRJob[]>([]);
 
   useEffect(() => {
-    if (open && tab === 'admin' && user?.role === 'admin') {
+    if (open && tab === 'admin' && user?.role === 'admin' && !isOffline) {
       api.adminListUsers().then(setAdminUsers).catch(() => {});
       api.adminListOmrJobs().then(setAdminJobs).catch(() => {});
     }
-  }, [open, tab, user]);
+  }, [open, tab, user, isOffline]);
 
   if (!open) return null;
 
@@ -272,6 +306,8 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const handleDeleteScore = async (score: Score) => {
     if (!window.confirm(`确定删除乐谱《${score.title}》吗？`)) return;
     await api.deleteScore(score.id);
+    await removeScoreFromOfflineCache(score.id);
+    deleteCachedScore(score.id);
     await onRefreshScores();
   };
 
@@ -338,11 +374,16 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
           {user ? (
             <div className="flex items-center justify-between">
               <div>
-                <p className="text-sm font-medium text-slate-100">
-                  {user.display_name || user.username}
+                <p className="text-sm font-medium text-slate-100 flex items-center gap-1.5 flex-wrap">
+                  <span>{user.display_name || user.username}</span>
                   {user.role === 'admin' && (
-                    <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
                       管理员
+                    </span>
+                  )}
+                  {isOffline && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700 text-amber-300">
+                      离线
                     </span>
                   )}
                 </p>
@@ -404,13 +445,34 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
               {authError && <p className="text-xs text-rose-400">{authError}</p>}
               <button
                 type="submit"
-                className="w-full py-1.5 text-sm font-medium rounded-lg bg-amber-500 text-slate-950 hover:bg-amber-400 transition-colors"
+                disabled={isOffline}
+                className="w-full py-1.5 text-sm font-medium rounded-lg bg-amber-500 text-slate-950 hover:bg-amber-400 transition-colors disabled:opacity-40"
               >
-                {authMode === 'login' ? '登录' : '创建账号并登录'}
+                {isOffline ? '离线状态下无法登录/注册' : authMode === 'login' ? '登录' : '创建账号并登录'}
               </button>
             </form>
           )}
         </div>
+
+        {/* Offline banner */}
+        {isOffline && (
+          <div className="flex items-center justify-between gap-2 px-4 py-2 bg-amber-500/15 border-b border-amber-500/30 text-xs text-amber-200">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <WifiOff className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+              <span className="truncate">
+                当前离线，仅可打开已缓存乐谱
+                {pendingSyncCount > 0 ? `（待同步 ${pendingSyncCount} 条）` : ''}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void onRetryOnline()}
+              className="px-2 py-0.5 rounded bg-amber-500/25 border border-amber-400/40 text-amber-200 hover:bg-amber-500/35 shrink-0"
+            >
+              重试连接
+            </button>
+          </div>
+        )}
 
         {/* Navigation Tabs */}
         <div className="flex border-b border-slate-800 px-2 pt-2 gap-1">
@@ -450,157 +512,241 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
 
         {/* Tab Body */}
         <div className="flex-1 overflow-y-auto p-4">
-          {tab === 'library' && (
-            <div className="space-y-3">
-              {/* Search */}
-              <div className="relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-                <input
-                  value={searchQuery}
-                  onChange={(e) => onSearchChange(e.target.value)}
-                  placeholder="搜索曲名、作曲家、标签..."
-                  className="w-full pl-9 pr-3 py-2 text-sm rounded-xl bg-slate-800 border border-slate-700 text-slate-100 focus:outline-none focus:border-amber-400"
-                />
-              </div>
+          {tab === 'library' && (() => {
+            const cachedCount = Object.values(cachedScoresMap).filter((c) => c.pdfCached).length;
+            const hasUncachedVisible = scores.some((s) => {
+              const c = cachedScoresMap[s.id];
+              return !c?.pdfCached || (s.has_alignment_track && !c.alignCached);
+            });
+            return (
+              <div className="space-y-3">
+                {/* Search */}
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                  <input
+                    value={searchQuery}
+                    onChange={(e) => onSearchChange(e.target.value)}
+                    placeholder="搜索曲名、作曲家、标签..."
+                    className="w-full pl-9 pr-3 py-2 text-sm rounded-xl bg-slate-800 border border-slate-700 text-slate-100 focus:outline-none focus:border-amber-400"
+                  />
+                </div>
 
-              {/* Scope switcher */}
-              <div className="flex gap-2">
-                {user && (
+                {/* Scope switcher */}
+                <div className="flex gap-2">
+                  {user && (
+                    <button
+                      type="button"
+                      onClick={() => onScopeChange('mine')}
+                      className={`flex-1 py-1.5 text-xs rounded-lg flex items-center justify-center gap-1 ${
+                        scope === 'mine' ? 'bg-amber-500 text-slate-950 font-medium' : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      <Star className="w-3.5 h-3.5" />
+                      我的曲库
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => onScopeChange('mine')}
+                    onClick={() => onScopeChange('public')}
                     className={`flex-1 py-1.5 text-xs rounded-lg flex items-center justify-center gap-1 ${
-                      scope === 'mine' ? 'bg-amber-500 text-slate-950 font-medium' : 'bg-slate-800 text-slate-300'
+                      scope === 'public' ? 'bg-amber-500 text-slate-950 font-medium' : 'bg-slate-800 text-slate-300'
                     }`}
                   >
-                    <Star className="w-3.5 h-3.5" />
-                    我的曲库
+                    <Globe className="w-3.5 h-3.5" />
+                    公共曲库
                   </button>
+                </div>
+
+                {/* Offline cache status strip */}
+                <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/60 border border-slate-800 text-[11px] text-slate-400">
+                  <span className="truncate">
+                    已离线缓存 {cachedCount} 首
+                    {storageSummary?.usageBytes ? ` · ${formatBytesHuman(storageSummary.usageBytes)}` : ''}
+                  </span>
+                  {batchCachingText ? (
+                    <span className="inline-flex items-center gap-1 text-amber-300 shrink-0">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      {batchCachingText}
+                    </span>
+                  ) : !isOffline && hasUncachedVisible ? (
+                    <button
+                      type="button"
+                      onClick={() => void onCacheVisibleScores()}
+                      className="text-amber-300 hover:text-amber-200 shrink-0"
+                    >
+                      缓存当前列表
+                    </button>
+                  ) : null}
+                </div>
+
+                {alignFeedback && (
+                  <p className="text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 border border-amber-500/40 text-amber-300">
+                    {alignFeedback}
+                  </p>
                 )}
-                <button
-                  type="button"
-                  onClick={() => onScopeChange('public')}
-                  className={`flex-1 py-1.5 text-xs rounded-lg flex items-center justify-center gap-1 ${
-                    scope === 'public' ? 'bg-amber-500 text-slate-950 font-medium' : 'bg-slate-800 text-slate-300'
-                  }`}
-                >
-                  <Globe className="w-3.5 h-3.5" />
-                  公共曲库
-                </button>
-              </div>
 
-              {alignFeedback && (
-                <p className="text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 border border-amber-500/40 text-amber-300">
-                  {alignFeedback}
-                </p>
-              )}
+                {/* List */}
+                <div className="space-y-2 pt-1">
+                  {scores.length === 0 ? (
+                    <p className="text-center text-xs text-slate-500 py-8">
+                      {isOffline ? '离线缓存中暂无匹配的乐谱' : '暂无匹配的乐谱'}
+                    </p>
+                  ) : (
+                    scores.map((score) => {
+                      const isActive = score.id === activeScoreId;
+                      const canManage = user && (user.role === 'admin' || score.uploaded_by === user.id);
+                      const isAlignBusy = alignBusyId === score.id;
+                      const cacheInfo = cachedScoresMap[score.id];
+                      const pdfCached = Boolean(cacheInfo?.pdfCached);
+                      const isFullyCached =
+                        pdfCached && (!score.has_alignment_track || Boolean(cacheInfo?.alignCached));
+                      const isCachingThis = cachingScoreId === score.id;
 
-              {/* List */}
-              <div className="space-y-2 pt-1">
-                {scores.length === 0 ? (
-                  <p className="text-center text-xs text-slate-500 py-8">暂无匹配的乐谱</p>
-                ) : (
-                  scores.map((score) => {
-                    const isActive = score.id === activeScoreId;
-                    const canManage = user && (user.role === 'admin' || score.uploaded_by === user.id);
-                    const isAlignBusy = alignBusyId === score.id;
-                    return (
-                      <div
-                        key={score.id}
-                        className={`p-3 rounded-xl border transition-colors ${
-                          isActive
-                            ? 'bg-slate-800 border-amber-400/70'
-                            : 'bg-slate-800/50 border-slate-700/60 hover:bg-slate-800'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onSelectScore(score);
-                              onClose();
-                            }}
-                            className="flex-1 text-left"
-                          >
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="text-sm font-medium text-slate-100">{score.title}</span>
-                              {statusBadge(score.omr_status)}
-                            </div>
-                            <p className="text-xs text-slate-400 mt-0.5">
-                              {score.composer || '未知作曲家'} · {score.page_count || 1} 页
-                            </p>
-                          </button>
+                      return (
+                        <div
+                          key={score.id}
+                          className={`p-3 rounded-xl border transition-colors ${
+                            isActive
+                              ? 'bg-slate-800 border-amber-400/70'
+                              : 'bg-slate-800/50 border-slate-700/60 hover:bg-slate-800'
+                          } ${isOffline && !pdfCached ? 'opacity-60' : ''}`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onSelectScore(score);
+                                onClose();
+                              }}
+                              className="flex-1 text-left"
+                            >
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-sm font-medium text-slate-100">{score.title}</span>
+                                {statusBadge(score.omr_status)}
+                                {isFullyCached ? (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                    离线可用
+                                  </span>
+                                ) : pdfCached ? (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                                    PDF已缓存
+                                  </span>
+                                ) : isOffline ? (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-500 border border-slate-700">
+                                    未缓存
+                                  </span>
+                                ) : null}
+                              </div>
+                              <p className="text-xs text-slate-400 mt-0.5">
+                                {score.composer || '未知作曲家'} · {score.page_count || 1} 页
+                              </p>
+                            </button>
 
-                          <div className="flex items-center gap-1">
-                            {user && (
-                              <button
-                                type="button"
-                                title={score.in_my_library ? '移出我的曲库' : '加入我的曲库'}
-                                onClick={() => toggleLibrary(score)}
-                                className={`p-1.5 rounded-lg ${
-                                  score.in_my_library
-                                    ? 'text-amber-400 hover:bg-slate-700'
-                                    : 'text-slate-500 hover:bg-slate-700 hover:text-amber-300'
-                                }`}
-                              >
-                                <Star className="w-4 h-4" fill={score.in_my_library ? 'currentColor' : 'none'} />
-                              </button>
-                            )}
-                            {canManage && (
-                              <>
-                                <label
-                                  title={score.has_alignment_track ? '更新对齐轨' : '绑定对齐轨'}
-                                  className={`p-1.5 rounded-lg cursor-pointer ${
-                                    isAlignBusy
-                                      ? 'text-amber-300 opacity-50 pointer-events-none'
-                                      : score.has_alignment_track
-                                      ? 'text-emerald-400 hover:bg-slate-700'
-                                      : 'text-slate-400 hover:bg-slate-700 hover:text-amber-300'
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              {/* Offline cache / remove control */}
+                              {isCachingThis ? (
+                                <span className="p-1.5 text-amber-300" title="正在缓存...">
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                </span>
+                              ) : isFullyCached ? (
+                                <button
+                                  type="button"
+                                  title="已离线缓存（点击移除本地缓存）"
+                                  onClick={() => {
+                                    if (window.confirm(`移除《${score.title}》的本地离线缓存？`)) {
+                                      void onRemoveCachedScore(score);
+                                    }
+                                  }}
+                                  className="p-1.5 rounded-lg text-emerald-400 hover:bg-slate-700 hover:text-emerald-300"
+                                >
+                                  <HardDrive className="w-3.5 h-3.5" />
+                                </button>
+                              ) : !isOffline ? (
+                                <button
+                                  type="button"
+                                  title="缓存到本地（离线可用）"
+                                  onClick={() => void onCacheScore(score)}
+                                  className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-700 hover:text-amber-300"
+                                >
+                                  <CloudDownload className="w-3.5 h-3.5" />
+                                </button>
+                              ) : null}
+
+                              {user && (
+                                <button
+                                  type="button"
+                                  disabled={isOffline}
+                                  title={score.in_my_library ? '移出我的曲库' : '加入我的曲库'}
+                                  onClick={() => toggleLibrary(score)}
+                                  className={`p-1.5 rounded-lg disabled:opacity-30 ${
+                                    score.in_my_library
+                                      ? 'text-amber-400 hover:bg-slate-700'
+                                      : 'text-slate-500 hover:bg-slate-700 hover:text-amber-300'
                                   }`}
                                 >
-                                  <Link2 className="w-3.5 h-3.5" />
-                                  <input
-                                    type="file"
-                                    accept=".mid,.midi,.musicxml,.xml,.mxl,.json"
-                                    className="hidden"
-                                    onChange={(e) => {
-                                      const file = e.target.files?.[0] || null;
-                                      e.target.value = '';
-                                      handleBindAlignTrack(score, file);
-                                    }}
-                                  />
-                                </label>
-                                <button
-                                  type="button"
-                                  title="重试识别"
-                                  onClick={() => handleRetryOmr(score)}
-                                  className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-700 hover:text-slate-100"
-                                >
-                                  <RefreshCw className="w-3.5 h-3.5" />
+                                  <Star className="w-4 h-4" fill={score.in_my_library ? 'currentColor' : 'none'} />
                                 </button>
-                                <button
-                                  type="button"
-                                  title="删除乐谱"
-                                  onClick={() => handleDeleteScore(score)}
-                                  className="p-1.5 rounded-lg text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </>
-                            )}
+                              )}
+                              {canManage && !isOffline && (
+                                <>
+                                  <label
+                                    title={score.has_alignment_track ? '更新对齐轨' : '绑定对齐轨'}
+                                    className={`p-1.5 rounded-lg cursor-pointer ${
+                                      isAlignBusy
+                                        ? 'text-amber-300 opacity-50 pointer-events-none'
+                                        : score.has_alignment_track
+                                        ? 'text-emerald-400 hover:bg-slate-700'
+                                        : 'text-slate-400 hover:bg-slate-700 hover:text-amber-300'
+                                    }`}
+                                  >
+                                    <Link2 className="w-3.5 h-3.5" />
+                                    <input
+                                      type="file"
+                                      accept=".mid,.midi,.musicxml,.xml,.mxl,.json"
+                                      className="hidden"
+                                      onChange={(e) => {
+                                        const file = e.target.files?.[0] || null;
+                                        e.target.value = '';
+                                        handleBindAlignTrack(score, file);
+                                      }}
+                                    />
+                                  </label>
+                                  <button
+                                    type="button"
+                                    title="重试识别"
+                                    onClick={() => handleRetryOmr(score)}
+                                    className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-700 hover:text-slate-100"
+                                  >
+                                    <RefreshCw className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="删除乐谱"
+                                    onClick={() => handleDeleteScore(score)}
+                                    className="p-1.5 rounded-lg text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    );
-                  })
-                )}
+                      );
+                    })
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {tab === 'import' && (
             <div className="space-y-4">
-              {!user ? (
+              {isOffline ? (
+                <p className="text-sm text-amber-200/90 leading-relaxed rounded-xl bg-amber-500/10 border border-amber-500/30 p-3">
+                  当前处于离线模式，上传、外部搜索导入及管理功能需连接 NAS 后使用。
+                </p>
+              ) : !user ? (
                 <p className="text-sm text-slate-400">请先在上方登录后再导入乐谱。</p>
               ) : (
                 <>
@@ -972,6 +1118,11 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
           )}
 
           {tab === 'admin' && user?.role === 'admin' && (
+            isOffline ? (
+              <p className="text-sm text-amber-200/90 leading-relaxed rounded-xl bg-amber-500/10 border border-amber-500/30 p-3">
+                当前处于离线模式，上传、外部搜索导入及管理功能需连接 NAS 后使用。
+              </p>
+            ) : (
             <div className="space-y-5">
               <div>
                 <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-300 uppercase mb-2">
@@ -1030,6 +1181,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                 </div>
               </div>
             </div>
+            )
           )}
         </div>
       </div>

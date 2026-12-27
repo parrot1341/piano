@@ -9,6 +9,7 @@ interface AlignCalibratorModalProps {
   totalPages: number;
   currentMeasure: number;
   canEdit: boolean;
+  isOffline?: boolean;
   layoutByPage: Record<number, PageLayout>;
   onSave: (pageStartMeasures: number[]) => Promise<void>;
   onSaveLayout?: (pages: PageLayout[]) => Promise<void>;
@@ -32,6 +33,7 @@ export const AlignCalibratorModal: React.FC<AlignCalibratorModalProps> = ({
   totalPages,
   currentMeasure,
   canEdit,
+  isOffline = false,
   layoutByPage,
   onSave,
   onSaveLayout,
@@ -300,6 +302,11 @@ export const AlignCalibratorModal: React.FC<AlignCalibratorModalProps> = ({
             );
           })}
 
+          {isOffline && (
+            <p className="text-[11px] text-amber-300 pt-1">
+              当前离线，无法保存校准修改。
+            </p>
+          )}
           {!canEdit && (
             <p className="text-[11px] text-slate-400 pt-1">
               当前账号无编辑权限，仅可查看锚点；如需修改请使用上传者或管理员账号登录。
@@ -311,7 +318,7 @@ export const AlignCalibratorModal: React.FC<AlignCalibratorModalProps> = ({
         <div className="flex items-center justify-between gap-2 px-4 py-3 border-t border-slate-800 bg-slate-950/50">
           <button
             type="button"
-            disabled={!canEdit || saving}
+            disabled={!canEdit || saving || isOffline}
             onClick={handleResetEven}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 text-slate-200 text-xs hover:bg-slate-700 disabled:opacity-40"
           >
@@ -329,7 +336,7 @@ export const AlignCalibratorModal: React.FC<AlignCalibratorModalProps> = ({
             </button>
             <button
               type="button"
-              disabled={!canEdit || saving}
+              disabled={!canEdit || saving || isOffline}
               onClick={handleSave}
               className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-amber-500 text-slate-950 text-xs font-medium hover:bg-amber-400 disabled:opacity-40"
             >

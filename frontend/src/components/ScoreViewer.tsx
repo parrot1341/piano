@@ -27,6 +27,7 @@ interface ScoreViewerProps {
   layoutByPage: Record<number, PageLayout>;
   layoutReadyForScoreId: number | null;
   onPagesLoaded: (count: number) => void;
+  onPdfLoaded?: (scoreId: number) => void;
   onPagesDetected: (scoreId: number, pages: PageLayout[], totalPages: number) => void;
   onPrevPage: () => void;
   onNextPage: () => void;
@@ -303,6 +304,7 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
   layoutByPage,
   layoutReadyForScoreId,
   onPagesLoaded,
+  onPdfLoaded,
   onPagesDetected,
   onPrevPage,
   onNextPage,
@@ -337,6 +339,7 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
         loadedDoc = doc;
         setPdf(doc);
         onPagesLoaded(doc.numPages);
+        onPdfLoaded?.(scoreId);
       })
       .catch((err) => {
         if (active) setError(err instanceof Error ? err.message : 'PDF 加载失败');

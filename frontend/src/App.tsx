@@ -10,11 +10,19 @@ import {
   ScanLine,
   SlidersHorizontal,
   Square,
+  WifiOff,
 } from 'lucide-react';
-import { api, getStoredToken, setStoredToken } from './api/client';
+import {
+  ApiError,
+  api,
+  getStoredToken,
+  isNetworkLikeError,
+  setStoredToken,
+} from './api/client';
 import { AlignCalibratorModal } from './components/AlignCalibratorModal';
 import { LibraryDrawer } from './components/LibraryDrawer';
 import { ScoreViewer } from './components/ScoreViewer';
+import { classifySyncError, filterCachedScores } from './core/offlineLogic';
 import { PageTurner } from './core/pageTurner';
 import { ScoreFollower } from './core/scoreFollower';
 import {
@@ -23,6 +31,9 @@ import {
   CURRENT_LAYOUT_VERSION,
   FollowMode,
   MicSensitivity,
+  OfflineLibraryPrefPatch,
+  OfflineScoreCacheInfo,
+  OfflineStorageSummary,
   PageLayout,
   Score,
   TurnMode,
@@ -30,6 +41,28 @@ import {
 } from './core/types';
 import { resolveVisualProgress } from './core/visualProgress';
 import { MicrophoneAdapter } from './platform/audio';
+import {
+  LAYOUT_CACHE_NAME,
+  cacheScoreForOffline,
+  getLayoutCachePath,
+  getOfflineCacheMap,
+  getStorageSummary,
+  putJsonInRuntimeCache,
+  removeScoreFromOfflineCache,
+} from './platform/offlineCache';
+import {
+  clearUserOfflineData,
+  loadCachedScores,
+  loadCachedUser,
+  loadOfflineQueue,
+  mergeAndSaveScores,
+  patchCachedScorePref,
+  queueLibraryPref,
+  queuePracticeSession,
+  saveCachedUser,
+  saveOfflineQueue,
+  upsertCachedScore,
+} from './platform/offlineStore';
 import { releaseWakeLock, requestWakeLock } from './platform/wakeLock';
 
 const SENSITIVITY_CYCLE: MicSensitivity[] = ['normal', 'high', 'low'];
@@ -59,11 +92,38 @@ function computeMicGain(sensitivity: MicSensitivity): number {
 }
 
 export default function App() {
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<User | null>(() =>
+    getStoredToken() ? loadCachedUser() : null
+  );
   const [drawerOpen, setDrawerOpen] = useState(true);
-  const [scope, setScope] = useState<'mine' | 'public' | 'all'>('public');
+  const [scope, setScope] = useState<'mine' | 'public' | 'all'>(() =>
+    getStoredToken() && loadCachedUser() ? 'mine' : 'public'
+  );
   const [searchQuery, setSearchQuery] = useState('');
-  const [scores, setScores] = useState<Score[]>([]);
+  const [scores, setScores] = useState<Score[]>(() => {
+    const initialUser = getStoredToken() ? loadCachedUser() : null;
+    const initialScope = initialUser ? 'mine' : 'public';
+    return filterCachedScores(loadCachedScores(), {
+      scope: initialScope,
+      query: '',
+      isAuthenticated: Boolean(initialUser),
+    });
+  });
+
+  // Offline / PWA state
+  const [isOffline, setIsOffline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? !navigator.onLine : false
+  );
+  const [pendingSyncCount, setPendingSyncCount] = useState<number>(
+    () => loadOfflineQueue().length
+  );
+  const [cachedScoresMap, setCachedScoresMap] = useState<
+    Record<number, OfflineScoreCacheInfo>
+  >({});
+  const [cachingScoreId, setCachingScoreId] = useState<number | null>(null);
+  const [batchCachingText, setBatchCachingText] = useState<string | null>(null);
+  const [storageSummary, setStorageSummary] = useState<OfflineStorageSummary | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
   const [activeScore, setActiveScore] = useState<Score | null>(null);
   const [alignPack, setAlignPack] = useState<AlignmentPack | null>(null);
@@ -106,6 +166,8 @@ export default function App() {
   const followerRef = useRef<ScoreFollower | null>(null);
   const sessionStartRef = useRef<number | null>(null);
   const eventsBufferRef = useRef<AlignmentEvent[]>([]);
+  const flushingRef = useRef(false);
+  const syncNoticeTimerRef = useRef<number | null>(null);
 
   // Guards to avoid layout auto-save / re-fetch loops
   const serverLayoutPageCountRef = useRef<number>(0);
@@ -118,47 +180,240 @@ export default function App() {
   const userRef = useRef(user);
   const activeScoreRef = useRef(activeScore);
   const canEditRef = useRef(false);
+  const isOfflineRef = useRef(isOffline);
   pageRef.current = currentPage;
   totalRef.current = totalPages;
   modeRef.current = turnMode;
   userRef.current = user;
   activeScoreRef.current = activeScore;
+  isOfflineRef.current = isOffline;
 
   const canEditActiveScore = Boolean(
     user && activeScore && (user.role === 'admin' || activeScore.uploaded_by === user.id)
   );
   canEditRef.current = canEditActiveScore;
 
+  const showSyncNotice = useCallback((msg: string) => {
+    if (syncNoticeTimerRef.current !== null) {
+      window.clearTimeout(syncNoticeTimerRef.current);
+    }
+    setSyncNotice(msg);
+    syncNoticeTimerRef.current = window.setTimeout(() => {
+      setSyncNotice(null);
+      syncNoticeTimerRef.current = null;
+    }, 3500);
+  }, []);
+
+  const refreshOfflineCacheState = useCallback(async () => {
+    const [map, summary] = await Promise.all([getOfflineCacheMap(), getStorageSummary()]);
+    setCachedScoresMap(map);
+    setStorageSummary(summary);
+  }, []);
+
+  const flushOfflineQueue = useCallback(async () => {
+    if (flushingRef.current) return;
+    const queue = loadOfflineQueue();
+    if (queue.length === 0) {
+      setPendingSyncCount(0);
+      return;
+    }
+    if (!getStoredToken() || !userRef.current) return;
+
+    flushingRef.current = true;
+    let syncedCount = 0;
+    const remaining = [...queue];
+
+    try {
+      while (remaining.length > 0) {
+        const item = remaining[0];
+        try {
+          if (item.kind === 'library_pref') {
+            await api.updateLibraryPref(item.score_id, item.patch);
+          } else {
+            await api.savePracticeSession(item.payload);
+          }
+          remaining.shift();
+          syncedCount += 1;
+        } catch (err) {
+          const status = err instanceof ApiError ? err.status : 0;
+          const isNet = isNetworkLikeError(err);
+          const action = classifySyncError(status, isNet);
+          if (action === 'drop') {
+            remaining.shift();
+          } else if (action === 'pause_auth') {
+            setStoredToken(null);
+            clearUserOfflineData();
+            setUser(null);
+            setScope('public');
+            setPendingSyncCount(0);
+            return;
+          } else {
+            setIsOffline(true);
+            break;
+          }
+        }
+      }
+
+      saveOfflineQueue(remaining);
+      setPendingSyncCount(remaining.length);
+      if (syncedCount > 0) {
+        showSyncNotice(`已同步 ${syncedCount} 条离线记录`);
+      }
+    } finally {
+      flushingRef.current = false;
+    }
+  }, [showSyncNotice]);
+
   const refreshScores = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setIsOffline(true);
+      setScores(
+        filterCachedScores(loadCachedScores(), {
+          scope,
+          query: searchQuery,
+          isAuthenticated: Boolean(userRef.current),
+        })
+      );
+      return;
+    }
+
     try {
       const list = await api.listScores({ scope, q: searchQuery });
+      setIsOffline(false);
+      mergeAndSaveScores(list, { scope, query: searchQuery });
       setScores(list);
-    } catch {
-      if (scope === 'mine') {
+      if (loadOfflineQueue().length > 0) {
+        void flushOfflineQueue();
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setStoredToken(null);
+        clearUserOfflineData();
+        setUser(null);
+        setPendingSyncCount(0);
+        setScope('public');
+        setScores(
+          filterCachedScores(loadCachedScores(), {
+            scope: 'public',
+            query: searchQuery,
+            isAuthenticated: false,
+          })
+        );
+        return;
+      }
+
+      if (isNetworkLikeError(err)) {
+        setIsOffline(true);
+        setScores(
+          filterCachedScores(loadCachedScores(), {
+            scope,
+            query: searchQuery,
+            isAuthenticated: Boolean(userRef.current),
+          })
+        );
+      } else if (scope === 'mine') {
         setScope('public');
       }
     }
-  }, [scope, searchQuery]);
+  }, [scope, searchQuery, flushOfflineQueue]);
 
-  // Restore login session on load
+  const handleRetryOnline = useCallback(async () => {
+    try {
+      await api.health();
+      setIsOffline(false);
+      if (getStoredToken()) {
+        try {
+          const u = await api.me();
+          setUser(u);
+          saveCachedUser(u);
+          userRef.current = u;
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) {
+            setStoredToken(null);
+            clearUserOfflineData();
+            setUser(null);
+            userRef.current = null;
+            setPendingSyncCount(0);
+            setScope('public');
+          }
+        }
+      }
+      await flushOfflineQueue();
+      await refreshScores();
+      await refreshOfflineCacheState();
+    } catch {
+      setIsOffline(true);
+    }
+  }, [flushOfflineQueue, refreshScores, refreshOfflineCacheState]);
+
+  // Restore login session on load without clearing token on network/offline errors
   useEffect(() => {
+    void refreshOfflineCacheState();
+
     if (getStoredToken()) {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setIsOffline(true);
+        return;
+      }
       api
         .me()
         .then((u) => {
           setUser(u);
+          saveCachedUser(u);
+          userRef.current = u;
+          setIsOffline(false);
           setScope('mine');
+          void flushOfflineQueue();
         })
-        .catch(() => {
-          setStoredToken(null);
-          setUser(null);
+        .catch((err) => {
+          if (err instanceof ApiError && err.status === 401) {
+            setStoredToken(null);
+            clearUserOfflineData();
+            setUser(null);
+            setPendingSyncCount(0);
+            setScope('public');
+          } else {
+            setIsOffline(true);
+          }
         });
     }
-  }, []);
+  }, [flushOfflineQueue, refreshOfflineCacheState]);
+
+  // Refresh offline cache badge map when drawer opens
+  useEffect(() => {
+    if (drawerOpen) {
+      void refreshOfflineCacheState();
+    }
+  }, [drawerOpen, refreshOfflineCacheState]);
+
+  // Online / offline / visibility reconnect listeners
+  useEffect(() => {
+    const onOffline = () => setIsOffline(true);
+    const onOnline = () => {
+      void handleRetryOnline();
+    };
+    const onVisibilityChange = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        (isOfflineRef.current || loadOfflineQueue().length > 0)
+      ) {
+        void handleRetryOnline();
+      }
+    };
+
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [handleRetryOnline]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      refreshScores();
+      void refreshScores();
     }, 150);
     return () => window.clearTimeout(timer);
   }, [refreshScores, user]);
@@ -266,14 +521,25 @@ export default function App() {
     return () => {
       micRef.current?.stop();
       followerRef.current?.stop();
-      releaseWakeLock();
+      void releaseWakeLock();
+      if (syncNoticeTimerRef.current !== null) {
+        window.clearTimeout(syncNoticeTimerRef.current);
+      }
     };
   }, []);
 
   const handleAuthChange = (nextUser: User | null, token?: string | null) => {
     if (token !== undefined) setStoredToken(token);
     setUser(nextUser);
-    setScope(nextUser ? 'mine' : 'public');
+    if (nextUser) {
+      saveCachedUser(nextUser);
+      setIsOffline(false);
+      setScope('mine');
+    } else {
+      clearUserOfflineData();
+      setPendingSyncCount(0);
+      setScope('public');
+    }
   };
 
   const handleSelectScore = (score: Score) => {
@@ -294,8 +560,62 @@ export default function App() {
   };
 
   const handleScoreUpdated = (updated: Score) => {
+    upsertCachedScore(updated);
     if (activeScore && activeScore.id === updated.id) {
       setActiveScore(updated);
+    }
+  };
+
+  const handleCacheScore = async (score: Score) => {
+    setCachingScoreId(score.id);
+    try {
+      await cacheScoreForOffline(score, getStoredToken());
+      upsertCachedScore(score);
+      await refreshOfflineCacheState();
+      showSyncNotice(`已缓存《${score.title}》供离线使用`);
+    } catch (err) {
+      showSyncNotice(err instanceof Error ? err.message : '缓存失败');
+    } finally {
+      setCachingScoreId(null);
+    }
+  };
+
+  const handleRemoveCachedScore = async (score: Score) => {
+    await removeScoreFromOfflineCache(score.id);
+    await refreshOfflineCacheState();
+    showSyncNotice(`已移除《${score.title}》的本地缓存`);
+  };
+
+  const handleCacheVisibleScores = async () => {
+    if (isOfflineRef.current) return;
+    const targets = scores.filter((s) => {
+      const info = cachedScoresMap[s.id];
+      return !info?.pdfCached || (s.has_alignment_track && !info.alignCached);
+    });
+    if (targets.length === 0) return;
+
+    let cachedCount = 0;
+    try {
+      for (let i = 0; i < targets.length; i += 1) {
+        const score = targets[i];
+        setBatchCachingText(`缓存中 ${i + 1}/${targets.length}...`);
+        setCachingScoreId(score.id);
+        await cacheScoreForOffline(score, getStoredToken());
+        upsertCachedScore(score);
+        cachedCount += 1;
+      }
+      await refreshOfflineCacheState();
+      showSyncNotice(`已缓存 ${cachedCount} 首乐谱供离线使用`);
+    } catch (err) {
+      await refreshOfflineCacheState();
+      showSyncNotice(
+        err instanceof Error
+          ? `批量缓存中断（已缓存 ${cachedCount} 首）：${err.message}`
+          : `批量缓存中断（已缓存 ${cachedCount} 首）`
+      );
+    } finally {
+      setCachingScoreId(null);
+      setBatchCachingText(null);
     }
   };
 
@@ -310,13 +630,21 @@ export default function App() {
           merged[pageLayout.page] = pageLayout;
         }
 
+        const allPages = Object.values(merged).sort((a, b) => a.page - b.page);
+        void putJsonInRuntimeCache(LAYOUT_CACHE_NAME, getLayoutCachePath(scoreId), {
+          score_id: scoreId,
+          layout_version: CURRENT_LAYOUT_VERSION,
+          page_count: pdfPageCount,
+          pages: allPages,
+        });
+
         if (
+          !isOfflineRef.current &&
           canEditRef.current &&
           persistedLayoutScoreRef.current !== scoreId &&
           serverLayoutPageCountRef.current < pdfPageCount
         ) {
           persistedLayoutScoreRef.current = scoreId;
-          const allPages = Object.values(merged).sort((a, b) => a.page - b.page);
           serverLayoutPageCountRef.current = allPages.length;
           api.saveScoreLayout(scoreId, { page_count: pdfPageCount, pages: allPages }).catch(() => {
             persistedLayoutScoreRef.current = null;
@@ -329,15 +657,52 @@ export default function App() {
   );
 
   const persistPagePref = (page: number, mode?: TurnMode) => {
-    const u = userRef.current;
     const sc = activeScoreRef.current;
-    if (!u || !sc) return;
-    api
-      .updateLibraryPref(sc.id, {
-        last_page: page,
-        ...(mode ? { preferred_turn_mode: mode } : {}),
-      })
-      .catch(() => {});
+    if (!sc) return;
+
+    const patch: OfflineLibraryPrefPatch = {
+      last_page: page,
+      ...(mode ? { preferred_turn_mode: mode } : {}),
+    };
+
+    patchCachedScorePref(sc.id, patch);
+    setScores((prev) =>
+      prev.map((s) =>
+        s.id === sc.id
+          ? {
+              ...s,
+              last_page: page,
+              ...(mode ? { preferred_turn_mode: mode } : {}),
+            }
+          : s
+      )
+    );
+    setActiveScore((prev) =>
+      prev && prev.id === sc.id
+        ? {
+            ...prev,
+            last_page: page,
+            ...(mode ? { preferred_turn_mode: mode } : {}),
+          }
+        : prev
+    );
+
+    const u = userRef.current;
+    if (!u) return;
+
+    if (isOfflineRef.current) {
+      const nextQueue = queueLibraryPref(sc.id, patch);
+      setPendingSyncCount(nextQueue.length);
+      return;
+    }
+
+    api.updateLibraryPref(sc.id, patch).catch((err) => {
+      if (isNetworkLikeError(err)) {
+        setIsOffline(true);
+        const nextQueue = queueLibraryPref(sc.id, patch);
+        setPendingSyncCount(nextQueue.length);
+      }
+    });
   };
 
   const goToPage = (next: number) => {
@@ -419,16 +784,26 @@ export default function App() {
     setIsPedalHeld(false);
     await releaseWakeLock();
 
-    // Save practice session event log (reserved for future ScoringEngine)
+    // Save practice session event log (or queue offline for automatic sync on reconnect)
     if (user && activeScore && sessionStartRef.current && eventsBufferRef.current.length > 0) {
       const duration = Math.round((Date.now() - sessionStartRef.current) / 1000);
-      api
-        .savePracticeSession({
-          score_id: activeScore.id,
-          duration_seconds: duration,
-          alignment_events: eventsBufferRef.current.slice(-200),
-        })
-        .catch(() => {});
+      const payload = {
+        score_id: activeScore.id,
+        duration_seconds: duration,
+        alignment_events: eventsBufferRef.current.slice(-200),
+      };
+      if (isOfflineRef.current) {
+        const nextQueue = queuePracticeSession(payload);
+        setPendingSyncCount(nextQueue.length);
+      } else {
+        api.savePracticeSession(payload).catch((err) => {
+          if (isNetworkLikeError(err)) {
+            setIsOffline(true);
+            const nextQueue = queuePracticeSession(payload);
+            setPendingSyncCount(nextQueue.length);
+          }
+        });
+      }
     }
     sessionStartRef.current = null;
     eventsBufferRef.current = [];
@@ -587,6 +962,22 @@ export default function App() {
         )}
 
         <div className="pointer-events-auto flex items-center gap-2">
+          {isOffline && (
+            <button
+              type="button"
+              onClick={() => void handleRetryOnline()}
+              title="点击重试连接 NAS"
+              className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-full bg-amber-500/20 border border-amber-500/50 text-amber-200 backdrop-blur shadow hover:bg-amber-500/30 whitespace-nowrap"
+            >
+              <WifiOff className="w-3.5 h-3.5" />
+              <span>{pendingSyncCount > 0 ? `离线 · 待同步 ${pendingSyncCount}` : '离线模式'}</span>
+            </button>
+          )}
+          {!isOffline && syncNotice && (
+            <span className="text-xs px-3 py-1.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 backdrop-blur shadow whitespace-nowrap">
+              {syncNotice}
+            </span>
+          )}
           {(followError || alignError) && (
             <span className="text-xs px-3 py-1.5 rounded-lg bg-rose-500/90 text-white shadow max-w-xs truncate">
               {followError || alignError}
@@ -616,6 +1007,11 @@ export default function App() {
           onPagesLoaded={(count) => {
             setTotalPages(count);
             followerRef.current?.setTotalPages(count);
+          }}
+          onPdfLoaded={() => {
+            window.setTimeout(() => {
+              void refreshOfflineCacheState();
+            }, 200);
           }}
           onPagesDetected={handlePagesDetected}
           onPrevPage={() => goToPage(currentPage - (turnMode === 'spread' ? 2 : 1))}
@@ -782,6 +1178,16 @@ export default function App() {
         onRefreshScores={refreshScores}
         onScoreUpdated={handleScoreUpdated}
         onAuthChange={handleAuthChange}
+        isOffline={isOffline}
+        cachedScoresMap={cachedScoresMap}
+        cachingScoreId={cachingScoreId}
+        batchCachingText={batchCachingText}
+        storageSummary={storageSummary}
+        pendingSyncCount={pendingSyncCount}
+        onCacheScore={handleCacheScore}
+        onRemoveCachedScore={handleRemoveCachedScore}
+        onCacheVisibleScores={handleCacheVisibleScores}
+        onRetryOnline={handleRetryOnline}
       />
 
       {/* Page-Measure & System Anchor Calibration Modal */}
@@ -792,6 +1198,7 @@ export default function App() {
         totalPages={totalPages}
         currentMeasure={currentMeasure}
         canEdit={canEditActiveScore}
+        isOffline={isOffline}
         layoutByPage={layoutByPage}
         onSave={handleSaveAnchors}
         onSaveLayout={handleSaveLayout}

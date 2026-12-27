@@ -17,11 +17,16 @@ piano/
 │   │   │   ├── systemDetector.ts  # 大谱表自动检测 v2（水平投影 + 5 线峰值 + 纵线桥接 + 离群过滤）
 │   │   │   ├── visualProgress.ts  # L1/L2 进度与半页裁剪/双页跨度投影映射
 │   │   │   ├── pageTurner.ts      # 单页 / 半页预翻 / 横屏双页状态机
+│   │   │   ├── offlineLogic.ts    # 离线缓存 URL 解析、曲库快照合并/检索与同步队列合并逻辑
 │   │   │   └── types.ts           # 领域模型、AlignmentPack 与 CURRENT_LAYOUT_VERSION=2
-│   │   ├── platform/          # 平台适配层（AudioWorklet 4x 降采样 FFT + Wake Lock）
-│   │   ├── api/               # REST API 客户端（对应后端 OpenAPI 契约）
+│   │   ├── platform/          # 平台适配层（AudioWorklet 4x 降采样 FFT、Wake Lock、CacheStorage 与离线存储）
+│   │   │   ├── audio.ts           # 实时音频特征采集（AudioWorklet + AnalyserNode 回退）
+│   │   │   ├── offlineCache.ts    # CacheStorage 离线缓存管理与持久化存储申请
+│   │   │   ├── offlineStore.ts    # localStorage 用户/曲库快照与离线补传队列
+│   │   │   └── wakeLock.ts        # Screen Wake Lock 防熄屏
+│   │   ├── api/               # REST API 客户端（含离线回退与 ApiError，对应后端 OpenAPI 契约）
 │   │   └── components/        # ScoreViewer、LibraryDrawer 与 AlignCalibratorModal
-│   └── tests/                 # 核心算法 Node 单元测试（scoreFollower / systemDetector）
+│   └── tests/                 # 核心算法 Node 单元测试（scoreFollower / systemDetector / offlineLogic）
 ├── backend/                   # FastAPI + SQLite + JWT + 对齐特征包编译 & 布局持久化
 │   ├── app/
 │   │   ├── align_builder.py   # 纯 Python 标准库解析 .mid/.zip(多乐章)/.musicxml/.mxl/.json 并生成对齐包
@@ -40,7 +45,7 @@ piano/
 
 ---
 
-## 已实现功能盘点（截至 P1 完成）
+## 已实现功能盘点（截至 P1.5 完成）
 
 ### 1. 阶段 1：单页整合工作台与账号曲库闭环
 - **单页工作台**：曲库搜索、账号登录/注册、扫描版 PDF 上传导入、管理员面板与全屏乐谱演奏全部整合在同一页面（左侧抽屉 + 底部悬浮控制条），练琴时不跳转路由。
@@ -76,6 +81,12 @@ piano/
 - **Mutopia 公有领域搜索与配对拉取**：在左侧抽屉「导入」Tab 切换到「Mutopia 曲库」，支持关键词检索、快捷芯片（`Elise` / `BWV 846` / `Chopin` / `Moonlight`）、显示 `含 MIDI` / `MIDI 压缩包` / `仅 PDF` 与 `已入库` 状态，一键配对拉取 A4 PDF + MIDI（支持如《月光奏鸣曲》多乐章 `*-mids.zip`）。
 - **直链 URL 下载入库**：支持传入 PDF 直链（或 PDF `.zip`）与可选对齐轨直链（`.mid` / `.midi` / `.musicxml` / `.xml` / `.mxl` / `.json` / MIDI `.zip`），自动校验文件头魔数、编译 `align.json` 并入库。
 - **飞牛生产级防护**：支持可选 `HTTP_PROXY` / `HTTPS_PROXY`（可在 `.env` 配置并经 `docker-compose.yml` 透传），严格 SSRF 防护（拦截私网/回环/链路本地/CGNAT 地址并校验每次重定向），流式大小限制（PDF 50 MB / 对齐轨 10 MB），以及原子 JSON 去重索引（`/data/external_sources.json`，删谱时自动清理）。
+
+### 6. P1.5：PWA 完整离线运行支持
+- **完整预缓存与 Nginx 校验头**：`vite.config.ts` 的 Workbox `globPatterns` 补齐 `.mjs`（`maximumFileSizeToCacheInBytes` 提升至 5 MiB，完整预缓存 `pdf.worker.min-*.mjs`），`navigateFallbackDenylist` 放行 `/api/`、`/docs`、`/openapi.json`；`piano-pdfs` / `piano-align-packs` / `piano-layouts` 配置 `networkTimeoutSeconds: 3`、`matchOptions: { ignoreSearch: true }`、`cacheableResponse: { statuses: [200] }` 与 80 条 / 90 天过期策略；`nginx.conf` 对 `sw.js`、`registerSW.js`、`manifest.webmanifest` 与 `index.html` 设置 `no-cache` 校验头。
+- **离线会话与曲库快照**：登录信息与曲库元数据快照镜像至 `localStorage`（`offlineStore.ts`），仅在明确登出或真实 HTTP `401` 时清除 token，断网/超时/5xx 自动降级为离线曲库（支持关键词/范围过滤）。
+- **缓存控制与持久化**：抽屉提供「已离线缓存 X 首 · 容量」、**`缓存到本地`** / **`移除本地缓存`** 与 **`缓存当前列表`** 批量缓存按钮；乐谱卡片显示 **`离线可用`** / **`PDF已缓存`** / **`未缓存`** 徽章；主动缓存时调用 `navigator.storage.persist()` 降低 Safari 回收风险；写入锚点或布局时同步刷新 CacheStorage，规范化无 `?v=` 缓存键防旧数据串读。
+- **离线补传队列与状态提示**：顶部与抽屉显示 **`离线模式` / `待同步 N 条`** 横幅与「重试连接」按钮；离线翻页/切模式及结束练琴日志自动入队（`library_pref` 按曲目合并去重，超限优先淘汰旧 `practice_session`），网络恢复或页面切回前台后自动顺序补传并提示同步条数；离线时自动保护导入、管理与锚点保存按钮。
 
 ---
 
@@ -128,11 +139,12 @@ cd /vol1/1000/docker/piano && git pull && docker compose up -d --build
 # 后端编译与单元测试
 cd backend && python3 -m py_compile app/*.py app/importers/*.py && python3 -m unittest discover -s tests -v
 
-# 前端核心算法测试（当前 scoreFollower 5/5 + systemDetector 3/3 通过）
+# 前端核心算法测试（当前 scoreFollower 5/5 + systemDetector 3/3 + offlineLogic 6/6 通过）
 cd frontend && npm install
 ./node_modules/.bin/esbuild tests/scoreFollower.test.ts --bundle --platform=node --format=esm --outfile=/tmp/scoreFollower.test.mjs && node --test /tmp/scoreFollower.test.mjs
 ./node_modules/.bin/esbuild tests/systemDetector.test.ts --bundle --platform=node --format=esm --outfile=/tmp/systemDetector.test.mjs && node --test /tmp/systemDetector.test.mjs
-rm -f /tmp/scoreFollower.test.mjs /tmp/systemDetector.test.mjs
+./node_modules/.bin/esbuild tests/offlineLogic.test.ts --bundle --platform=node --format=esm --outfile=/tmp/offlineLogic.test.mjs && node --test /tmp/offlineLogic.test.mjs
+rm -f /tmp/scoreFollower.test.mjs /tmp/systemDetector.test.mjs /tmp/offlineLogic.test.mjs
 
 # 前端生产构建（tsc -b && vite build + PWA）
 npm run build
@@ -149,18 +161,14 @@ npm run build
 5. **无 Alembic 的 SQLite 兼容性**：对齐特征包、布局 JSON 与外部来源去重索引（`external_sources.json`）独立存储于 `/data/`，升级无需手动迁移飞牛上的 `piano.db`；后续若修改行检测算法，同步递增 `CURRENT_LAYOUT_VERSION` 即可自动刷新旧缓存。
 6. **密钥与数据安全**：本仓库为 Public，`.env`、`data/`、`caddy_data/`、`caddy_config/` 已在 `.gitignore` 中忽略；部署后请及时修改默认密钥/密码并定期备份 `./data`。
 7. **外部下载代理与安全**：若飞牛 NAS 访问 Mutopia 或外网直链超时，可在 `.env` 中取消注释 `HTTP_PROXY` / `HTTPS_PROXY`（也支持 `PIANO_HTTP_PROXY` / `PIANO_HTTPS_PROXY`）后执行 `docker compose up -d`。服务端默认屏蔽局域网/回环/CGNAT/链路本地地址，防止 SSRF 风险。
-8. **PWA 离线运行注意事项**：当前 `vite.config.ts` 的 `globPatterns` 尚未包含 `.mjs`（`pdf.worker.min.mjs` 约 1.37 MB），且 `/api/scores`、`/api/auth/me` 未做离线镜像；详见下方 **P1.5** 开发计划。
+8. **PWA 离线缓存键与更新**：客户端已统一去除 `align-pack` / `layout` 的 `?v=` 查询参数并在写入前清理历史变体，防止 `ignoreSearch: true` 命中旧版本；`nginx.conf` 对 `sw.js`、`index.html` 与 `manifest.webmanifest` 下发 `no-cache`，联网时自动拉取新版 Service Worker，离线时不影响已预缓存的外壳与 `pdf.worker.min-*.mjs`。
 
 ---
 
 ## 后续开发计划（Roadmap）
 
 1. ~~**P1 — 外部渠道下载并入库**~~（已完成）：直链 URL 导入 + Mutopia 公有领域搜索一键配对拉取 PDF & MIDI（含多乐章 `.zip`）、可选代理透传、URL 去重、魔数校验与 SSRF 防护。
-2. **P1.5 — PWA 完整离线运行支持**（预估 < 1 天）：
-   - 修复 Workbox 预缓存 `globPatterns` 补入 `.mjs`（并提高 `maximumFileSizeToCacheInBytes` 至 3 MB 以上以容纳 `pdf.worker.min.mjs`）。
-   - 为 `NetworkFirst` 缓存增加 `networkTimeoutSeconds: 3` 与 `ignoreSearch`（避免 `?v=...` 查询参数导致离线命中失败）。
-   - 将曲库列表元数据（`/api/scores`）与登录用户信息镜像至 `localStorage`/`IndexedDB`，断网时不误清 token，自动降级为只读离线曲库。
-   - 增加「离线可用」徽章、主动「缓存到本地」按钮、顶部离线提示、`navigator.storage.persist()` 持久化请求，以及离线练习日志/页码偏好补传队列。
+2. ~~**P1.5 — PWA 完整离线运行支持**~~（已完成）：预缓存 `pdf.worker.min-*.mjs`、`NetworkFirst` 超时与 `ignoreSearch`、Nginx 校验头、会话/曲库快照镜像、主动单曲/批量缓存与 `离线可用` 徽章、离线状态提示及重连自动补传队列。
 3. **P2 — 阶段 3（OMR 扫描谱自动识别）**：在 x86_64 飞牛上以独立容器接入 **Homr / oemer / Audiveris**，升级 `omr_worker.py` 完成「扫描版 PDF → 纠偏去噪 → MusicXML → 复用 `build_alignment_pack`」。
 4. **P3 — 练琴体验与运维优化**：反复记号展开策略、行级边界可视化拖拽微调（解决紧凑排版末行紧贴底栏问题）、示范音频导入（Audio-to-Audio Chroma 模板）、可选 GitHub Actions 自动推送 x64 镜像至 GHCR。
 5. **P4 — 阶段 4（演奏打分与原生迁移）**：基于已预留的 `AlignmentEvent` 与 `practice_sessions` 实现独立 `ScoringEngine`；按需通过 **Capacitor** 套壳（替换为 `AVAudioEngine`）或基于 OpenAPI 契约重写原生 **SwiftUI** 客户端。

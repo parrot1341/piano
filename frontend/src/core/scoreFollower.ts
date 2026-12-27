@@ -378,6 +378,11 @@ export class ScoreFollower {
     const winStart = Math.max(0, center - backWin);
     const winEnd = Math.min(n - 1, center + fwdWin);
 
+    let peakPrevScore = 0;
+    for (let k = winStart; k <= winEnd; k++) {
+      if (this.scores[k] > peakPrevScore) peakPrevScore = this.scores[k];
+    }
+
     let bestFrame = center;
     let bestPenalized = -Infinity;
     let bestRawScore = 0;
@@ -390,6 +395,13 @@ export class ScoreFollower {
         if (prevIdx < winStart) continue;
         const cand = this.scores[prevIdx] - TRANS_PENALTY[d];
         if (cand > bestPrev) bestPrev = cand;
+      }
+
+      // Allow local 1-2 measure skips (e.g., skipping a 1st ending straight into the 2nd ending)
+      const distFromCursor = Math.abs(j - center);
+      if (distFromCursor >= 4 && distFromCursor <= 40) {
+        const skipCand = peakPrevScore - (0.22 + 0.003 * distFromCursor);
+        if (skipCand > bestPrev) bestPrev = skipCand;
       }
 
       const rawDot = dot12(this.refChroma[j], liveChroma);
@@ -420,8 +432,8 @@ export class ScoreFollower {
     if (confidence >= 0.48) {
       this.lowConfFrames = 0;
       const delta = bestFrame - this.cursorFrame;
-      // Allow crisp forward steps while damping single-frame spikes
-      const boundedDelta = Math.max(-10, Math.min(18, delta));
+      // Allow crisp forward/backward catch-up on ending skips while damping spikes
+      const boundedDelta = Math.max(-22, Math.min(32, delta));
       const smoothing = Math.abs(boundedDelta) <= 4 ? 0.85 : 0.65;
       this.cursorFrame = Math.max(0, Math.min(n - 1, this.cursorFrame + boundedDelta * smoothing));
     } else {

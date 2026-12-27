@@ -618,6 +618,7 @@ def get_score_layout(
 
     return ScoreLayoutOut(
         score_id=score.id,
+        layout_version=2,
         page_count=max(1, score.page_count or 1),
         pages=[],
     )
@@ -658,6 +659,7 @@ def update_score_layout(
 
     out = ScoreLayoutOut(
         score_id=score.id,
+        layout_version=payload.layout_version,
         page_count=payload.page_count,
         pages=sorted_pages,
     )

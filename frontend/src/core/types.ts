@@ -75,8 +75,11 @@ export interface PageLayout {
   systems: SystemBox[];
 }
 
+export const CURRENT_LAYOUT_VERSION = 2;
+
 export interface ScoreLayout {
   score_id: number;
+  layout_version?: number;
   page_count: number;
   pages: PageLayout[];
 }

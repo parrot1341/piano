@@ -112,6 +112,7 @@ class PageLayoutSchema(BaseModel):
 
 
 class ScoreLayoutUpdate(BaseModel):
+    layout_version: int = Field(default=1, ge=1)
     page_count: int = Field(..., ge=1)
     pages: list[PageLayoutSchema] = Field(default_factory=list)
 

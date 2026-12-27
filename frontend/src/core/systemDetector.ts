@@ -15,7 +15,7 @@ function round4(v: number): number {
  */
 export function buildFallbackSystems(count = 4): SystemBox[] {
   const n = Math.max(1, count);
-  const topEdge = 0.09;
+  const topEdge = 0.13;
   const bottomEdge = 0.89;
   const span = bottomEdge - topEdge;
   const step = span / n;
@@ -40,6 +40,27 @@ interface RawStaff {
   bottom: number;
   left: number;
   right: number;
+}
+
+function countStaffLinePeaks(
+  rowDensity: Float32Array,
+  top: number,
+  bottom: number,
+  minPeakDist: number
+): number {
+  let peaks = 0;
+  let lastPeakY = -99999;
+  for (let y = top; y <= bottom; y++) {
+    const d = rowDensity[y];
+    if (d < 0.22) continue;
+    const prev = y > 0 ? rowDensity[y - 1] : 0;
+    const next = y + 1 < rowDensity.length ? rowDensity[y + 1] : 0;
+    if (d >= prev && d >= next && y - lastPeakY >= minPeakDist) {
+      peaks++;
+      lastPeakY = y;
+    }
+  }
+  return peaks;
 }
 
 function countVerticalBridges(
@@ -78,8 +99,9 @@ function countVerticalBridges(
 }
 
 /**
- * Pure, DOM-free grand-staff system detector using horizontal ink projections
- * and vertical barline/brace bridging. Designed for scanned piano PDF pages.
+ * Pure, DOM-free grand-staff system detector (v2) using horizontal ink projections,
+ * 5-line staff periodicity checks, vertical barline/brace bridging, and outlier filtering.
+ * Designed to reject centered titles, composers, footers, and copyright border boxes.
  */
 export function detectPageSystems(
   rgba: Uint8Array | Uint8ClampedArray,
@@ -152,8 +174,8 @@ export function detectPageSystems(
     }
   }
 
-  // Vertical smoothing to group 5 thin staff lines while rejecting sparse titles/composers
-  const smoothR = Math.max(2, Math.round(height * 0.008));
+  // Vertical smoothing tuned to group 5 thin staff lines without merging footers
+  const smoothR = Math.max(2, Math.round(height * 0.0055));
   const isStaffRow = new Uint8Array(height);
   for (let y = yMin; y < yMax; y++) {
     const lo = Math.max(yMin, y - smoothR);
@@ -166,20 +188,25 @@ export function detectPageSystems(
     }
 
     let activeQuarters = 0;
+    let q0Avg = 0;
     for (let q = 0; q < 4; q++) {
       let sum = 0;
       const arr = qDensity[q];
       for (let k = lo; k <= hi; k++) sum += arr[k];
-      if (sum / count >= 0.035) activeQuarters++;
+      const avg = sum / count;
+      if (q === 0) q0Avg = avg;
+      if (avg >= 0.035) activeQuarters++;
     }
 
-    if (localPeak >= 0.20 && activeQuarters >= 2) {
+    // Keep full-width staves, indented first systems (Q1+Q2+Q3), and short left-aligned codas (Q0+Q1),
+    // while rejecting centered titles (Q1+Q2 only) and right-aligned composers (Q2+Q3 only).
+    if (localPeak >= 0.22 && (activeQuarters >= 3 || (activeQuarters >= 2 && q0Avg >= 0.035))) {
       isStaffRow[y] = 1;
     }
   }
 
-  // Merge vertical gaps <= 1.4% of page height into staff intervals
-  const maxStaffGap = Math.round(height * 0.014);
+  // Merge vertical gaps <= 1.05% of page height into staff intervals
+  const maxStaffGap = Math.max(3, Math.round(height * 0.0105));
   const rawIntervals: Array<{ top: number; bottom: number }> = [];
   let inRun = false;
   let runStart = 0;
@@ -206,16 +233,22 @@ export function detectPageSystems(
     rawIntervals.push({ top: runStart, bottom: lastInkY });
   }
 
-  const minStaffH = Math.max(6, height * 0.015);
+  const minStaffH = Math.max(6, height * 0.016);
   const maxStaffH = height * 0.22;
-  const minStaffW = width * 0.28;
+  const minStaffW = width * 0.35;
   const maxHorizGap = Math.max(4, Math.round(width * 0.02));
   const minHorizRunW = Math.max(8, Math.round(width * 0.05));
+  const minPeakDist = Math.max(2, Math.round(height * 0.0035));
 
   const staves: RawStaff[] = [];
   for (const iv of rawIntervals) {
     const h = iv.bottom - iv.top + 1;
     if (h < minStaffH || h > maxStaffH) continue;
+
+    // Require at least 3 distinct horizontal staff-line peaks to reject copyright/footer border boxes
+    if (countStaffLinePeaks(rowDensity, iv.top, iv.bottom, minPeakDist) < 3) {
+      continue;
+    }
 
     // Scan horizontal column dark pixel counts inside staff band
     const colActive = new Uint8Array(width);
@@ -257,6 +290,9 @@ export function detectPageSystems(
     const sLeft = significant[0].left;
     const sRight = significant[significant.length - 1].right;
     if (sRight - sLeft < minStaffW) continue;
+
+    // Reject narrow centered blocks (titles/subtitles)
+    if (sLeft > width * 0.22 && sRight < width * 0.80) continue;
 
     staves.push({ top: iv.top, bottom: iv.bottom, left: sLeft, right: sRight });
   }
@@ -325,8 +361,25 @@ export function detectPageSystems(
     }
   }
 
+  // Grand-staff outlier filter: reject stray single-staff false positives when page has paired systems
+  const multiGroups = finalGroups.filter((g) => g.length >= 2);
+  if (multiGroups.length >= 2) {
+    const heights = multiGroups
+      .map((g) => Math.max(...g.map((s) => s.bottom)) - Math.min(...g.map((s) => s.top)))
+      .sort((a, b) => a - b);
+    const mid = Math.floor(heights.length / 2);
+    const medianMultiH =
+      heights.length % 2 === 1 ? heights[mid] : (heights[mid - 1] + heights[mid]) / 2;
+
+    finalGroups = finalGroups.filter((g) => {
+      if (g.length >= 2) return true;
+      const gh = Math.max(...g.map((s) => s.bottom)) - Math.min(...g.map((s) => s.top));
+      return gh >= 0.58 * medianMultiH;
+    });
+  }
+
   // Add subtle vertical padding for ledger lines and normalize to [0.01, 0.99]
-  const vPad = height * 0.012;
+  const vPad = height * 0.010;
   return finalGroups.map((grp, idx) => {
     const topPx = Math.min(...grp.map((s) => s.top)) - vPad;
     const bottomPx = Math.max(...grp.map((s) => s.bottom)) + vPad;

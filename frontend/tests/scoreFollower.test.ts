@@ -206,3 +206,73 @@ test('spread mode waits until near end of right-hand page before turning 1->3', 
   assert.equal(res.turns[0].to, 3);
   assert.ok(res.turns[0].frame >= 210 && res.turns[0].frame <= 250, `spread turn frame unexpected: ${res.turns[0].frame}`);
 });
+
+test('recovers within <10 frames when skipping a 1-measure 1st ending into 2nd ending', () => {
+  // Build a realistic melodic phrase with a 1-measure 1st ending (18 frames) skipped straight into 2nd ending
+  const intro = [0, 4, 7, 0, 4, 7, 0, 4];          // C-E-G arpeggio (24 frames, 3 frames/note)
+  const ending1 = [5, 9, 0, 5, 9, 0];              // F-A-C (18 frames — player skips this!)
+  const ending2 = [10, 2, 5, 10, 2, 5, 10, 2];     // Bb-D-F (24 frames — distinct harmony!)
+  const cont = [7, 11, 2, 7, 11, 2, 7, 11];        // G-B-D (24 frames)
+  const expand = (notes: number[], perNote = 3) => notes.flatMap((n) => Array(perNote).fill(n));
+  const seq = [
+    ...expand(intro),
+    ...expand(ending1),
+    ...expand(ending2),
+    ...expand(cont),
+  ];
+  const chroma_frames = seq.map((pc) => oneHotL2([pc]));
+  const frame_measures = seq.map((_, i) => 1 + Math.floor(i / 18));
+  const frame_beats = seq.map((_, i) => (i % 18) / 6);
+  const frame_onsets = seq.map((_, i) => (i === 0 || seq[i] !== seq[i - 1] ? 0.9 : 0.05));
+
+  const pack: AlignmentPack = {
+    version: 1,
+    score_id: 2,
+    source_type: 'midi',
+    hop_ms: 80,
+    total_frames: seq.length,
+    total_duration_sec: seq.length * 0.08,
+    total_measures: 5,
+    page_count: 1,
+    page_anchors: [{ page: 1, start_frame: 0, end_frame: seq.length, start_measure: 1, end_measure: 5 }],
+    chroma_frames,
+    frame_measures,
+    frame_beats,
+    frame_onsets,
+  };
+
+  const follower = new ScoreFollower({ onAlignment: () => {} });
+  follower.setAlignmentPack(pack, 1);
+  follower.start(0, 1);
+
+  // Play the intro (frames 0..23)
+  let t = 0;
+  for (let i = 0; i < 24; i++, t++) {
+    follower.pushAudioFrame({
+      tsMs: 1000 + t * 80,
+      rms: 0.16,
+      chroma: pack.chroma_frames[i],
+      onset: pack.frame_onsets[i],
+    });
+  }
+  assert.ok(follower.getCurrentFrame() >= 18 && follower.getCurrentFrame() <= 26);
+
+  // Skip the 18-frame 1st ending and play straight into the 2nd ending (frames 42..51, only 10 frames!)
+  let caughtUpInFrames: number | null = null;
+  for (let k = 0; k < 10; k++, t++) {
+    const src = 42 + k;
+    follower.pushAudioFrame({
+      tsMs: 1000 + t * 80,
+      rms: 0.16,
+      chroma: pack.chroma_frames[src],
+      onset: pack.frame_onsets[src],
+    });
+    if (caughtUpInFrames === null && follower.getCurrentFrame() >= 40) {
+      caughtUpInFrames = k + 1;
+    }
+  }
+  assert.ok(
+    caughtUpInFrames !== null && caughtUpInFrames < 10,
+    `expected catch-up to 2nd ending in <10 frames, got ${caughtUpInFrames} (final frame=${follower.getCurrentFrame()})`
+  );
+});

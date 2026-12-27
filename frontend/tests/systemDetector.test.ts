@@ -47,9 +47,10 @@ function makeSyntheticPianoPage(width = 600, height = 850): Uint8ClampedArray {
   fillRect(rgba, width, height, 0, 0, 9, height - 1, 40);
   fillRect(rgba, width, height, width - 10, 0, width - 1, height - 1, 40);
 
-  // Centered title block (should be ignored)
-  for (let x = 210; x < 390; x += 9) {
-    fillRect(rgba, width, height, x, 48, x + 4, 68, 30);
+  // Wide bold centered 2-line title block spanning Q1 & Q2 (must be ignored!)
+  for (let x = 180; x < 420; x += 6) {
+    fillRect(rgba, width, height, x, 38, x + 4, 52, 20);
+    fillRect(rgba, width, height, x + 8, 56, x + 12, 68, 25);
   }
   // Right-aligned composer (should be ignored)
   for (let x = 440; x < 545; x += 8) {
@@ -93,8 +94,15 @@ function makeSyntheticPianoPage(width = 600, height = 850): Uint8ClampedArray {
     }
   }
 
-  // Bottom footer (should be ignored)
-  fillRect(rgba, width, height, 285, 800, 315, 814, 30);
+  // Full-width rectangular copyright border box with text strokes inside (must be ignored!)
+  fillRect(rgba, width, height, 36, 785, 564, 786, 20);
+  fillRect(rgba, width, height, 36, 830, 564, 832, 20);
+  fillRect(rgba, width, height, 36, 785, 37, 832, 20);
+  fillRect(rgba, width, height, 563, 785, 564, 832, 20);
+  for (let x = 70; x < 530; x += 10) {
+    fillRect(rgba, width, height, x, 798, x + 4, 806, 40);
+    fillRect(rgba, width, height, x + 2, 813, x + 5, 820, 45);
+  }
 
   return rgba;
 }

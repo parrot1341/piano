@@ -1,6 +1,7 @@
 import {
   AlignmentEvent,
   AlignmentPack,
+  CURRENT_LAYOUT_VERSION,
   OMRJob,
   PageLayout,
   Score,
@@ -153,7 +154,7 @@ export const api = {
   saveScoreLayout: (scoreId: number, payload: { page_count: number; pages: PageLayout[] }) =>
     request<ScoreLayout>(`/api/scores/${scoreId}/layout`, {
       method: 'PUT',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ layout_version: CURRENT_LAYOUT_VERSION, ...payload }),
     }),
 
   savePracticeSession: (payload: {

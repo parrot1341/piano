@@ -20,6 +20,7 @@ import { ScoreFollower } from './core/scoreFollower';
 import {
   AlignmentEvent,
   AlignmentPack,
+  CURRENT_LAYOUT_VERSION,
   FollowMode,
   MicSensitivity,
   PageLayout,
@@ -189,9 +190,16 @@ export default function App() {
 
     const scoreId = activeScore.id;
     api
-      .getScoreLayout(scoreId)
+      .getScoreLayout(scoreId, `v${CURRENT_LAYOUT_VERSION}-${activeScore.updated_at || ''}`)
       .then((res) => {
         if (!active) return;
+        const isCurrentVersion = (res.layout_version ?? 1) >= CURRENT_LAYOUT_VERSION;
+        if (!isCurrentVersion) {
+          serverLayoutPageCountRef.current = 0;
+          setLayoutByPage({});
+          setLayoutReadyForScoreId(scoreId);
+          return;
+        }
         const map: Record<number, PageLayout> = {};
         for (const p of res.pages) {
           map[p.page] = p;

@@ -37,8 +37,15 @@ class TestLayoutSchema(unittest.TestCase):
                 )
             ],
         )
-        out = ScoreLayoutOut(score_id=42, page_count=payload.page_count, pages=payload.pages)
+        self.assertEqual(payload.layout_version, 1)
+        out = ScoreLayoutOut(
+            score_id=42,
+            layout_version=2,
+            page_count=payload.page_count,
+            pages=payload.pages,
+        )
         self.assertEqual(out.score_id, 42)
+        self.assertEqual(out.layout_version, 2)
         self.assertEqual(out.pages[0].systems[0].start_measure, 1)
         self.assertIsNone(out.pages[0].systems[1].start_measure)
 

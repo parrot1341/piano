@@ -375,7 +375,7 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
           const page = await pdf!.getPage(pageNum);
           if (cancelled) return;
           const base = page.getViewport({ scale: 1 });
-          const targetW = 480;
+          const targetW = 800;
           const viewport = page.getViewport({ scale: targetW / Math.max(1, base.width) });
           const canvas = document.createElement('canvas');
           canvas.width = Math.max(1, Math.round(viewport.width));

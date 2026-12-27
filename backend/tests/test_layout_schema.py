@@ -5,7 +5,16 @@ from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.schemas import PageLayoutSchema, ScoreLayoutOut, ScoreLayoutUpdate, SystemBoxSchema
+from app.schemas import (
+    BatchLibraryActionRequest,
+    BatchScoreActionResponse,
+    BatchScoreIdsRequest,
+    BatchScoreSkippedOut,
+    PageLayoutSchema,
+    ScoreLayoutOut,
+    ScoreLayoutUpdate,
+    SystemBoxSchema,
+)
 
 
 class TestLayoutSchema(unittest.TestCase):
@@ -58,6 +67,29 @@ class TestLayoutSchema(unittest.TestCase):
             PageLayoutSchema(page=0, source="detected", systems=[])
         with self.assertRaises(ValidationError):
             PageLayoutSchema(page=1, source="unknown", systems=[])
+
+    def test_batch_score_action_schemas(self):
+        ids_req = BatchScoreIdsRequest(score_ids=[1, 2, 3])
+        self.assertEqual(ids_req.score_ids, [1, 2, 3])
+        with self.assertRaises(ValidationError):
+            BatchScoreIdsRequest(score_ids=[])
+        with self.assertRaises(ValidationError):
+            BatchScoreIdsRequest(score_ids=list(range(301)))
+
+        lib_add = BatchLibraryActionRequest(score_ids=[1, 2], action="add")
+        self.assertEqual(lib_add.action, "add")
+        lib_rm = BatchLibraryActionRequest(score_ids=[2], action="remove")
+        self.assertEqual(lib_rm.action, "remove")
+        with self.assertRaises(ValidationError):
+            BatchLibraryActionRequest(score_ids=[1], action="invalid")
+
+        resp = BatchScoreActionResponse(
+            succeeded_ids=[1],
+            skipped=[BatchScoreSkippedOut(score_id=2, reason="无权限")],
+            message="ok",
+        )
+        self.assertEqual(resp.succeeded_ids, [1])
+        self.assertEqual(resp.skipped[0].score_id, 2)
 
 
 if __name__ == "__main__":

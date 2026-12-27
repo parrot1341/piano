@@ -309,3 +309,14 @@ export interface BatchCommitResponse {
   scores: Score[];
   message: string;
 }
+
+export interface BatchScoreSkippedItem {
+  score_id: number;
+  reason: string;
+}
+
+export interface BatchScoreActionResponse {
+  succeeded_ids: number[];
+  skipped: BatchScoreSkippedItem[];
+  message: string;
+}

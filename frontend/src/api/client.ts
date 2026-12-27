@@ -5,6 +5,7 @@ import {
   BatchCommitItemPayload,
   BatchCommitResponse,
   BatchDirectoryInfo,
+  BatchScoreActionResponse,
   BookAnalyzeResponse,
   BookCommitPiecePayload,
   BookCommitResponse,
@@ -520,5 +521,23 @@ export const api = {
   cancelBatchSession: (sessionId: string) =>
     request<{ ok: boolean }>(`/api/batch/sessions/${encodeURIComponent(sessionId)}`, {
       method: 'DELETE',
+    }),
+
+  batchLibraryAction: (scoreIds: number[], action: 'add' | 'remove') =>
+    request<BatchScoreActionResponse>('/api/scores/batch/library', {
+      method: 'POST',
+      body: JSON.stringify({ score_ids: scoreIds, action }),
+    }),
+
+  batchRetryOmr: (scoreIds: number[]) =>
+    request<BatchScoreActionResponse>('/api/scores/batch/omr-retry', {
+      method: 'POST',
+      body: JSON.stringify({ score_ids: scoreIds }),
+    }),
+
+  batchDeleteScores: (scoreIds: number[]) =>
+    request<BatchScoreActionResponse>('/api/scores/batch/delete', {
+      method: 'POST',
+      body: JSON.stringify({ score_ids: scoreIds }),
     }),
 };

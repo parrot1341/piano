@@ -74,7 +74,7 @@ from .importers import (
 )
 from .models import OMRJob, PracticeSession, Score, User, UserLibrary
 from .omr_engine import check_omr_service_health, has_pdftoppm
-from .omr_worker import run_omr_pipeline
+from .omr_worker import enqueue_omr_job, enqueue_omr_jobs
 from .schemas import (
     AlignAnchorsUpdate,
     AlignmentPackOut,
@@ -85,6 +85,10 @@ from .schemas import (
     BatchCommitRequest,
     BatchCommitResponse,
     BatchDirectoryInfoOut,
+    BatchLibraryActionRequest,
+    BatchScoreActionResponse,
+    BatchScoreIdsRequest,
+    BatchScoreSkippedOut,
     BatchSubdirOut,
     BookAnalyzeInboxRequest,
     BookAnalyzeResponse,
@@ -400,7 +404,7 @@ async def upload_score(
     db.commit()
     db.refresh(job)
 
-    background_tasks.add_task(run_omr_pipeline, job.id)
+    background_tasks.add_task(enqueue_omr_job, job.id)
 
     return _serialize_score(score, lib_entry)
 
@@ -464,6 +468,19 @@ def update_score(
     return _serialize_score(score, lib_entry)
 
 
+def _delete_score_assets_and_row(score: Score, db: Session) -> None:
+    (settings.pdf_dir / score.pdf_filename).unlink(missing_ok=True)
+    if score.align_filename:
+        (settings.align_dir / score.align_filename).unlink(missing_ok=True)
+    _align_pack_path(score.id).unlink(missing_ok=True)
+    _layout_path(score.id).unlink(missing_ok=True)
+    omr_dir = settings.omr_work_dir / f"score_{score.id}"
+    if omr_dir.exists():
+        shutil.rmtree(omr_dir, ignore_errors=True)
+    db.delete(score)
+    remove_by_score_id(score.id)
+
+
 @app.delete("/api/scores/{score_id}", tags=["scores"])
 def delete_score(
     score_id: int,
@@ -476,16 +493,129 @@ def delete_score(
     if not _can_edit_score(score, current_user):
         raise HTTPException(status_code=403, detail="无权删除该乐谱")
 
-    (settings.pdf_dir / score.pdf_filename).unlink(missing_ok=True)
-    if score.align_filename:
-        (settings.align_dir / score.align_filename).unlink(missing_ok=True)
-    _align_pack_path(score.id).unlink(missing_ok=True)
-    _layout_path(score.id).unlink(missing_ok=True)
-
-    db.delete(score)
+    _delete_score_assets_and_row(score, db)
     db.commit()
-    remove_by_score_id(score_id)
     return {"ok": True}
+
+
+@app.post("/api/scores/batch/library", response_model=BatchScoreActionResponse, tags=["library"])
+def batch_library_action(
+    payload: BatchLibraryActionRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    unique_ids = list(dict.fromkeys(payload.score_ids))
+    succeeded_ids: list[int] = []
+    skipped: list[BatchScoreSkippedOut] = []
+
+    if payload.action == "add":
+        for sid in unique_ids:
+            score = db.query(Score).filter(Score.id == sid).first()
+            if not score:
+                skipped.append(BatchScoreSkippedOut(score_id=sid, reason="乐谱不存在"))
+                continue
+            if not _can_view_score(score, current_user):
+                skipped.append(BatchScoreSkippedOut(score_id=sid, reason="无权入库该乐谱"))
+                continue
+            entry = (
+                db.query(UserLibrary)
+                .filter(UserLibrary.user_id == current_user.id, UserLibrary.score_id == sid)
+                .first()
+            )
+            if not entry:
+                db.add(UserLibrary(user_id=current_user.id, score_id=sid))
+            succeeded_ids.append(sid)
+        db.commit()
+        msg = f"已将 {len(succeeded_ids)} 首乐谱加入我的曲库"
+    else:
+        for sid in unique_ids:
+            entry = (
+                db.query(UserLibrary)
+                .filter(UserLibrary.user_id == current_user.id, UserLibrary.score_id == sid)
+                .first()
+            )
+            if entry:
+                db.delete(entry)
+            succeeded_ids.append(sid)
+        db.commit()
+        msg = f"已将 {len(succeeded_ids)} 首乐谱移出我的曲库"
+
+    if skipped:
+        msg += f"，跳过 {len(skipped)} 首"
+    return BatchScoreActionResponse(succeeded_ids=succeeded_ids, skipped=skipped, message=msg)
+
+
+@app.post("/api/scores/batch/omr-retry", response_model=BatchScoreActionResponse, tags=["omr"])
+def batch_retry_omr(
+    payload: BatchScoreIdsRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    unique_ids = list(dict.fromkeys(payload.score_ids))
+    succeeded_ids: list[int] = []
+    skipped: list[BatchScoreSkippedOut] = []
+    created_jobs: list[OMRJob] = []
+
+    engine_name = "homr-v1" if (settings.omr_service_url or "").strip() else "stub-v1"
+    for sid in unique_ids:
+        score = db.query(Score).filter(Score.id == sid).first()
+        if not score:
+            skipped.append(BatchScoreSkippedOut(score_id=sid, reason="乐谱不存在"))
+            continue
+        if not _can_edit_score(score, current_user):
+            skipped.append(BatchScoreSkippedOut(score_id=sid, reason="无权重试识别"))
+            continue
+
+        score.omr_status = "pending"
+        score.omr_message = "已加入批量识别队列"
+        job = OMRJob(score_id=score.id, status="pending", progress=0, engine=engine_name)
+        db.add(job)
+        created_jobs.append(job)
+        succeeded_ids.append(sid)
+
+    if created_jobs:
+        db.commit()
+        for job in created_jobs:
+            db.refresh(job)
+        enqueue_omr_jobs([job.id for job in created_jobs])
+
+    msg = f"已将 {len(succeeded_ids)} 首乐谱加入串行识别队列"
+    if skipped:
+        msg += f"，跳过 {len(skipped)} 首"
+    return BatchScoreActionResponse(succeeded_ids=succeeded_ids, skipped=skipped, message=msg)
+
+
+@app.post("/api/scores/batch/delete", response_model=BatchScoreActionResponse, tags=["scores"])
+def batch_delete_scores(
+    payload: BatchScoreIdsRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    unique_ids = list(dict.fromkeys(payload.score_ids))
+    succeeded_ids: list[int] = []
+    skipped: list[BatchScoreSkippedOut] = []
+
+    for sid in unique_ids:
+        score = db.query(Score).filter(Score.id == sid).first()
+        if not score:
+            skipped.append(BatchScoreSkippedOut(score_id=sid, reason="乐谱不存在"))
+            continue
+        if not _can_edit_score(score, current_user):
+            skipped.append(BatchScoreSkippedOut(score_id=sid, reason="无权删除该乐谱"))
+            continue
+
+        try:
+            _delete_score_assets_and_row(score, db)
+            db.commit()
+            succeeded_ids.append(sid)
+        except Exception as exc:
+            db.rollback()
+            skipped.append(BatchScoreSkippedOut(score_id=sid, reason=f"删除失败: {exc}"))
+
+    msg = f"已删除 {len(succeeded_ids)} 首乐谱"
+    if skipped:
+        msg += f"，跳过 {len(skipped)} 首"
+    return BatchScoreActionResponse(succeeded_ids=succeeded_ids, skipped=skipped, message=msg)
 
 
 @app.get("/api/scores/{score_id}/pdf", tags=["scores"])
@@ -752,12 +882,13 @@ def retry_omr(
 
     score.omr_status = "pending"
     score.omr_message = "已重新加入识别队列"
-    job = OMRJob(score_id=score.id, status="pending", progress=0, engine="stub-v1")
+    engine_name = "homr-v1" if (settings.omr_service_url or "").strip() else "stub-v1"
+    job = OMRJob(score_id=score.id, status="pending", progress=0, engine=engine_name)
     db.add(job)
     db.commit()
     db.refresh(job)
 
-    background_tasks.add_task(run_omr_pipeline, job.id)
+    background_tasks.add_task(enqueue_omr_job, job.id)
     return OMRJobOut.model_validate(job)
 
 

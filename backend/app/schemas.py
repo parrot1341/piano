@@ -364,4 +364,24 @@ class BatchCommitResponse(BaseModel):
     message: str = ""
 
 
+class BatchScoreIdsRequest(BaseModel):
+    score_ids: list[int] = Field(..., min_length=1, max_length=300)
+
+
+class BatchLibraryActionRequest(BaseModel):
+    score_ids: list[int] = Field(..., min_length=1, max_length=300)
+    action: Literal["add", "remove"] = "add"
+
+
+class BatchScoreSkippedOut(BaseModel):
+    score_id: int
+    reason: str
+
+
+class BatchScoreActionResponse(BaseModel):
+    succeeded_ids: list[int] = Field(default_factory=list)
+    skipped: list[BatchScoreSkippedOut] = Field(default_factory=list)
+    message: str = ""
+
+
 TokenResponse.model_rebuild()

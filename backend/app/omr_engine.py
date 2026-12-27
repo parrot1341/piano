@@ -5,14 +5,16 @@ Pure-stdlib HTTP adapter for an optional containerized OMR service
 from __future__ import annotations
 
 import json
+import queue
 import shutil
 import subprocess
+import threading
 import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 class OMREngineError(RuntimeError):
@@ -177,3 +179,66 @@ def _read_omr_response(req: urllib.request.Request, timeout_sec: int) -> tuple[b
     if not raw.strip():
         raise OMREngineError("OMR 服务返回空响应")
     return raw, "homr-v1"
+
+
+class SerialJobQueue:
+    """Thread-safe deduplicating FIFO queue processed by a single daemon worker thread."""
+
+    def __init__(self, handler: Callable[[int], None]) -> None:
+        self._handler = handler
+        self._queue: queue.Queue[int] = queue.Queue()
+        self._lock = threading.Lock()
+        self._queued_ids: set[int] = set()
+        self._worker: threading.Thread | None = None
+
+    def _ensure_worker_locked(self) -> None:
+        if self._worker is None or not self._worker.is_alive():
+            self._worker = threading.Thread(
+                target=self._loop,
+                name="piano-omr-worker",
+                daemon=True,
+            )
+            self._worker.start()
+
+    def _loop(self) -> None:
+        while True:
+            job_id = self._queue.get()
+            try:
+                self._handler(job_id)
+            except Exception:
+                # Never allow one failing job to terminate the background worker
+                pass
+            finally:
+                with self._lock:
+                    self._queued_ids.discard(job_id)
+                self._queue.task_done()
+
+    def enqueue(self, job_id: int) -> bool:
+        with self._lock:
+            if job_id in self._queued_ids:
+                return False
+            self._queued_ids.add(job_id)
+            self._queue.put(job_id)
+            self._ensure_worker_locked()
+            return True
+
+    def enqueue_many(self, job_ids: list[int]) -> int:
+        added = 0
+        for job_id in job_ids:
+            if self.enqueue(job_id):
+                added += 1
+        return added
+
+    def wait_idle(self, timeout: float | None = None) -> None:
+        if timeout is None:
+            self._queue.join()
+            return
+        done = threading.Event()
+
+        def _joiner() -> None:
+            self._queue.join()
+            done.set()
+
+        t = threading.Thread(target=_joiner, daemon=True)
+        t.start()
+        done.wait(timeout=timeout)

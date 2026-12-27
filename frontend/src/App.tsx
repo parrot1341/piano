@@ -598,13 +598,16 @@ export default function App() {
     showSyncNotice(`已移除《${score.title}》的本地缓存`);
   };
 
-  const handleCacheVisibleScores = async () => {
+  const handleCacheScores = async (inputScores: Score[]) => {
     if (isOfflineRef.current) return;
-    const targets = scores.filter((s) => {
+    const targets = inputScores.filter((s) => {
       const info = cachedScoresMap[s.id];
       return !info?.pdfCached || (s.has_alignment_track && !info.alignCached);
     });
-    if (targets.length === 0) return;
+    if (targets.length === 0) {
+      showSyncNotice('所选乐谱均已离线缓存');
+      return;
+    }
 
     let cachedCount = 0;
     try {
@@ -628,6 +631,36 @@ export default function App() {
     } finally {
       setCachingScoreId(null);
       setBatchCachingText(null);
+    }
+  };
+
+  const handleCacheVisibleScores = async () => {
+    await handleCacheScores(scores);
+  };
+
+  const handleRemoveCachedScores = async (targets: Score[]) => {
+    if (targets.length === 0) return;
+    for (let i = 0; i < targets.length; i += 1) {
+      setBatchCachingText(`清理缓存 ${i + 1}/${targets.length}...`);
+      await removeScoreFromOfflineCache(targets[i].id);
+    }
+    setBatchCachingText(null);
+    await refreshOfflineCacheState();
+    showSyncNotice(`已移除 ${targets.length} 首乐谱的本地缓存`);
+  };
+
+  const handleScoresDeleted = (deletedIds: number[]) => {
+    if (deletedIds.length === 0) return;
+    const cur = activeScoreRef.current;
+    if (cur && deletedIds.includes(cur.id)) {
+      if (isFollowing) {
+        void stopFollowing();
+      }
+      setActiveScore(null);
+      setAlignPack(null);
+      setLayoutByPage({});
+      setTotalPages(1);
+      setCurrentPage(1);
     }
   };
 
@@ -1239,8 +1272,12 @@ export default function App() {
         storageSummary={storageSummary}
         pendingSyncCount={pendingSyncCount}
         onCacheScore={handleCacheScore}
+        onCacheScores={handleCacheScores}
         onRemoveCachedScore={handleRemoveCachedScore}
+        onRemoveCachedScores={handleRemoveCachedScores}
         onCacheVisibleScores={handleCacheVisibleScores}
+        onScoresDeleted={handleScoresDeleted}
+        onNotify={showSyncNotice}
         onRetryOnline={handleRetryOnline}
         onOpenBookSplitter={(analysis) => setBookAnalysis(analysis)}
         onOpenBatchImport={(analysis) => setBatchAnalysis(analysis)}

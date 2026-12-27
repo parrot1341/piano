@@ -7,8 +7,11 @@ import {
   extractScoreIdFromCacheUrl,
   filterCachedScores,
   formatBytesHuman,
+  invertVisibleScoreSelection,
   mergeScoreSnapshot,
+  pruneSelectedScoreIds,
   removeScoreFromSnapshot,
+  toggleSelectedScoreId,
 } from '../src/core/offlineLogic.ts';
 import type { OfflineSyncItem, Score } from '../src/core/types.ts';
 
@@ -183,3 +186,27 @@ test('classifySyncError and formatBytesHuman cover edge cases', () => {
   assert.equal(formatBytesHuman(4.2 * 1024 * 1024), '4.2 MB');
   assert.equal(formatBytesHuman(1.25 * 1024 * 1024 * 1024), '1.25 GB');
 });
+
+test('batch selection helpers prune, toggle, and invert visible scores cleanly', () => {
+  const visible = [
+    makeScore({ id: 10, title: 'One' }),
+    makeScore({ id: 20, title: 'Two' }),
+    makeScore({ id: 30, title: 'Three' }),
+  ];
+
+  // Prune removes invisible IDs and deduplicates while preserving order
+  assert.deepEqual(pruneSelectedScoreIds([20, 99, 10, 20, 5], visible), [20, 10]);
+
+  // Toggle adds and removes without mutating input array
+  const base = [10];
+  const added = toggleSelectedScoreId(base, 30);
+  assert.deepEqual(base, [10]);
+  assert.deepEqual(added, [10, 30]);
+  assert.deepEqual(toggleSelectedScoreId(added, 10), [30]);
+
+  // Invert selects visible scores not currently selected
+  assert.deepEqual(invertVisibleScoreSelection([20], visible), [10, 30]);
+  assert.deepEqual(invertVisibleScoreSelection([10, 20, 30], visible), []);
+  assert.deepEqual(invertVisibleScoreSelection([99], visible), [10, 20, 30]);
+});
+

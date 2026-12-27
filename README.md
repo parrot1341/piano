@@ -17,7 +17,7 @@ piano/
 │   │   │   ├── systemDetector.ts  # 大谱表自动检测 v2（水平投影 + 5 线峰值 + 纵线桥接 + 离群过滤）
 │   │   │   ├── visualProgress.ts  # L1/L2 进度、双谱行高联动扩展、智能半页切分与投影映射
 │   │   │   ├── pageTurner.ts      # 单页 / 半页预翻（动态切分比例）/ 双页状态机 + 竖/横屏点击翻页判断
-│   │   │   ├── offlineLogic.ts    # 离线缓存 URL 解析、曲库快照合并/检索与同步队列合并逻辑
+│   │   │   ├── offlineLogic.ts    # 离线缓存 URL 解析、曲库快照合并/检索、同步队列与批量多选逻辑
 │   │   │   └── types.ts           # 领域模型、OverlayMode、曲集拆书与批量导入类型、CURRENT_LAYOUT_VERSION=2
 │   │   ├── platform/          # 平台适配层（AudioWorklet 4x 降采样 FFT、Wake Lock、CacheStorage 与离线存储）
 │   │   │   ├── audio.ts           # 实时音频特征采集（AudioWorklet + AnalyserNode 回退）
@@ -33,12 +33,12 @@ piano/
 │   │   ├── book_splitter.py   # 大型 PDF 曲集分析与拆书（书签/文本层版式启发式 + 懒加载 pypdf 切分）
 │   │   ├── batch_importer.py  # 批量曲谱导入与识别（多文件/ZIP 中文解压/服务端目录扫描 + 同名对齐轨配对）
 │   │   ├── omr_preprocess.py  # 教学双谱 OMR 预处理（去彩色批注/去水印/去黑边/隔离五线谱行）
-│   │   ├── omr_engine.py      # 纯标准库 OMR 微服务 HTTP 适配器（对接 Homr / oemer / Audiveris）
+│   │   ├── omr_engine.py      # 纯标准库 OMR 微服务 HTTP 适配器与 SerialJobQueue 串行任务队列
 │   │   ├── importers/         # 外部曲谱导入（SSRF 防护 HTTP 客户端、Mutopia 搜索解析、JSON 去重注册表）
 │   │   ├── auth.py            # bcrypt + PyJWT 认证与管理员权限校验
 │   │   ├── models.py          # 用户、全局曲库、我的曲库、OMR 任务、演奏会话（预留打分）
-│   │   ├── schemas.py         # OpenAPI 请求/响应契约（含 layout_version、外部导入、曲集拆书与批量导入模型）
-│   │   ├── omr_worker.py      # 后台对齐特征包编译与 P2 OMR 自动识别流水线
+│   │   ├── schemas.py         # OpenAPI 请求/响应契约（含 layout_version、外部导入、曲集拆书、批量导入与批量管理模型）
+│   │   ├── omr_worker.py      # 后台对齐特征包编译与 P2 OMR 串行自动识别流水线
 │   │   └── main.py            # RESTful API 与文档 (/docs, /openapi.json)
 │   └── tests/                 # 后端单元测试（align / layout / external / book_splitter / batch_importer / omr_preprocess）
 ├── omr-service/               # 可选 Homr OMR 独立识别容器（docker compose --profile omr 启用）
@@ -50,7 +50,7 @@ piano/
 
 ---
 
-## 已实现功能盘点（截至批量导入 & 识别完成）
+## 已实现功能盘点（截至曲库批量管理完成）
 
 ### 1. 阶段 1：单页整合工作台与账号曲库闭环
 - **单页工作台**：曲库搜索、账号登录/注册、扫描版 PDF 上传导入、管理员面板与全屏乐谱演奏全部整合在同一页面（左侧抽屉 + 底部悬浮控制条），练琴时不跳转路由。
@@ -114,6 +114,11 @@ piano/
 - **可选 OMR 容器服务**（`omr-service/` + `docker-compose.yml` `profiles: ["omr"]`）：默认 `docker compose up -d --build` 保持轻量不拉取 OMR 依赖；需要自动识谱时执行 `docker compose --profile omr up -d --build` 并在 `.env` 配置 `PIANO_OMR_SERVICE_URL=http://omr:8090`，即可由 `omr_worker.py` 自动完成「PDF → 预处理 → Homr → MusicXML → `build_alignment_pack`」。
 - **单页 / 双页全屏点击翻页**（`pageTurner.ts` + `ScoreViewer.tsx`）：演奏时在**单页**或**双页**模式下，**竖屏**点击上半屏 = 上一页、下半屏 = 下一页；**横屏**点击左半屏 = 上一页、右半屏 = 下一页（附 220 ms 轻微半屏闪烁反馈）；半页预翻模式保留左右边缘热区避免误触。
 
+### 10. 曲库批量管理（入库 / 缓存 / 串行 OMR / 删除）
+- **多选批量操作面板**（`LibraryDrawer.tsx`）：曲库缓存栏新增 **`批量管理` / `完成`** 切换（原 `缓存当前列表` 精简为 **`缓存全部`**）；进入多选模式后点击卡片切换勾选，提供 **`全选` / `反选` / `清空`**、**`批量入库` / `移出`**、**`批量缓存` / `清缓存`**、**`重新识别 (N)`** 与 **`批量删除 (N)`**。
+- **后端批量接口与串行 OMR 队列**：新增 `POST /api/scores/batch/library`、`POST /api/scores/batch/omr-retry` 与 `POST /api/scores/batch/delete`，均做 ID 保序去重与权限校验并返回跳过明细（`skipped`）；单曲与批量 OMR 重试统一经 `SerialJobQueue` 单线程 FIFO 串行调度（防飞牛 CPU/RAM 打满与 SQLite 写锁冲突），单任务异常不会中断后台 worker。
+- **自动状态刷新与资源清理**：只要当前列表中存在 `pending` / `processing` 状态的曲目，曲库抽屉自动每 **4s** 轮询刷新直到完成；删除（单删或批删）同步清理 `/data/omr_work/score_{id}` 等临时目录，若删及正在演奏的曲目则自动停止跟弹并重置状态。
+
 ---
 
 ## 核心 API 一览（契约见 `/docs` 与 `/openapi.json`）
@@ -122,6 +127,7 @@ piano/
 | :--- | :--- | :--- |
 | 系统 / 认证 | `GET /api/health`、`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me` | 健康检查、JWT 登录注册与会话校验 |
 | 曲库 / 文件 | `GET/POST /api/scores`、`GET/PATCH/DELETE /api/scores/{id}`、`GET /api/scores/{id}/pdf` | 搜索、上传扫描谱、元数据管理与 PDF 流式渲染 |
+| 批量管理 | `POST /api/scores/batch/library`、`POST /api/scores/batch/omr-retry`、`POST /api/scores/batch/delete` | 批量入库/移出、批量串行 OMR 重新识别、批量删除（需登录，返回处理与跳过明细） |
 | 批量导入 | `GET /api/batch/directory`、`POST /api/batch/analyze-files`、`POST /api/batch/analyze-zip`、`POST /api/batch/analyze-directory`、`GET /api/batch/sessions/{id}/items/{item}/page/{p}/pdf`、`POST /api/batch/sessions/{id}/commit`、`DELETE /api/batch/sessions/{id}` | 多文件 / ZIP / 服务端目录扫描识别、同名对齐轨配对、单页预览与逐首容错入库（需登录） |
 | 曲集拆书 | `GET /api/books/inbox`、`POST /api/books/analyze-inbox`、`POST /api/books/analyze-upload`、`GET /api/books/sessions/{id}/page/{p}/pdf`、`POST /api/books/sessions/{id}/commit`、`DELETE /api/books/sessions/{id}` | NAS inbox 扫描与 300 MB 上传分析、单页预览、批量切分入库与会话清理（需登录） |
 | 外部导入 | `GET /api/external/search`、`POST /api/external/import` | Mutopia 公版钢琴曲检索、直链 URL / Mutopia 一键配对下载与去重入库（需登录） |
@@ -168,10 +174,10 @@ cd /vol1/1000/Docker/piano && git pull && docker compose up -d --build
 ## 本地开发与测试基线
 
 ```bash
-# 后端编译与单元测试（当前 32/32 通过）
+# 后端编译与单元测试（当前 34/34 通过）
 cd backend && python3 -m py_compile app/*.py app/importers/*.py ../omr-service/server.py && python3 -m unittest discover -s tests -v
 
-# 前端核心算法测试（当前 scoreFollower 5/5 + systemDetector 6/6 + offlineLogic 6/6 + pageTurner 4/4 通过）
+# 前端核心算法测试（当前 scoreFollower 5/5 + systemDetector 6/6 + offlineLogic 7/7 + pageTurner 4/4 通过）
 cd frontend && npm install
 ./node_modules/.bin/esbuild tests/scoreFollower.test.ts --bundle --platform=node --format=esm --outfile=/tmp/scoreFollower.test.mjs && node --test /tmp/scoreFollower.test.mjs
 ./node_modules/.bin/esbuild tests/systemDetector.test.ts --bundle --platform=node --format=esm --outfile=/tmp/systemDetector.test.mjs && node --test /tmp/systemDetector.test.mjs
@@ -197,6 +203,7 @@ npm run build
 8. **PWA 离线缓存键与更新**：客户端已统一去除 `align-pack` / `layout` 的 `?v=` 查询参数并在写入前清理历史变体，防止 `ignoreSearch: true` 命中旧版本；`nginx.conf` 对 `sw.js`、`index.html` 与 `manifest.webmanifest` 下发 `no-cache`，联网时自动拉取新版 Service Worker，离线时不影响已预缓存的外壳与 `pdf.worker.min-*.js`。为避免 `nginx:1.27-alpine` 默认把 `.mjs` 当作 `application/octet-stream` 返回导致 PDF.js worker 加载失败，构建时已将 `pdf.worker.min` 输出为 `.js`，同时在 `nginx.conf` 中显式将 `.mjs` 映射为 `text/javascript` 并禁止 `/assets/` 回退到 `index.html`。
 9. **200+ 页大曲集与拆书会话管理**：大文件推荐直接放入飞牛 `/vol1/1000/Docker/piano/data/inbox/`，避免 iPad 浏览器长时间上传大文件；拆书提交或取消仅清理 `/data/book_sessions/` 下的临时会话，不会删除 `inbox/` 中的源 PDF。预览接口位于 `/api/books/` 下，不会被 Workbox 离线缓存规则误缓存。
 10. **批量导入目录与临时会话**：手动拆分后的单曲 PDF、ZIP 或同名对齐轨可放入飞牛 `/vol1/1000/Docker/piano/data/batch_import/`；临时会话与解压文件存于 `/data/batch_sessions/`（24 小时自动清理），提交或取消绝不会删除 `batch_import/` 原文件。`nginx.conf` 已补齐 `proxy_send_timeout 300s`，防止大体积上传在弱网 Wi-Fi 下被提前断开。
+11. **OMR 串行队列保护**：单曲与批量重新识别统一经过 `SerialJobQueue`（单线程 FIFO 去重队列）调度，防止多个 Homr 识别任务并发占满飞牛 CPU/RAM 或引发 SQLite 写锁冲突；抽屉在列表存在 `pending`/`processing` 曲目时自动每 4s 轮询状态。
 
 ---
 
@@ -207,5 +214,6 @@ npm run build
 3. ~~**Step 1 — 大型 PDF 曲集自动拆书 + 双谱联动游标 & 智能半页切分**~~（已完成）：支持 300 MB 上传 / NAS `inbox` 扫描、书签与文本层版式三级识别、按需单页预览与批量入库、`光标:双谱` 联动框选及空白带智能半页切分。
 4. ~~**批量导入与自动识别**~~（已完成）：支持多文件上传、ZIP 压缩包上传（兼容 UTF-8 / GB18030 中文与子目录标签）及服务端 `/vol1/1000/Docker/piano/data/batch_import/` 扫描、首页曲名/调号识别、同名对齐轨配对、重复检测与逐首容错入库。
 5. ~~**P2 — 阶段 3（OMR 预处理 & 可选 Homr 容器接入）+ 竖/横屏点击翻页**~~（已完成）：完成教学双谱去色/去水印/去黑边/隔离五线谱预处理（已在真实样例图上验证）、可选 `omr-service/` 容器（`--profile omr`）与 `omr_worker.py` 全链路串联、以及单/双页模式竖屏上下/横屏左右点击翻页。
-6. **P3 — 练琴体验与运维优化**：反复记号展开策略、行级边界可视化拖拽微调（解决紧凑排版末行紧贴底栏问题）、示范音频导入（Audio-to-Audio Chroma 模板）、可选 GitHub Actions 自动推送 x64 镜像至 GHCR。
-7. **P4 — 阶段 4（演奏打分与原生迁移）**：基于已预留的 `AlignmentEvent` 与 `practice_sessions` 实现独立 `ScoringEngine`；按需通过 **Capacitor** 套壳（替换为 `AVAudioEngine`）或基于 OpenAPI 契约重写原生 **SwiftUI** 客户端。
+6. ~~**曲库批量管理**~~（已完成）：抽屉支持多选批量入库/移出、批量缓存/清缓存、批量串行 OMR 重新识别（`SerialJobQueue` + 4s 状态轮询）及批量删除（同步清理 `/data/omr_work/score_{id}` 与正在演奏曲目状态）。
+7. **P3 — 练琴体验与运维优化**：反复记号展开策略、行级边界可视化拖拽微调（解决紧凑排版末行紧贴底栏问题）、示范音频导入（Audio-to-Audio Chroma 模板）、可选 GitHub Actions 自动推送 x64 镜像至 GHCR。
+8. **P4 — 阶段 4（演奏打分与原生迁移）**：基于已预留的 `AlignmentEvent` 与 `practice_sessions` 实现独立 `ScoringEngine`；按需通过 **Capacitor** 套壳（替换为 `AVAudioEngine`）或基于 OpenAPI 契约重写原生 **SwiftUI** 客户端。

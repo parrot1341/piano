@@ -204,3 +204,40 @@ export function formatBytesHuman(bytes: number): string {
   const gb = mb / 1024;
   return `${gb.toFixed(2)} GB`;
 }
+
+export function pruneSelectedScoreIds(
+  selectedIds: number[],
+  visibleScores: Pick<Score, 'id'>[]
+): number[] {
+  const visibleSet = new Set(visibleScores.map((s) => s.id));
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const id of selectedIds) {
+    if (visibleSet.has(id) && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+export function toggleSelectedScoreId(selectedIds: number[], scoreId: number): number[] {
+  if (selectedIds.includes(scoreId)) {
+    return selectedIds.filter((id) => id !== scoreId);
+  }
+  return [...selectedIds, scoreId];
+}
+
+export function invertVisibleScoreSelection(
+  selectedIds: number[],
+  visibleScores: Pick<Score, 'id'>[]
+): number[] {
+  const selectedSet = new Set(selectedIds);
+  const out: number[] = [];
+  for (const score of visibleScores) {
+    if (!selectedSet.has(score.id)) {
+      out.push(score.id);
+    }
+  }
+  return out;
+}

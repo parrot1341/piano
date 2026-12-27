@@ -21,6 +21,7 @@ from .config import settings
 from .database import SessionLocal
 from .models import OMRJob, Score
 from .omr_engine import (
+    SerialJobQueue,
     call_omr_recognize_images,
     call_omr_recognize_pdf,
     has_pdftoppm,
@@ -159,3 +160,16 @@ def run_omr_pipeline(job_id: int) -> None:
             db.commit()
     finally:
         db.close()
+
+
+_omr_queue = SerialJobQueue(run_omr_pipeline)
+
+
+def enqueue_omr_job(job_id: int) -> bool:
+    """Queue a single OMR job onto the serialized background worker."""
+    return _omr_queue.enqueue(job_id)
+
+
+def enqueue_omr_jobs(job_ids: list[int]) -> int:
+    """Queue multiple OMR jobs in order onto the serialized background worker."""
+    return _omr_queue.enqueue_many(job_ids)

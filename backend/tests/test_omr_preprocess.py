@@ -1,6 +1,8 @@
 import json
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -9,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.omr_engine import (
     OMREngineError,
+    SerialJobQueue,
     _encode_multipart,
     call_omr_recognize_images,
     check_omr_service_health,
@@ -108,6 +111,36 @@ class TestOMREngineAdapter(unittest.TestCase):
     def test_recognize_requires_service_url_and_images(self):
         with self.assertRaises(OMREngineError):
             call_omr_recognize_images("", [])
+
+    def test_serial_job_queue_runs_strictly_sequentially_and_deduplicates(self):
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        executed: list[int] = []
+
+        def handler(job_id: int) -> None:
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                if active > max_active:
+                    max_active = active
+            try:
+                time.sleep(0.02)
+                with lock:
+                    executed.append(job_id)
+                if job_id == 20:
+                    raise RuntimeError("boom on job 20")
+            finally:
+                with lock:
+                    active -= 1
+
+        q = SerialJobQueue(handler)
+        added = q.enqueue_many([10, 20, 10, 30])
+        self.assertEqual(added, 3)
+        q.wait_idle(timeout=5.0)
+
+        self.assertEqual(max_active, 1)
+        self.assertEqual(executed, [10, 20, 30])
 
 
 if __name__ == "__main__":

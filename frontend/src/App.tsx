@@ -521,9 +521,9 @@ export default function App() {
       : 'bg-slate-500';
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-slate-950 flex flex-col">
+    <div className="relative h-[100dvh] w-full overflow-hidden bg-slate-950 flex flex-col">
       {/* Top minimal overlay bar */}
-      <header className="absolute top-3 left-3 right-3 z-20 flex items-center justify-between gap-2 pointer-events-none">
+      <header className="absolute top-[max(0.75rem,env(safe-area-inset-top))] left-[max(0.75rem,env(safe-area-inset-left))] right-[max(0.75rem,env(safe-area-inset-right))] z-20 flex items-center justify-between gap-2 pointer-events-none">
         <button
           type="button"
           onClick={() => setDrawerOpen(true)}
@@ -596,134 +596,138 @@ export default function App() {
       </main>
 
       {/* Bottom floating practice control bar */}
-      <footer className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-2 rounded-2xl bg-slate-900/90 backdrop-blur border border-slate-700/80 shadow-2xl max-w-[96vw] overflow-x-auto">
-        <button
-          type="button"
-          onClick={() => goToPage(currentPage - (turnMode === 'spread' ? 2 : 1))}
-          disabled={!activeScore || currentPage <= 1}
-          className="p-2 rounded-xl text-slate-200 hover:bg-slate-800 disabled:opacity-30 shrink-0"
-          title="上一页"
-        >
-          <ChevronLeft className="w-5 h-5" />
-        </button>
+      <footer className="fixed inset-x-0 bottom-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] z-20 flex justify-center pointer-events-none">
+        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-2xl bg-slate-900/90 backdrop-blur border border-slate-700/80 shadow-2xl max-w-full">
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => goToPage(currentPage - (turnMode === 'spread' ? 2 : 1))}
+              disabled={!activeScore || currentPage <= 1}
+              className="p-2 rounded-xl text-slate-200 hover:bg-slate-800 disabled:opacity-30 shrink-0"
+              title="上一页"
+            >
+              <ChevronLeft className="w-5 h-5" />
+            </button>
 
-        <span className="text-xs font-medium text-slate-300 min-w-[54px] text-center shrink-0">
-          {activeScore ? `${currentPage} / ${totalPages}` : '- / -'}
-        </span>
-
-        <button
-          type="button"
-          onClick={() => goToPage(currentPage + (turnMode === 'spread' ? 2 : 1))}
-          disabled={!activeScore || currentPage >= totalPages}
-          className="p-2 rounded-xl text-slate-200 hover:bg-slate-800 disabled:opacity-30 shrink-0"
-          title="下一页"
-        >
-          <ChevronRight className="w-5 h-5" />
-        </button>
-
-        <div className="w-px h-6 bg-slate-700 mx-0.5 shrink-0" />
-
-        {/* Turn mode selector */}
-        <div className="flex items-center bg-slate-800 rounded-xl p-0.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => changeTurnMode('single')}
-            title="单页"
-            className={`p-1.5 rounded-lg ${
-              turnMode === 'single' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Square className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => changeTurnMode('half')}
-            title="半页预翻（推荐）"
-            className={`p-1.5 rounded-lg ${
-              turnMode === 'half' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <PanelTop className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => changeTurnMode('spread')}
-            title="横屏双页"
-            className={`p-1.5 rounded-lg ${
-              turnMode === 'spread' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Columns2 className="w-4 h-4" />
-          </button>
-        </div>
-
-        {/* Visual overlay toggle */}
-        <button
-          type="button"
-          onClick={toggleOverlay}
-          title="显示/隐藏谱面进度高亮与光标"
-          className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-medium shrink-0 transition-colors ${
-            showOverlay
-              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-              : 'bg-slate-800 text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          <ScanLine className="w-3.5 h-3.5" />
-          <span>{showOverlay ? '光标:开' : '光标:关'}</span>
-        </button>
-
-        {/* Mic sensitivity cycle */}
-        <button
-          type="button"
-          onClick={cycleSensitivity}
-          title="切换麦克风灵敏度（标准 / 高灵 / 抗噪）"
-          className="px-2.5 py-1.5 rounded-xl bg-slate-800 text-[11px] font-medium text-slate-200 hover:bg-slate-700 shrink-0"
-        >
-          麦:{SENSITIVITY_LABELS[sensitivity]}
-        </button>
-
-        {/* Page-measure & system anchor calibration button */}
-        {alignPack && (
-          <button
-            type="button"
-            onClick={() => setCalibratorOpen(true)}
-            title="页码与行级小节锚点校准"
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 text-[11px] font-medium text-amber-300 hover:bg-slate-700 shrink-0"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">页码校准</span>
-          </button>
-        )}
-
-        <div className="w-px h-6 bg-slate-700 mx-0.5 shrink-0" />
-
-        {/* Live acoustic piano score-following toggle */}
-        <button
-          type="button"
-          onClick={toggleFollowing}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium transition-colors shrink-0 ${
-            isFollowing
-              ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
-              : 'bg-slate-800 text-slate-100 hover:bg-slate-700'
-          }`}
-        >
-          {isFollowing ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-          <span>{isFollowing ? '跟弹中' : '开始跟弹'}</span>
-        </button>
-
-        {isFollowing && (
-          <div className="flex items-center gap-2 pl-1 pr-2 shrink-0">
-            <div className="w-12 h-2 bg-slate-800 rounded-full overflow-hidden">
-              <div
-                className="h-full bg-emerald-400 transition-all duration-75"
-                style={{ width: `${Math.round(audioLevel * 100)}%` }}
-              />
-            </div>
-            <span className="text-[11px] text-slate-300 min-w-[30px] text-right">
-              {Math.round(pageProgress * 100)}%
+            <span className="text-xs font-medium text-slate-300 min-w-[48px] text-center whitespace-nowrap shrink-0">
+              {activeScore ? `${currentPage} / ${totalPages}` : '- / -'}
             </span>
+
+            <button
+              type="button"
+              onClick={() => goToPage(currentPage + (turnMode === 'spread' ? 2 : 1))}
+              disabled={!activeScore || currentPage >= totalPages}
+              className="p-2 rounded-xl text-slate-200 hover:bg-slate-800 disabled:opacity-30 shrink-0"
+              title="下一页"
+            >
+              <ChevronRight className="w-5 h-5" />
+            </button>
           </div>
-        )}
+
+          <div className="hidden sm:block w-px h-6 bg-slate-700 mx-0.5 shrink-0" />
+
+          {/* Turn mode selector */}
+          <div className="flex items-center bg-slate-800 rounded-xl p-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => changeTurnMode('single')}
+              title="单页"
+              className={`p-1.5 rounded-lg ${
+                turnMode === 'single' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Square className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => changeTurnMode('half')}
+              title="半页预翻（推荐）"
+              className={`p-1.5 rounded-lg ${
+                turnMode === 'half' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <PanelTop className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => changeTurnMode('spread')}
+              title="横屏双页"
+              className={`p-1.5 rounded-lg ${
+                turnMode === 'spread' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Columns2 className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Visual overlay toggle */}
+          <button
+            type="button"
+            onClick={toggleOverlay}
+            title="显示/隐藏谱面进度高亮与光标"
+            className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+              showOverlay
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <ScanLine className="w-3.5 h-3.5" />
+            <span>{showOverlay ? '光标:开' : '光标:关'}</span>
+          </button>
+
+          {/* Mic sensitivity cycle */}
+          <button
+            type="button"
+            onClick={cycleSensitivity}
+            title="切换麦克风灵敏度（标准 / 高灵 / 抗噪）"
+            className="px-2.5 py-1.5 rounded-xl bg-slate-800 text-[11px] font-medium text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
+          >
+            麦:{SENSITIVITY_LABELS[sensitivity]}
+          </button>
+
+          {/* Page-measure & system anchor calibration button */}
+          {alignPack && (
+            <button
+              type="button"
+              onClick={() => setCalibratorOpen(true)}
+              title="页码与行级小节锚点校准"
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 text-[11px] font-medium text-amber-300 hover:bg-slate-700 whitespace-nowrap shrink-0"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">页码校准</span>
+            </button>
+          )}
+
+          <div className="hidden sm:block w-px h-6 bg-slate-700 mx-0.5 shrink-0" />
+
+          {/* Live acoustic piano score-following toggle */}
+          <button
+            type="button"
+            onClick={toggleFollowing}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap transition-colors shrink-0 ${
+              isFollowing
+                ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                : 'bg-slate-800 text-slate-100 hover:bg-slate-700'
+            }`}
+          >
+            {isFollowing ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+            <span>{isFollowing ? '跟弹中' : '开始跟弹'}</span>
+          </button>
+
+          {isFollowing && (
+            <div className="flex items-center gap-2 pl-1 pr-1 shrink-0">
+              <div className="w-12 h-2 bg-slate-800 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-emerald-400 transition-all duration-75"
+                  style={{ width: `${Math.round(audioLevel * 100)}%` }}
+                />
+              </div>
+              <span className="text-[11px] text-slate-300 min-w-[30px] text-right whitespace-nowrap">
+                {Math.round(pageProgress * 100)}%
+              </span>
+            </div>
+          )}
+        </div>
       </footer>
 
       {/* Unified Library / Import / Auth / Admin Drawer */}

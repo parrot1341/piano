@@ -215,14 +215,18 @@ registerProcessor('piano-chroma-processor', PianoChromaProcessor);
 export class MicrophoneAdapter {
   private stream: MediaStream | null = null;
   private ctx: AudioContext | null = null;
+  private sourceNode: MediaStreamAudioSourceNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private muteGain: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
   private timerId: number | null = null;
+  private watchdogId: number | null = null;
   private blobUrl: string | null = null;
+  private isStopped = false;
 
   public async start(onFrame: (frame: AudioFrame) => void): Promise<void> {
     if (this.ctx) return;
+    this.isStopped = false;
 
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
       throw new Error(
@@ -230,30 +234,71 @@ export class MicrophoneAdapter {
       );
     }
 
-    // Must be called from a user gesture on iPad Safari
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-      },
-      video: false,
-    });
-
+    // Create and resume AudioContext synchronously inside the tap gesture BEFORE awaiting getUserMedia.
+    // On iPadOS Safari/PWA, user activation can expire across the getUserMedia permission await,
+    // leaving a late-created AudioContext stuck in "suspended" with zero AudioWorklet callbacks.
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new AudioCtx();
-    if (ctx.state === 'suspended') {
-      await ctx.resume();
+    this.ctx = ctx;
+    if (ctx.state !== 'running') {
+      ctx.resume().catch(() => {});
+    }
+
+    let stream: MediaStream;
+    try {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+          video: false,
+        });
+      } catch {
+        // Fallback to relaxed constraints if iPadOS rejects disabled DSP flags
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      }
+    } catch (err) {
+      this.stop();
+      throw err;
+    }
+
+    if (this.isStopped) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+
+    if (ctx.state !== 'running') {
+      try {
+        await ctx.resume();
+      } catch {
+        // Ignore; statechange listener below will keep trying
+      }
+    }
+
+    ctx.onstatechange = () => {
+      if (!this.isStopped && this.ctx && this.ctx.state !== 'running') {
+        this.ctx.resume().catch(() => {});
+      }
+    };
+
+    const audioTrack = stream.getAudioTracks()[0];
+    if (audioTrack) {
+      audioTrack.onunmute = () => {
+        if (!this.isStopped && this.ctx && this.ctx.state !== 'running') {
+          this.ctx.resume().catch(() => {});
+        }
+      };
     }
 
     this.stream = stream;
-    this.ctx = ctx;
-
     const source = ctx.createMediaStreamSource(stream);
+    this.sourceNode = source;
 
-    // Primary path: AudioWorklet DSP pipeline
+    // Primary path: AudioWorklet DSP pipeline with 1.2s silent-callback watchdog
     if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
         const blob = new Blob([WORKLET_SOURCE], { type: 'application/javascript' });
@@ -263,8 +308,16 @@ export class MicrophoneAdapter {
         URL.revokeObjectURL(url);
         this.blobUrl = null;
 
+        if (this.isStopped) return;
+
+        let receivedWorkletFrame = false;
         const node = new AudioWorkletNode(ctx, 'piano-chroma-processor');
         node.port.onmessage = (event: MessageEvent<{ rms: number; chroma: number[]; onset: number }>) => {
+          receivedWorkletFrame = true;
+          if (this.watchdogId !== null) {
+            window.clearTimeout(this.watchdogId);
+            this.watchdogId = null;
+          }
           onFrame({
             tsMs: Date.now(),
             rms: event.data.rms,
@@ -273,7 +326,7 @@ export class MicrophoneAdapter {
           });
         };
 
-        // Route through muted gain node so WebKit keeps pulling the worklet graph without feedback
+        // Route through silent gain node so WebKit pulls the audio graph without feedback
         const muteGain = ctx.createGain();
         muteGain.gain.value = 0;
         source.connect(node);
@@ -282,15 +335,58 @@ export class MicrophoneAdapter {
 
         this.workletNode = node;
         this.muteGain = muteGain;
+
+        // If iPadOS loads the worklet without error yet emits 0 frames, switch to AnalyserNode automatically
+        this.watchdogId = window.setTimeout(() => {
+          this.watchdogId = null;
+          if (this.isStopped || receivedWorkletFrame || !this.ctx || !this.sourceNode) return;
+          this.teardownWorklet();
+          this.ctx.resume().catch(() => {});
+          this.startAnalyserFallback(this.ctx, this.sourceNode, onFrame);
+        }, 1200);
         return;
       } catch {
-        // Fall through to AnalyserNode path if AudioWorklet is blocked
         if (this.blobUrl) {
           URL.revokeObjectURL(this.blobUrl);
           this.blobUrl = null;
         }
+        this.teardownWorklet();
       }
     }
+
+    this.startAnalyserFallback(ctx, source, onFrame);
+  }
+
+  private teardownWorklet(): void {
+    if (this.watchdogId !== null) {
+      window.clearTimeout(this.watchdogId);
+      this.watchdogId = null;
+    }
+    if (this.workletNode) {
+      this.workletNode.port.onmessage = null;
+      try {
+        this.workletNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.workletNode = null;
+    }
+    if (this.muteGain) {
+      try {
+        this.muteGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.muteGain = null;
+    }
+  }
+
+  private startAnalyserFallback(
+    ctx: AudioContext,
+    source: MediaStreamAudioSourceNode,
+    onFrame: (frame: AudioFrame) => void
+  ): void {
+    if (this.analyser) return;
 
     // Fallback path: high-resolution AnalyserNode (fftSize = 16384 => ~2.9 Hz/bin at 48 kHz)
     const analyser = ctx.createAnalyser();
@@ -318,6 +414,9 @@ export class MicrophoneAdapter {
 
     this.timerId = window.setInterval(() => {
       if (!this.analyser || !this.ctx) return;
+      if (this.ctx.state !== 'running') {
+        this.ctx.resume().catch(() => {});
+      }
 
       this.analyser.getFloatTimeDomainData(timeData);
       let sumSq = 0;
@@ -373,28 +472,33 @@ export class MicrophoneAdapter {
   }
 
   public stop(): void {
+    this.isStopped = true;
     if (this.timerId !== null) {
       window.clearInterval(this.timerId);
       this.timerId = null;
     }
-    if (this.workletNode) {
-      this.workletNode.port.onmessage = null;
-      this.workletNode.disconnect();
-      this.workletNode = null;
-    }
-    if (this.muteGain) {
-      this.muteGain.disconnect();
-      this.muteGain = null;
-    }
+    this.teardownWorklet();
     if (this.blobUrl) {
       URL.revokeObjectURL(this.blobUrl);
       this.blobUrl = null;
     }
+    if (this.sourceNode) {
+      try {
+        this.sourceNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.sourceNode = null;
+    }
     if (this.stream) {
-      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream.getTracks().forEach((t) => {
+        t.onunmute = null;
+        t.stop();
+      });
       this.stream = null;
     }
     if (this.ctx) {
+      this.ctx.onstatechange = null;
       this.ctx.close().catch(() => {});
       this.ctx = null;
     }

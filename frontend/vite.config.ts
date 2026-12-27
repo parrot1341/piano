@@ -45,6 +45,14 @@ export default defineConfig({
               expiration: { maxEntries: 30, maxAgeSeconds: 60 * 60 * 24 * 30 },
             },
           },
+          {
+            urlPattern: /\/api\/scores\/\d+\/layout/,
+            handler: 'NetworkFirst',
+            options: {
+              cacheName: 'piano-layouts',
+              expiration: { maxEntries: 30, maxAgeSeconds: 60 * 60 * 24 * 30 },
+            },
+          },
         ],
       },
     }),

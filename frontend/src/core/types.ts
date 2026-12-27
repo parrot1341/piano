@@ -59,6 +59,28 @@ export interface AlignmentPack {
   frame_onsets: number[];
 }
 
+export interface SystemBox {
+  system_index: number;
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+  start_measure?: number | null;
+  end_measure?: number | null;
+}
+
+export interface PageLayout {
+  page: number;
+  source: 'detected' | 'manual' | 'fallback';
+  systems: SystemBox[];
+}
+
+export interface ScoreLayout {
+  score_id: number;
+  page_count: number;
+  pages: PageLayout[];
+}
+
 export interface OMRJob {
   id: number;
   score_id: number;

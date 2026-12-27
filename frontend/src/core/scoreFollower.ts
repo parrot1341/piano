@@ -15,6 +15,7 @@ export interface ScoreFollowerMeta {
   totalMeasures: number;
   matchedPage: number;
   cursorFrame: number;
+  cursorFrameFloat: number;
 }
 
 export interface ScoreFollowerListener {
@@ -71,7 +72,7 @@ function clamp01(v: number): number {
   return v;
 }
 
-function normalizeAnchorsForPageCount(
+export function normalizeAnchorsForPageCount(
   pack: AlignmentPack,
   targetPageCount: number
 ): PageAnchor[] {
@@ -461,6 +462,7 @@ export class ScoreFollower {
       totalMeasures: pack.total_measures,
       matchedPage,
       cursorFrame: idx,
+      cursorFrameFloat: this.cursorFrame,
     });
   }
 
@@ -493,6 +495,7 @@ export class ScoreFollower {
       totalMeasures: 0,
       matchedPage: this.currentPage,
       cursorFrame: 0,
+      cursorFrameFloat: 0,
     });
   }
 }

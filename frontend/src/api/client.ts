@@ -2,7 +2,9 @@ import {
   AlignmentEvent,
   AlignmentPack,
   OMRJob,
+  PageLayout,
   Score,
+  ScoreLayout,
   TurnMode,
   User,
   Visibility,
@@ -141,6 +143,17 @@ export const api = {
     request<AlignmentPack>(`/api/scores/${scoreId}/align-anchors`, {
       method: 'PUT',
       body: JSON.stringify({ page_start_measures: pageStartMeasures }),
+    }),
+
+  getScoreLayout: (scoreId: number, cacheKey?: string) => {
+    const qs = cacheKey ? `?v=${encodeURIComponent(cacheKey)}` : '';
+    return request<ScoreLayout>(`/api/scores/${scoreId}/layout${qs}`);
+  },
+
+  saveScoreLayout: (scoreId: number, payload: { page_count: number; pages: PageLayout[] }) =>
+    request<ScoreLayout>(`/api/scores/${scoreId}/layout`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
     }),
 
   savePracticeSession: (payload: {

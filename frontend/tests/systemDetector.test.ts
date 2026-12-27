@@ -1,0 +1,244 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { detectPageSystems } from '../src/core/systemDetector.ts';
+import { projectToClipHalf, resolveVisualProgress } from '../src/core/visualProgress.ts';
+import type { AlignmentPack, PageLayout } from '../src/core/types.ts';
+
+function fillRect(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  shade: number
+) {
+  const sx = Math.max(0, Math.floor(x0));
+  const ex = Math.min(width - 1, Math.floor(x1));
+  const sy = Math.max(0, Math.floor(y0));
+  const ey = Math.min(height - 1, Math.floor(y1));
+  for (let y = sy; y <= ey; y++) {
+    for (let x = sx; x <= ex; x++) {
+      const idx = (y * width + x) * 4;
+      rgba[idx] = shade;
+      rgba[idx + 1] = shade;
+      rgba[idx + 2] = shade;
+      rgba[idx + 3] = 255;
+    }
+  }
+}
+
+/**
+ * Render a synthetic 600x850 scanned piano sheet page with:
+ * - Outer dark scanner border
+ * - Centered title & right-aligned composer
+ * - 4 grand-staff systems (System 1 indented, treble + bass connected by vertical barlines)
+ * - Bottom page number footer
+ */
+function makeSyntheticPianoPage(width = 600, height = 850): Uint8ClampedArray {
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  rgba.fill(250);
+  for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255;
+
+  // Dark scanner border along outer ~1.5%
+  fillRect(rgba, width, height, 0, 0, width - 1, 10, 40);
+  fillRect(rgba, width, height, 0, height - 11, width - 1, height - 1, 40);
+  fillRect(rgba, width, height, 0, 0, 9, height - 1, 40);
+  fillRect(rgba, width, height, width - 10, 0, width - 1, height - 1, 40);
+
+  // Centered title block (should be ignored)
+  for (let x = 210; x < 390; x += 9) {
+    fillRect(rgba, width, height, x, 48, x + 4, 68, 30);
+  }
+  // Right-aligned composer (should be ignored)
+  for (let x = 440; x < 545; x += 8) {
+    fillRect(rgba, width, height, x, 78, x + 3, 90, 40);
+  }
+
+  // 4 grand-staff systems
+  const systems = [
+    { topY: 130, leftX: 90, rightX: 552 }, // System 1 indented!
+    { topY: 300, leftX: 44, rightX: 552 },
+    { topY: 470, leftX: 44, rightX: 552 },
+    { topY: 640, leftX: 44, rightX: 552 },
+  ];
+
+  const lineSpacing = 6;
+  const interStaffGap = 38;
+  for (const sys of systems) {
+    // Treble 5 lines
+    for (let l = 0; l < 5; l++) {
+      const y = sys.topY + l * lineSpacing;
+      fillRect(rgba, width, height, sys.leftX, y, sys.rightX, y + 1, 20);
+    }
+    const trebleBottom = sys.topY + 4 * lineSpacing + 1;
+    const bassTop = trebleBottom + interStaffGap;
+    // Bass 5 lines
+    for (let l = 0; l < 5; l++) {
+      const y = bassTop + l * lineSpacing;
+      fillRect(rgba, width, height, sys.leftX, y, sys.rightX, y + 1, 20);
+    }
+    const bassBottom = bassTop + 4 * lineSpacing + 1;
+
+    // Vertical system barline + measure barlines + closing barline connecting treble & bass
+    const barXs = [
+      sys.leftX,
+      Math.round(sys.leftX + (sys.rightX - sys.leftX) * 0.35),
+      Math.round(sys.leftX + (sys.rightX - sys.leftX) * 0.68),
+      sys.rightX,
+    ];
+    for (const bx of barXs) {
+      fillRect(rgba, width, height, bx, sys.topY, bx + 1, bassBottom, 20);
+    }
+  }
+
+  // Bottom footer (should be ignored)
+  fillRect(rgba, width, height, 285, 800, 315, 814, 30);
+
+  return rgba;
+}
+
+function makePack(): AlignmentPack {
+  const totalFrames = 200;
+  const frameMeasures = Array.from({ length: totalFrames }, (_, i) => 1 + Math.floor(i / 25)); // 8 measures
+  return {
+    version: 1,
+    score_id: 1,
+    source_type: 'midi',
+    hop_ms: 80,
+    total_frames: totalFrames,
+    total_duration_sec: 16,
+    total_measures: 8,
+    page_count: 2,
+    page_anchors: [
+      { page: 1, start_frame: 0, end_frame: 100, start_measure: 1, end_measure: 4 },
+      { page: 2, start_frame: 100, end_frame: 200, start_measure: 5, end_measure: 8 },
+    ],
+    chroma_frames: Array.from({ length: totalFrames }, () => new Array<number>(12).fill(0)),
+    frame_measures: frameMeasures,
+    frame_beats: Array.from({ length: totalFrames }, () => 0),
+    frame_onsets: Array.from({ length: totalFrames }, () => 0),
+  };
+}
+
+test('detectPageSystems finds 4 grand-staff systems, ignores border/title/footer, detects System 1 indent', () => {
+  const rgba = makeSyntheticPianoPage(600, 850);
+  const systems = detectPageSystems(rgba, 600, 850);
+
+  assert.equal(systems.length, 4, `expected 4 grand-staff systems, got ${systems.length}: ${JSON.stringify(systems)}`);
+  assert.ok(
+    systems[0].left > systems[1].left + 0.04,
+    `expected System 1 indented relative to System 2: ${systems[0].left} vs ${systems[1].left}`
+  );
+  // Check vertical order and reasonable bounds around drawn systems (y=130..217, 300..387, 470..557, 640..727)
+  assert.ok(systems[0].top > 0.11 && systems[0].top < 0.17, `sys0 top unexpected: ${systems[0].top}`);
+  assert.ok(systems[0].bottom > 0.24 && systems[0].bottom < 0.30, `sys0 bottom unexpected: ${systems[0].bottom}`);
+  assert.ok(systems[3].top > 0.72 && systems[3].top < 0.77, `sys3 top unexpected: ${systems[3].top}`);
+  assert.ok(systems[3].bottom > 0.84 && systems[3].bottom < 0.90, `sys3 bottom unexpected: ${systems[3].bottom}`);
+});
+
+test('projectToClipHalf maps full, top, and bottom halves accurately', () => {
+  const full = projectToClipHalf(0.2, 0.4, 'full');
+  assert.equal(full.visible, true);
+  assert.equal(full.topPct, 20);
+  assert.equal(full.heightPct, 20);
+
+  const topVis = projectToClipHalf(0.4, 0.6, 'top');
+  assert.equal(topVis.visible, true);
+  assert.equal(topVis.topPct, 80);
+  assert.equal(topVis.heightPct, 20);
+
+  const topHidden = projectToClipHalf(0.6, 0.8, 'top');
+  assert.equal(topHidden.visible, false);
+
+  const botVis = projectToClipHalf(0.4, 0.6, 'bottom');
+  assert.equal(botVis.visible, true);
+  assert.equal(botVis.topPct, 0);
+  assert.equal(botVis.heightPct, 20);
+});
+
+test('resolveVisualProgress handles single, half with cross-page nextCue, spread, and manual system measure calibration', () => {
+  const pack = makePack();
+  const layoutByPage: Record<number, PageLayout> = {
+    1: {
+      page: 1,
+      source: 'manual',
+      systems: [
+        { system_index: 0, top: 0.12, bottom: 0.34, left: 0.12, right: 0.92, start_measure: 1, end_measure: 2 },
+        { system_index: 1, top: 0.56, bottom: 0.78, left: 0.06, right: 0.92, start_measure: 2, end_measure: 4 },
+      ],
+    },
+    2: {
+      page: 2,
+      source: 'detected',
+      systems: [
+        { system_index: 0, top: 0.10, bottom: 0.32, left: 0.06, right: 0.92 },
+        { system_index: 1, top: 0.54, bottom: 0.76, left: 0.06, right: 0.92 },
+      ],
+    },
+  };
+
+  // Manual calibration: Page 1 System 2 starts at measure 2 (frame 25).
+  // At frame 15 -> System 0 (top half), playhead inside [0.12, 0.92].
+  const s0 = resolveVisualProgress({
+    currentPage: 1,
+    totalPages: 2,
+    turnMode: 'half',
+    viewProgress: 0.15,
+    followMode: 'dtw',
+    pack,
+    cursorFrameFloat: 15,
+    layoutByPage,
+  });
+  assert.equal(s0.activePage, 1);
+  assert.equal(s0.activeSystemIndex, 0);
+  assert.equal(s0.activeHalf, 'top');
+  assert.ok(s0.playheadX > 0.12 && s0.playheadX < 0.92);
+
+  // Near end of Page 1 System 1 (frame 92/100) -> bottom half & nextCue points to Page 2 System 0
+  const sEnd = resolveVisualProgress({
+    currentPage: 1,
+    totalPages: 2,
+    turnMode: 'half',
+    viewProgress: 0.92,
+    followMode: 'dtw',
+    pack,
+    cursorFrameFloat: 92,
+    layoutByPage,
+  });
+  assert.equal(sEnd.activePage, 1);
+  assert.equal(sEnd.activeSystemIndex, 1);
+  assert.equal(sEnd.activeHalf, 'bottom');
+  assert.ok(sEnd.nextCue !== null);
+  assert.equal(sEnd.nextCue!.page, 2);
+  assert.equal(sEnd.nextCue!.systemBox.system_index, 0);
+
+  // Spread mode: cursor at frame 130 moves activePage seamlessly to Page 2
+  const spreadP2 = resolveVisualProgress({
+    currentPage: 1,
+    totalPages: 2,
+    turnMode: 'spread',
+    viewProgress: 0.65,
+    followMode: 'dtw',
+    pack,
+    cursorFrameFloat: 130,
+    layoutByPage,
+  });
+  assert.equal(spreadP2.activePage, 2);
+  assert.equal(spreadP2.activeSystemIndex, 0);
+
+  // Single energy_fallback mode in spread transitions from page 1 -> page 2 at 0.5
+  const fbP2 = resolveVisualProgress({
+    currentPage: 1,
+    totalPages: 2,
+    turnMode: 'spread',
+    viewProgress: 0.75,
+    followMode: 'energy_fallback',
+    pack: null,
+    cursorFrameFloat: 0,
+    layoutByPage,
+  });
+  assert.equal(fbP2.activePage, 2);
+  assert.ok(Math.abs(fbP2.activePageProgress - 0.5) < 0.01);
+});

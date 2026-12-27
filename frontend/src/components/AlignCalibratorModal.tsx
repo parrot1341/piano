@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { RotateCcw, Save, X } from 'lucide-react';
-import { AlignmentPack } from '../core/types';
+import { ChevronDown, ChevronRight, RotateCcw, Save, X } from 'lucide-react';
+import { AlignmentPack, PageLayout } from '../core/types';
 
 interface AlignCalibratorModalProps {
   open: boolean;
@@ -9,7 +9,9 @@ interface AlignCalibratorModalProps {
   totalPages: number;
   currentMeasure: number;
   canEdit: boolean;
+  layoutByPage: Record<number, PageLayout>;
   onSave: (pageStartMeasures: number[]) => Promise<void>;
+  onSaveLayout?: (pages: PageLayout[]) => Promise<void>;
 }
 
 function buildEvenStarts(totalMeasures: number, totalPages: number): number[] {
@@ -30,9 +32,14 @@ export const AlignCalibratorModal: React.FC<AlignCalibratorModalProps> = ({
   totalPages,
   currentMeasure,
   canEdit,
+  layoutByPage,
   onSave,
+  onSaveLayout,
 }) => {
   const [starts, setStarts] = useState<number[]>([]);
+  const [expandedPage, setExpandedPage] = useState<number | null>(null);
+  const [sysOverrides, setSysOverrides] = useState<Record<number, Array<number | null>>>({});
+  const [clearSysOverrides, setClearSysOverrides] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -44,8 +51,21 @@ export const AlignCalibratorModal: React.FC<AlignCalibratorModalProps> = ({
     } else {
       setStarts(buildEvenStarts(pack.total_measures, pages));
     }
+
+    const nextOverrides: Record<number, Array<number | null>> = {};
+    for (let p = 1; p <= pages; p++) {
+      const pl = layoutByPage[p];
+      if (pl && pl.systems.length >= 2) {
+        nextOverrides[p] = pl.systems.map((s) =>
+          typeof s.start_measure === 'number' && s.start_measure >= 1 ? s.start_measure : null
+        );
+      }
+    }
+    setSysOverrides(nextOverrides);
+    setClearSysOverrides(false);
+    setExpandedPage(null);
     setError(null);
-  }, [open, pack, totalPages]);
+  }, [open, pack, totalPages, layoutByPage]);
 
   if (!open || !pack) return null;
 
@@ -64,8 +84,41 @@ export const AlignCalibratorModal: React.FC<AlignCalibratorModalProps> = ({
     });
   };
 
+  const adjustSystemStart = (pageNum: number, sysIdx: number, nextValue: number) => {
+    if (sysIdx <= 0) return;
+    const pageStart = starts[pageNum - 1] ?? 1;
+    const pageEnd = pageNum < starts.length ? starts[pageNum] : totalMeasures;
+    const clamped = Math.max(pageStart, Math.min(pageEnd, nextValue));
+    setClearSysOverrides(false);
+    setSysOverrides((prev) => {
+      const row = [...(prev[pageNum] || [])];
+      if (row.length === 0) return prev;
+      if (row[0] == null) row[0] = pageStart;
+      // Fill any missing earlier entries evenly if user starts editing a single system
+      const step = Math.max(1, Math.floor((pageEnd - pageStart + 1) / row.length));
+      for (let i = 1; i < row.length; i++) {
+        if (row[i] == null) {
+          row[i] = Math.min(pageEnd, pageStart + i * step);
+        }
+      }
+      const lower = row[sysIdx - 1] ?? pageStart;
+      const upper = sysIdx + 1 < row.length ? (row[sysIdx + 1] ?? pageEnd) : pageEnd;
+      row[sysIdx] = Math.max(lower, Math.min(upper, clamped));
+      return { ...prev, [pageNum]: row };
+    });
+  };
+
   const handleResetEven = () => {
     setStarts(buildEvenStarts(totalMeasures, pages));
+    setClearSysOverrides(true);
+    setSysOverrides((prev) => {
+      const cleared: Record<number, Array<number | null>> = {};
+      for (const key of Object.keys(prev)) {
+        const p = Number(key);
+        cleared[p] = prev[p].map(() => null);
+      }
+      return cleared;
+    });
     setError(null);
   };
 
@@ -74,6 +127,44 @@ export const AlignCalibratorModal: React.FC<AlignCalibratorModalProps> = ({
     setError(null);
     try {
       await onSave(starts);
+      if (onSaveLayout) {
+        const existingPages = Object.values(layoutByPage);
+        if (existingPages.length > 0) {
+          const updatedPages: PageLayout[] = existingPages.map((pl) => {
+            const ov = sysOverrides[pl.page];
+            if (!ov || pl.systems.length < 2) {
+              return pl;
+            }
+            const hasAllSet = !clearSysOverrides && ov.every((v) => typeof v === 'number' && v >= 1);
+            if (!hasAllSet) {
+              return {
+                ...pl,
+                source: clearSysOverrides ? 'detected' : pl.source,
+                systems: pl.systems.map((s) => ({
+                  ...s,
+                  start_measure: null,
+                  end_measure: null,
+                })),
+              };
+            }
+            const pageEnd = pl.page < starts.length ? starts[pl.page] : totalMeasures;
+            return {
+              ...pl,
+              source: 'manual',
+              systems: pl.systems.map((s, idx) => {
+                const sm = idx === 0 ? (starts[pl.page - 1] ?? 1) : (ov[idx] as number);
+                const nextSm = idx + 1 < pl.systems.length ? (ov[idx + 1] as number) : pageEnd;
+                return {
+                  ...s,
+                  start_measure: sm,
+                  end_measure: Math.max(sm, nextSm),
+                };
+              }),
+            };
+          });
+          await onSaveLayout(updatedPages);
+        }
+      }
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存校准失败');
@@ -102,44 +193,112 @@ export const AlignCalibratorModal: React.FC<AlignCalibratorModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
-          {starts.map((startM, idx) => (
-            <div
-              key={idx}
-              className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-800/70 border border-slate-700/60"
-            >
-              <div className="text-xs">
-                <span className="font-medium text-slate-100">第 {idx + 1} 页</span>
-                <span className="ml-2 text-amber-300">第 {startM} 小节起</span>
-              </div>
+          {starts.map((startM, idx) => {
+            const pageNum = idx + 1;
+            const pageLayout = layoutByPage[pageNum];
+            const sysCount = pageLayout?.systems.length ?? 0;
+            const isExpanded = expandedPage === pageNum;
+            const ov = sysOverrides[pageNum] ?? [];
 
-              {idx === 0 ? (
-                <span className="text-[11px] text-slate-500">固定起始</span>
-              ) : (
-                <div className="flex items-center gap-1">
-                  {[-5, -1, 1, 5].map((delta) => (
-                    <button
-                      key={delta}
-                      type="button"
-                      disabled={!canEdit}
-                      onClick={() => adjustPageStart(idx, startM + delta)}
-                      className="px-2 py-1 text-[11px] rounded-lg bg-slate-700 text-slate-200 hover:bg-slate-600 disabled:opacity-40"
-                    >
-                      {delta > 0 ? `+${delta}` : delta}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    disabled={!canEdit}
-                    onClick={() => adjustPageStart(idx, currentMeasure)}
-                    className="ml-1 px-2 py-1 text-[11px] rounded-lg bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 disabled:opacity-40"
-                    title="将此页起始小节设为当前跟弹小节"
-                  >
-                    设为当前
-                  </button>
+            return (
+              <div
+                key={idx}
+                className="rounded-xl bg-slate-800/70 border border-slate-700/60 overflow-hidden"
+              >
+                <div className="flex items-center justify-between gap-2 p-2.5">
+                  <div className="text-xs flex items-center gap-1.5 flex-wrap">
+                    <span className="font-medium text-slate-100">第 {pageNum} 页</span>
+                    <span className="text-amber-300">第 {startM} 小节起</span>
+                    {sysCount >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() => setExpandedPage(isExpanded ? null : pageNum)}
+                        className="ml-1 inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-700/80 text-slate-300 hover:bg-slate-600"
+                      >
+                        {isExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                        行级微调 ({sysCount}行)
+                      </button>
+                    )}
+                  </div>
+
+                  {idx === 0 ? (
+                    <span className="text-[11px] text-slate-500">固定起始</span>
+                  ) : (
+                    <div className="flex items-center gap-1">
+                      {[-5, -1, 1, 5].map((delta) => (
+                        <button
+                          key={delta}
+                          type="button"
+                          disabled={!canEdit}
+                          onClick={() => adjustPageStart(idx, startM + delta)}
+                          className="px-2 py-1 text-[11px] rounded-lg bg-slate-700 text-slate-200 hover:bg-slate-600 disabled:opacity-40"
+                        >
+                          {delta > 0 ? `+${delta}` : delta}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        disabled={!canEdit}
+                        onClick={() => adjustPageStart(idx, currentMeasure)}
+                        className="ml-1 px-2 py-1 text-[11px] rounded-lg bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 disabled:opacity-40"
+                        title="将此页起始小节设为当前跟弹小节"
+                      >
+                        设为当前
+                      </button>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-          ))}
+
+                {isExpanded && sysCount >= 2 && (
+                  <div className="px-3 pb-2.5 pt-1 border-t border-slate-700/50 space-y-1.5 bg-slate-900/40">
+                    {pageLayout.systems.map((_sys, sIdx) => {
+                      const val = sIdx === 0 ? startM : ov[sIdx];
+                      return (
+                        <div key={sIdx} className="flex items-center justify-between text-[11px]">
+                          <span className="text-slate-300">
+                            第 {sIdx + 1} 行：
+                            <span className="ml-1 text-emerald-300">
+                              {val != null ? `第 ${val} 小节` : '自动按宽分配'}
+                            </span>
+                          </span>
+                          {sIdx === 0 ? (
+                            <span className="text-slate-500">跟随页首</span>
+                          ) : (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={!canEdit}
+                                onClick={() => adjustSystemStart(pageNum, sIdx, (val ?? startM) - 1)}
+                                className="px-1.5 py-0.5 rounded bg-slate-700 text-slate-200 hover:bg-slate-600 disabled:opacity-40"
+                              >
+                                -1
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!canEdit}
+                                onClick={() => adjustSystemStart(pageNum, sIdx, (val ?? startM) + 1)}
+                                className="px-1.5 py-0.5 rounded bg-slate-700 text-slate-200 hover:bg-slate-600 disabled:opacity-40"
+                              >
+                                +1
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!canEdit}
+                                onClick={() => adjustSystemStart(pageNum, sIdx, currentMeasure)}
+                                className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 disabled:opacity-40"
+                              >
+                                设为当前
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
 
           {!canEdit && (
             <p className="text-[11px] text-slate-400 pt-1">

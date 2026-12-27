@@ -95,6 +95,31 @@ class AlignAnchorsUpdate(BaseModel):
     page_start_measures: list[int] = Field(..., min_length=1)
 
 
+class SystemBoxSchema(BaseModel):
+    system_index: int = Field(..., ge=0)
+    top: float = Field(..., ge=0.0, le=1.0)
+    bottom: float = Field(..., ge=0.0, le=1.0)
+    left: float = Field(default=0.06, ge=0.0, le=1.0)
+    right: float = Field(default=0.94, ge=0.0, le=1.0)
+    start_measure: int | None = Field(default=None, ge=1)
+    end_measure: int | None = Field(default=None, ge=1)
+
+
+class PageLayoutSchema(BaseModel):
+    page: int = Field(..., ge=1)
+    source: Literal["detected", "manual", "fallback"] = "detected"
+    systems: list[SystemBoxSchema] = Field(default_factory=list)
+
+
+class ScoreLayoutUpdate(BaseModel):
+    page_count: int = Field(..., ge=1)
+    pages: list[PageLayoutSchema] = Field(default_factory=list)
+
+
+class ScoreLayoutOut(ScoreLayoutUpdate):
+    score_id: int
+
+
 class ScoreUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     composer: str | None = Field(default=None, max_length=160)

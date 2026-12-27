@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -7,6 +7,7 @@ import {
   Mic,
   MicOff,
   PanelTop,
+  ScanLine,
   SlidersHorizontal,
   Square,
 } from 'lucide-react';
@@ -21,10 +22,12 @@ import {
   AlignmentPack,
   FollowMode,
   MicSensitivity,
+  PageLayout,
   Score,
   TurnMode,
   User,
 } from './core/types';
+import { resolveVisualProgress } from './core/visualProgress';
 import { MicrophoneAdapter } from './platform/audio';
 import { releaseWakeLock, requestWakeLock } from './platform/wakeLock';
 
@@ -34,6 +37,7 @@ const SENSITIVITY_LABELS: Record<MicSensitivity, string> = {
   high: '高灵',
   low: '抗噪',
 };
+const OVERLAY_STORAGE_KEY = 'piano_show_overlay';
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -48,6 +52,17 @@ export default function App() {
   const [alignError, setAlignError] = useState<string | null>(null);
   const [calibratorOpen, setCalibratorOpen] = useState(false);
 
+  // L1 + L2 visual progress overlay state
+  const [showOverlay, setShowOverlay] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(OVERLAY_STORAGE_KEY) !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const [layoutByPage, setLayoutByPage] = useState<Record<number, PageLayout>>({});
+  const [layoutReadyForScoreId, setLayoutReadyForScoreId] = useState<number | null>(null);
+
   const [currentPage, setCurrentPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [turnMode, setTurnMode] = useState<TurnMode>('half');
@@ -59,6 +74,7 @@ export default function App() {
   const [sensitivity, setSensitivity] = useState<MicSensitivity>('normal');
   const [audioLevel, setAudioLevel] = useState(0);
   const [pageProgress, setPageProgress] = useState(0);
+  const [cursorFrameFloat, setCursorFrameFloat] = useState(0);
   const [currentMeasure, setCurrentMeasure] = useState(1);
   const [confidence, setConfidence] = useState(0);
   const [isPedalHeld, setIsPedalHeld] = useState(false);
@@ -70,17 +86,27 @@ export default function App() {
   const sessionStartRef = useRef<number | null>(null);
   const eventsBufferRef = useRef<AlignmentEvent[]>([]);
 
+  // Guards to avoid layout auto-save / re-fetch loops
+  const serverLayoutPageCountRef = useRef<number>(0);
+  const persistedLayoutScoreRef = useRef<number | null>(null);
+
   // Refs synced for callback closure safety
   const pageRef = useRef(currentPage);
   const totalRef = useRef(totalPages);
   const modeRef = useRef(turnMode);
   const userRef = useRef(user);
   const activeScoreRef = useRef(activeScore);
+  const canEditRef = useRef(false);
   pageRef.current = currentPage;
   totalRef.current = totalPages;
   modeRef.current = turnMode;
   userRef.current = user;
   activeScoreRef.current = activeScore;
+
+  const canEditActiveScore = Boolean(
+    user && activeScore && (user.role === 'admin' || activeScore.uploaded_by === user.id)
+  );
+  canEditRef.current = canEditActiveScore;
 
   const refreshScores = useCallback(async () => {
     try {
@@ -151,6 +177,41 @@ export default function App() {
     };
   }, [activeScore?.id, activeScore?.has_alignment_track, activeScore?.updated_at]);
 
+  // Load grand-staff layout once per selected score
+  useEffect(() => {
+    let active = true;
+    setLayoutByPage({});
+    setLayoutReadyForScoreId(null);
+    serverLayoutPageCountRef.current = 0;
+    persistedLayoutScoreRef.current = null;
+
+    if (!activeScore) return;
+
+    const scoreId = activeScore.id;
+    api
+      .getScoreLayout(scoreId)
+      .then((res) => {
+        if (!active) return;
+        const map: Record<number, PageLayout> = {};
+        for (const p of res.pages) {
+          map[p.page] = p;
+        }
+        serverLayoutPageCountRef.current = res.pages.length;
+        setLayoutByPage(map);
+        setLayoutReadyForScoreId(scoreId);
+      })
+      .catch(() => {
+        if (!active) return;
+        serverLayoutPageCountRef.current = 0;
+        setLayoutByPage({});
+        setLayoutReadyForScoreId(scoreId);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [activeScore?.id]);
+
   // Sync live ScoreFollower whenever pack, page count, turn mode, or sensitivity changes
   useEffect(() => {
     const follower = followerRef.current;
@@ -160,6 +221,7 @@ export default function App() {
     follower.setSensitivity(sensitivity);
     follower.setCurrentPage(currentPage);
     setFollowMode(follower.getFollowMode());
+    setCursorFrameFloat(follower.getCurrentFrame());
   }, [alignPack, totalPages]);
 
   useEffect(() => {
@@ -194,6 +256,7 @@ export default function App() {
     setTurnMode(score.preferred_turn_mode || 'half');
     setPreTurnNextHalf(false);
     setPageProgress(0);
+    setCursorFrameFloat(0);
     setCurrentMeasure(1);
     setConfidence(0);
     setIsPedalHeld(false);
@@ -206,6 +269,35 @@ export default function App() {
       setActiveScore(updated);
     }
   };
+
+  const handlePagesDetected = useCallback(
+    (scoreId: number, detectedPages: PageLayout[], pdfPageCount: number) => {
+      if (activeScoreRef.current?.id !== scoreId) return;
+
+      setLayoutByPage((prev) => {
+        const merged: Record<number, PageLayout> = { ...prev };
+        for (const pageLayout of detectedPages) {
+          if (merged[pageLayout.page]?.source === 'manual') continue;
+          merged[pageLayout.page] = pageLayout;
+        }
+
+        if (
+          canEditRef.current &&
+          persistedLayoutScoreRef.current !== scoreId &&
+          serverLayoutPageCountRef.current < pdfPageCount
+        ) {
+          persistedLayoutScoreRef.current = scoreId;
+          const allPages = Object.values(merged).sort((a, b) => a.page - b.page);
+          serverLayoutPageCountRef.current = allPages.length;
+          api.saveScoreLayout(scoreId, { page_count: pdfPageCount, pages: allPages }).catch(() => {
+            persistedLayoutScoreRef.current = null;
+          });
+        }
+        return merged;
+      });
+    },
+    []
+  );
 
   const persistPagePref = (page: number, mode?: TurnMode) => {
     const u = userRef.current;
@@ -229,6 +321,12 @@ export default function App() {
     followerRef.current?.jumpToPage(clamped);
     if (followerRef.current) {
       setCurrentMeasure(followerRef.current.getCurrentMeasure());
+      setCursorFrameFloat(followerRef.current.getCurrentFrame());
+    } else if (alignPack) {
+      const idx = Math.max(0, Math.min(alignPack.page_anchors.length - 1, clamped - 1));
+      setCursorFrameFloat(alignPack.page_anchors[idx]?.start_frame ?? 0);
+    } else {
+      setCursorFrameFloat(0);
     }
     persistPagePref(clamped);
   };
@@ -246,12 +344,42 @@ export default function App() {
     setSensitivity(next);
   };
 
+  const toggleOverlay = () => {
+    setShowOverlay((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(OVERLAY_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
   const handleSaveAnchors = async (pageStartMeasures: number[]) => {
     if (!activeScore) return;
     const updatedPack = await api.updateAlignAnchors(activeScore.id, pageStartMeasures);
     setAlignPack(updatedPack);
     followerRef.current?.setAlignmentPack(updatedPack, totalPages);
     followerRef.current?.jumpToPage(currentPage);
+    if (followerRef.current) {
+      setCursorFrameFloat(followerRef.current.getCurrentFrame());
+    }
+  };
+
+  const handleSaveLayout = async (pages: PageLayout[]) => {
+    if (!activeScore) return;
+    const saved = await api.saveScoreLayout(activeScore.id, {
+      page_count: totalPages,
+      pages,
+    });
+    const map: Record<number, PageLayout> = {};
+    for (const p of saved.pages) {
+      map[p.page] = p;
+    }
+    serverLayoutPageCountRef.current = saved.pages.length;
+    persistedLayoutScoreRef.current = activeScore.id;
+    setLayoutByPage(map);
   };
 
   const stopFollowing = async () => {
@@ -294,6 +422,7 @@ export default function App() {
         onAlignment: (event, progress, meta) => {
           setFollowMode(meta.followMode);
           setPageProgress(progress);
+          setCursorFrameFloat(meta.cursorFrameFloat);
           setCurrentMeasure(event.measure_index);
           setConfidence(event.confidence);
           setIsPedalHeld(meta.isPedalHeld);
@@ -342,6 +471,7 @@ export default function App() {
       followerRef.current = follower;
       setFollowMode(follower.getFollowMode());
       setCurrentMeasure(follower.getCurrentMeasure());
+      setCursorFrameFloat(follower.getCurrentFrame());
       sessionStartRef.current = Date.now();
       eventsBufferRef.current = [];
       setIsFollowing(true);
@@ -351,8 +481,29 @@ export default function App() {
     }
   };
 
-  const canEditActiveScore =
-    Boolean(user && activeScore && (user.role === 'admin' || activeScore.uploaded_by === user.id));
+  const visualProgress = useMemo(() => {
+    if (!activeScore) return null;
+    return resolveVisualProgress({
+      currentPage,
+      totalPages,
+      turnMode,
+      viewProgress: pageProgress,
+      followMode: alignPack ? 'dtw' : followMode,
+      pack: alignPack,
+      cursorFrameFloat,
+      layoutByPage,
+    });
+  }, [
+    activeScore,
+    currentPage,
+    totalPages,
+    turnMode,
+    pageProgress,
+    alignPack,
+    followMode,
+    cursorFrameFloat,
+    layoutByPage,
+  ]);
 
   const confDotClass =
     confidence >= 0.72
@@ -417,10 +568,20 @@ export default function App() {
           totalPages={totalPages}
           turnMode={turnMode}
           preTurnNextHalf={preTurnNextHalf}
+          showOverlay={showOverlay}
+          isFollowing={isFollowing}
+          followMode={alignPack ? 'dtw' : followMode}
+          confidence={confidence}
+          currentMeasure={currentMeasure}
+          isPedalHeld={isPedalHeld}
+          visualProgress={visualProgress}
+          layoutByPage={layoutByPage}
+          layoutReadyForScoreId={layoutReadyForScoreId}
           onPagesLoaded={(count) => {
             setTotalPages(count);
             followerRef.current?.setTotalPages(count);
           }}
+          onPagesDetected={handlePagesDetected}
           onPrevPage={() => goToPage(currentPage - (turnMode === 'spread' ? 2 : 1))}
           onNextPage={() => goToPage(currentPage + (turnMode === 'spread' ? 2 : 1))}
         />
@@ -488,6 +649,21 @@ export default function App() {
           </button>
         </div>
 
+        {/* Visual overlay toggle */}
+        <button
+          type="button"
+          onClick={toggleOverlay}
+          title="显示/隐藏谱面进度高亮与光标"
+          className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-medium shrink-0 transition-colors ${
+            showOverlay
+              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+              : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <ScanLine className="w-3.5 h-3.5" />
+          <span>{showOverlay ? '光标:开' : '光标:关'}</span>
+        </button>
+
         {/* Mic sensitivity cycle */}
         <button
           type="button"
@@ -498,12 +674,12 @@ export default function App() {
           麦:{SENSITIVITY_LABELS[sensitivity]}
         </button>
 
-        {/* Page-measure anchor calibration button */}
+        {/* Page-measure & system anchor calibration button */}
         {alignPack && (
           <button
             type="button"
             onClick={() => setCalibratorOpen(true)}
-            title="页码-小节锚点校准"
+            title="页码与行级小节锚点校准"
             className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 text-[11px] font-medium text-amber-300 hover:bg-slate-700 shrink-0"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
@@ -559,7 +735,7 @@ export default function App() {
         onAuthChange={handleAuthChange}
       />
 
-      {/* Page-Measure Anchor Calibration Modal */}
+      {/* Page-Measure & System Anchor Calibration Modal */}
       <AlignCalibratorModal
         open={calibratorOpen}
         onClose={() => setCalibratorOpen(false)}
@@ -567,7 +743,9 @@ export default function App() {
         totalPages={totalPages}
         currentMeasure={currentMeasure}
         canEdit={canEditActiveScore}
+        layoutByPage={layoutByPage}
         onSave={handleSaveAnchors}
+        onSaveLayout={handleSaveLayout}
       />
     </div>
   );

@@ -43,6 +43,8 @@ from .schemas import (
     PracticeSessionCreate,
     PracticeSessionOut,
     RegisterRequest,
+    ScoreLayoutOut,
+    ScoreLayoutUpdate,
     ScoreOut,
     ScoreUpdate,
     TokenResponse,
@@ -105,6 +107,10 @@ def _join_tags(tags: list[str] | str | None) -> str:
 
 def _align_pack_path(score_id: int) -> Path:
     return settings.align_dir / f"score_{score_id}.align.json"
+
+
+def _layout_path(score_id: int) -> Path:
+    return settings.align_dir / f"score_{score_id}.layout.json"
 
 
 def _serialize_score(score: Score, lib_entry: UserLibrary | None) -> ScoreOut:
@@ -409,6 +415,7 @@ def delete_score(
     if score.align_filename:
         (settings.align_dir / score.align_filename).unlink(missing_ok=True)
     _align_pack_path(score.id).unlink(missing_ok=True)
+    _layout_path(score.id).unlink(missing_ok=True)
 
     db.delete(score)
     db.commit()
@@ -586,6 +593,80 @@ def update_score_align_anchors(
     score.updated_at = datetime.now(timezone.utc)
     db.commit()
     return AlignmentPackOut.model_validate(updated_pack)
+
+
+@app.get("/api/scores/{score_id}/layout", response_model=ScoreLayoutOut, tags=["scores"])
+def get_score_layout(
+    score_id: int,
+    db: Session = Depends(get_db),
+    current_user: User | None = Depends(get_current_user_optional),
+):
+    score = db.query(Score).filter(Score.id == score_id).first()
+    if not score:
+        raise HTTPException(status_code=404, detail="乐谱不存在")
+    if not _can_view_score(score, current_user):
+        raise HTTPException(status_code=403, detail="无权访问该乐谱布局")
+
+    path = _layout_path(score.id)
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return ScoreLayoutOut.model_validate(data)
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+    return ScoreLayoutOut(
+        score_id=score.id,
+        page_count=max(1, score.page_count or 1),
+        pages=[],
+    )
+
+
+@app.put("/api/scores/{score_id}/layout", response_model=ScoreLayoutOut, tags=["scores"])
+def update_score_layout(
+    score_id: int,
+    payload: ScoreLayoutUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    score = db.query(Score).filter(Score.id == score_id).first()
+    if not score:
+        raise HTTPException(status_code=404, detail="乐谱不存在")
+    if not _can_edit_score(score, current_user):
+        raise HTTPException(status_code=403, detail="无权保存该乐谱布局")
+
+    for page_item in payload.pages:
+        for sys_box in page_item.systems:
+            if sys_box.bottom <= sys_box.top:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"第 {page_item.page} 页第 {sys_box.system_index + 1} 行坐标无效：bottom 必须大于 top",
+                )
+            if sys_box.right <= sys_box.left:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"第 {page_item.page} 页第 {sys_box.system_index + 1} 行坐标无效：right 必须大于 left",
+                )
+
+    sorted_pages = []
+    for page_item in sorted(payload.pages, key=lambda p: p.page):
+        sorted_systems = sorted(page_item.systems, key=lambda s: s.system_index)
+        sorted_pages.append(
+            page_item.model_copy(update={"systems": sorted_systems})
+        )
+
+    out = ScoreLayoutOut(
+        score_id=score.id,
+        page_count=payload.page_count,
+        pages=sorted_pages,
+    )
+    _layout_path(score.id).write_text(
+        json.dumps(out.model_dump(), ensure_ascii=False), encoding="utf-8"
+    )
+    score.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    return out
 
 
 @app.post("/api/scores/{score_id}/omr/retry", response_model=OMRJobOut, tags=["omr"])

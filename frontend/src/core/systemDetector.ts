@@ -1,0 +1,343 @@
+import { SystemBox } from './types';
+
+function clamp(v: number, min: number, max: number): number {
+  if (v < min) return min;
+  if (v > max) return max;
+  return v;
+}
+
+function round4(v: number): number {
+  return Number(clamp(v, 0.01, 0.99).toFixed(4));
+}
+
+/**
+ * Fallback evenly spaced grand-staff bands when automatic detection finds no staves.
+ */
+export function buildFallbackSystems(count = 4): SystemBox[] {
+  const n = Math.max(1, count);
+  const topEdge = 0.09;
+  const bottomEdge = 0.89;
+  const span = bottomEdge - topEdge;
+  const step = span / n;
+  const boxHeight = step * 0.78;
+  const pad = (step - boxHeight) * 0.5;
+  const systems: SystemBox[] = [];
+  for (let i = 0; i < n; i++) {
+    const top = topEdge + i * step + pad;
+    systems.push({
+      system_index: i,
+      top: round4(top),
+      bottom: round4(top + boxHeight),
+      left: 0.07,
+      right: 0.93,
+    });
+  }
+  return systems;
+}
+
+interface RawStaff {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+function countVerticalBridges(
+  isInk: Uint8Array,
+  width: number,
+  gapTop: number,
+  gapBottom: number,
+  scanLeft: number,
+  scanRight: number
+): number {
+  const gapH = gapBottom - gapTop + 1;
+  if (gapH <= 2) return 2;
+
+  const minClusterGap = Math.max(6, Math.round(width * 0.03));
+  let clusters = 0;
+  let lastBridgeX = -99999;
+
+  for (let x = scanLeft; x <= scanRight; x++) {
+    let hitRows = 0;
+    for (let y = gapTop; y <= gapBottom; y++) {
+      const rowBase = y * width;
+      const hasInk =
+        isInk[rowBase + x] ||
+        (x > 0 && isInk[rowBase + x - 1]) ||
+        (x + 1 < width && isInk[rowBase + x + 1]);
+      if (hasInk) hitRows++;
+    }
+    if (hitRows / gapH >= 0.72) {
+      if (x - lastBridgeX >= minClusterGap) {
+        clusters++;
+      }
+      lastBridgeX = x;
+    }
+  }
+  return clusters;
+}
+
+/**
+ * Pure, DOM-free grand-staff system detector using horizontal ink projections
+ * and vertical barline/brace bridging. Designed for scanned piano PDF pages.
+ */
+export function detectPageSystems(
+  rgba: Uint8Array | Uint8ClampedArray,
+  width: number,
+  height: number
+): SystemBox[] {
+  if (width < 64 || height < 64 || rgba.length < width * height * 4) {
+    return [];
+  }
+
+  // Crop outer 3% border to ignore dark scanner edges
+  const xMin = Math.floor(width * 0.03);
+  const xMax = Math.ceil(width * 0.97);
+  const yMin = Math.floor(height * 0.03);
+  const yMax = Math.ceil(height * 0.97);
+  const innerW = Math.max(1, xMax - xMin);
+
+  // Build grayscale buffer & histogram for 85th-percentile paper luminance
+  const lum = new Uint8Array(width * height);
+  const hist = new Uint32Array(256);
+  for (let y = yMin; y < yMax; y++) {
+    const rowOff = y * width;
+    for (let x = xMin; x < xMax; x++) {
+      const p = (rowOff + x) * 4;
+      const l = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
+      lum[rowOff + x] = l;
+      hist[l]++;
+    }
+  }
+
+  const totalSamples = (yMax - yMin) * innerW;
+  const target85 = Math.floor(totalSamples * 0.85);
+  let cum = 0;
+  let bgLum = 250;
+  for (let v = 0; v < 256; v++) {
+    cum += hist[v];
+    if (cum >= target85) {
+      bgLum = v;
+      break;
+    }
+  }
+  const threshold = Math.max(30, bgLum - 45);
+
+  // Binary ink mask & row/quarter projections
+  const isInk = new Uint8Array(width * height);
+  const rowDensity = new Float32Array(height);
+  const qDensity = [
+    new Float32Array(height),
+    new Float32Array(height),
+    new Float32Array(height),
+    new Float32Array(height),
+  ];
+  const quarterW = Math.max(1, innerW / 4);
+
+  for (let y = yMin; y < yMax; y++) {
+    const rowOff = y * width;
+    let totalDark = 0;
+    const qDark = [0, 0, 0, 0];
+    for (let x = xMin; x < xMax; x++) {
+      if (lum[rowOff + x] < threshold) {
+        isInk[rowOff + x] = 1;
+        totalDark++;
+        const q = Math.min(3, Math.floor((x - xMin) / quarterW));
+        qDark[q]++;
+      }
+    }
+    rowDensity[y] = totalDark / innerW;
+    for (let q = 0; q < 4; q++) {
+      qDensity[q][y] = qDark[q] / quarterW;
+    }
+  }
+
+  // Vertical smoothing to group 5 thin staff lines while rejecting sparse titles/composers
+  const smoothR = Math.max(2, Math.round(height * 0.008));
+  const isStaffRow = new Uint8Array(height);
+  for (let y = yMin; y < yMax; y++) {
+    const lo = Math.max(yMin, y - smoothR);
+    const hi = Math.min(yMax - 1, y + smoothR);
+    const count = hi - lo + 1;
+
+    let localPeak = 0;
+    for (let k = lo; k <= hi; k++) {
+      if (rowDensity[k] > localPeak) localPeak = rowDensity[k];
+    }
+
+    let activeQuarters = 0;
+    for (let q = 0; q < 4; q++) {
+      let sum = 0;
+      const arr = qDensity[q];
+      for (let k = lo; k <= hi; k++) sum += arr[k];
+      if (sum / count >= 0.035) activeQuarters++;
+    }
+
+    if (localPeak >= 0.20 && activeQuarters >= 2) {
+      isStaffRow[y] = 1;
+    }
+  }
+
+  // Merge vertical gaps <= 1.4% of page height into staff intervals
+  const maxStaffGap = Math.round(height * 0.014);
+  const rawIntervals: Array<{ top: number; bottom: number }> = [];
+  let inRun = false;
+  let runStart = 0;
+  let gapCount = 0;
+  let lastInkY = 0;
+
+  for (let y = yMin; y < yMax; y++) {
+    if (isStaffRow[y]) {
+      if (!inRun) {
+        inRun = true;
+        runStart = y;
+      }
+      lastInkY = y;
+      gapCount = 0;
+    } else if (inRun) {
+      gapCount++;
+      if (gapCount > maxStaffGap) {
+        rawIntervals.push({ top: runStart, bottom: lastInkY });
+        inRun = false;
+      }
+    }
+  }
+  if (inRun) {
+    rawIntervals.push({ top: runStart, bottom: lastInkY });
+  }
+
+  const minStaffH = Math.max(6, height * 0.015);
+  const maxStaffH = height * 0.22;
+  const minStaffW = width * 0.28;
+  const maxHorizGap = Math.max(4, Math.round(width * 0.02));
+  const minHorizRunW = Math.max(8, Math.round(width * 0.05));
+
+  const staves: RawStaff[] = [];
+  for (const iv of rawIntervals) {
+    const h = iv.bottom - iv.top + 1;
+    if (h < minStaffH || h > maxStaffH) continue;
+
+    // Scan horizontal column dark pixel counts inside staff band
+    const colActive = new Uint8Array(width);
+    for (let x = xMin; x < xMax; x++) {
+      let dark = 0;
+      for (let y = iv.top; y <= iv.bottom; y++) {
+        dark += isInk[y * width + x];
+      }
+      if (dark >= 3) colActive[x] = 1;
+    }
+
+    // Group active columns bridging small gaps <= 2% width
+    const runs: Array<{ left: number; right: number }> = [];
+    let hInRun = false;
+    let hStart = 0;
+    let hLast = 0;
+    let hGap = 0;
+    for (let x = xMin; x < xMax; x++) {
+      if (colActive[x]) {
+        if (!hInRun) {
+          hInRun = true;
+          hStart = x;
+        }
+        hLast = x;
+        hGap = 0;
+      } else if (hInRun) {
+        hGap++;
+        if (hGap > maxHorizGap) {
+          runs.push({ left: hStart, right: hLast });
+          hInRun = false;
+        }
+      }
+    }
+    if (hInRun) runs.push({ left: hStart, right: hLast });
+
+    const significant = runs.filter((r) => r.right - r.left + 1 >= minHorizRunW);
+    if (significant.length === 0) continue;
+
+    const sLeft = significant[0].left;
+    const sRight = significant[significant.length - 1].right;
+    if (sRight - sLeft < minStaffW) continue;
+
+    staves.push({ top: iv.top, bottom: iv.bottom, left: sLeft, right: sRight });
+  }
+
+  if (staves.length === 0) return [];
+
+  // Group individual staves into grand-staff systems using vertical barline/brace bridges
+  const maxSystemGap = height * 0.14;
+  const groups: RawStaff[][] = [[staves[0]]];
+  for (let i = 1; i < staves.length; i++) {
+    const prev = staves[i - 1];
+    const curr = staves[i];
+    const curGroup = groups[groups.length - 1];
+    const gapH = curr.top - prev.bottom - 1;
+
+    let shouldMerge = false;
+    if (gapH <= maxSystemGap && curGroup.length < 3) {
+      const scanLeft = Math.max(xMin, Math.min(prev.left, curr.left) - 4);
+      const scanRight = Math.min(xMax - 1, Math.max(prev.right, curr.right) + 4);
+      const bridges = countVerticalBridges(
+        isInk,
+        width,
+        prev.bottom + 1,
+        curr.top - 1,
+        scanLeft,
+        scanRight
+      );
+      if (bridges >= 2 && (curGroup.length < 2 || bridges >= 3)) {
+        shouldMerge = true;
+      }
+    }
+
+    if (shouldMerge) {
+      curGroup.push(curr);
+    } else {
+      groups.push([curr]);
+    }
+  }
+
+  // Fallback even-odd grand-staff pairing if vertical bridges were all too faint/broken
+  let finalGroups = groups;
+  if (
+    groups.length === staves.length &&
+    staves.length >= 2 &&
+    staves.length % 2 === 0
+  ) {
+    const evenGaps: number[] = [];
+    const oddGaps: number[] = [];
+    for (let i = 0; i < staves.length - 1; i++) {
+      const gap = staves[i + 1].top - staves[i].bottom;
+      if (i % 2 === 0) evenGaps.push(gap);
+      else oddGaps.push(gap);
+    }
+    const meanEven = evenGaps.reduce((a, b) => a + b, 0) / evenGaps.length;
+    const meanOdd =
+      oddGaps.length > 0 ? oddGaps.reduce((a, b) => a + b, 0) / oddGaps.length : Infinity;
+
+    if (
+      (staves.length === 2 && meanEven <= height * 0.12) ||
+      (oddGaps.length > 0 && meanEven < 0.82 * meanOdd)
+    ) {
+      finalGroups = [];
+      for (let i = 0; i < staves.length; i += 2) {
+        finalGroups.push([staves[i], staves[i + 1]]);
+      }
+    }
+  }
+
+  // Add subtle vertical padding for ledger lines and normalize to [0.01, 0.99]
+  const vPad = height * 0.012;
+  return finalGroups.map((grp, idx) => {
+    const topPx = Math.min(...grp.map((s) => s.top)) - vPad;
+    const bottomPx = Math.max(...grp.map((s) => s.bottom)) + vPad;
+    const leftPx = Math.min(...grp.map((s) => s.left));
+    const rightPx = Math.max(...grp.map((s) => s.right));
+    return {
+      system_index: idx,
+      top: round4(topPx / height),
+      bottom: round4(bottomPx / height),
+      left: round4(leftPx / width),
+      right: round4(rightPx / width),
+    };
+  });
+}

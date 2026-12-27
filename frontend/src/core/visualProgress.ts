@@ -55,17 +55,73 @@ function getSystemsForPage(
 }
 
 /**
+ * Expand detected grand-staff boxes downward to encompass paired Jianpu lines
+ * on dual-notation teaching scores, leaving dense single-notation classical pages untouched.
+ */
+export function expandSystemsForDualNotation(systems: SystemBox[]): SystemBox[] {
+  if (systems.length === 0) return systems;
+  if (systems.length >= 2) {
+    const hasInterSystemRoom = systems.slice(0, -1).some((sys, idx) => {
+      return systems[idx + 1].top - sys.bottom >= 0.055;
+    });
+    if (!hasInterSystemRoom) {
+      return systems;
+    }
+  }
+  return systems.map((sys, idx) => {
+    const h = Math.max(0.01, sys.bottom - sys.top);
+    const nextTop = idx + 1 < systems.length ? systems[idx + 1].top : 0.94;
+    const availGap = Math.max(0, nextTop - sys.bottom);
+    if (availGap < 0.055) {
+      return sys;
+    }
+    const desiredExtra = Math.min(0.21, Math.max(0.15, h * 1.75));
+    const extra = Math.min(Math.max(0, availGap - 0.008), desiredExtra);
+    const expandedBottom = Math.min(0.96, sys.bottom + extra);
+    return {
+      ...sys,
+      bottom: Number(expandedBottom.toFixed(4)),
+    };
+  });
+}
+
+/**
+ * Compute an optimal half-page split ratio snapped to the blank gap between
+ * consecutive systems (or dual-notation groups) closest to the vertical midpoint.
+ */
+export function computeSmartSplitRatio(systems: SystemBox[], dualNotation = false): number {
+  if (systems.length < 2) return 0.5;
+  const boxes = dualNotation ? expandSystemsForDualNotation(systems) : systems;
+
+  let bestMid: number | null = null;
+  let bestDist = Infinity;
+  for (let i = 0; i < boxes.length - 1; i++) {
+    const mid = (boxes[i].bottom + boxes[i + 1].top) / 2;
+    if (mid >= 0.32 && mid <= 0.66) {
+      const dist = Math.abs(mid - 0.5);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestMid = mid;
+      }
+    }
+  }
+  return bestMid !== null ? Number(bestMid.toFixed(4)) : 0.5;
+}
+
+/**
  * Project a full-page normalized vertical interval [top, bottom] (0..1) into
- * percentage coordinates inside a full, upper-half [0, 0.5], or lower-half [0.5, 1.0] canvas.
+ * percentage coordinates inside a full, upper-half [0, splitRatio], or lower-half [splitRatio, 1.0] canvas.
  */
 export function projectToClipHalf(
   top: number,
   bottom: number,
-  clipHalf: 'full' | 'top' | 'bottom'
+  clipHalf: 'full' | 'top' | 'bottom',
+  splitRatio = 0.5
 ): ClippedBoxProjection {
-  const winStart = clipHalf === 'bottom' ? 0.5 : 0.0;
-  const winEnd = clipHalf === 'top' ? 0.5 : 1.0;
-  const winSpan = winEnd - winStart;
+  const safeSplit = Math.max(0.15, Math.min(0.85, splitRatio));
+  const winStart = clipHalf === 'bottom' ? safeSplit : 0.0;
+  const winEnd = clipHalf === 'top' ? safeSplit : 1.0;
+  const winSpan = Math.max(0.01, winEnd - winStart);
 
   const visTop = Math.max(winStart, top);
   const visBottom = Math.min(winEnd, bottom);
@@ -89,6 +145,8 @@ export interface ResolveVisualProgressParams {
   pack: AlignmentPack | null;
   cursorFrameFloat: number;
   layoutByPage: Record<number, PageLayout>;
+  dualNotation?: boolean;
+  splitRatio?: number;
 }
 
 /**
@@ -107,6 +165,8 @@ export function resolveVisualProgress(
     pack,
     cursorFrameFloat,
     layoutByPage,
+    dualNotation = false,
+    splitRatio = 0.5,
   } = params;
 
   const safePages = Math.max(1, totalPages);
@@ -149,7 +209,8 @@ export function resolveVisualProgress(
     }
   }
 
-  const systems = getSystemsForPage(layoutByPage, activePage);
+  const rawSystems = getSystemsForPage(layoutByPage, activePage);
+  const systems = dualNotation ? expandSystemsForDualNotation(rawSystems) : rawSystems;
   const systemCount = systems.length;
 
   // Check if systems carry valid monotonic start_measure calibration for DTW frame mapping
@@ -222,7 +283,10 @@ export function resolveVisualProgress(
     if (activeSystemIndex + 1 < systemCount) {
       nextCue = { page: activePage, systemBox: systems[activeSystemIndex + 1] };
     } else if (activePage < safePages) {
-      const nextSystems = getSystemsForPage(layoutByPage, activePage + 1);
+      const rawNextSystems = getSystemsForPage(layoutByPage, activePage + 1);
+      const nextSystems = dualNotation
+        ? expandSystemsForDualNotation(rawNextSystems)
+        : rawNextSystems;
       if (nextSystems.length > 0) {
         nextCue = { page: activePage + 1, systemBox: nextSystems[0] };
       }
@@ -230,7 +294,7 @@ export function resolveVisualProgress(
   }
 
   const midY = (systemBox.top + systemBox.bottom) * 0.5;
-  const activeHalf: 'top' | 'bottom' = midY < 0.5 ? 'top' : 'bottom';
+  const activeHalf: 'top' | 'bottom' = midY < splitRatio ? 'top' : 'bottom';
 
   return {
     activePage,

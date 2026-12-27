@@ -191,3 +191,48 @@ export type OfflineSyncItem =
       };
       queuedAt: number;
     };
+
+export type OverlayMode = 'off' | 'staff' | 'dual';
+
+export interface BookInboxFile {
+  filename: string;
+  size_bytes: number;
+  modified_at: string;
+}
+
+export interface BookPieceCandidate {
+  id: string;
+  title: string;
+  composer: string;
+  key_signature: string;
+  start_page: number;
+  end_page: number;
+  include: boolean;
+  is_front_matter: boolean;
+  confidence: number;
+  reason: string;
+}
+
+export interface BookAnalyzeResponse {
+  session_id: string;
+  source_type: 'inbox' | 'upload';
+  source_name: string;
+  page_count: number;
+  detected_method: 'pdf_outline' | 'text_layout_heuristic' | 'manual_fallback';
+  pieces: BookPieceCandidate[];
+}
+
+export interface BookCommitPiecePayload {
+  title: string;
+  composer: string;
+  key_signature: string;
+  tags?: string | string[] | null;
+  start_page: number;
+  end_page: number;
+}
+
+export interface BookCommitResponse {
+  created_count: number;
+  scores: Score[];
+  message: string;
+}

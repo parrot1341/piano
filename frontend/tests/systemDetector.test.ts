@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { detectPageSystems } from '../src/core/systemDetector.ts';
-import { projectToClipHalf, resolveVisualProgress } from '../src/core/visualProgress.ts';
+import {
+  computeSmartSplitRatio,
+  expandSystemsForDualNotation,
+  projectToClipHalf,
+  resolveVisualProgress,
+} from '../src/core/visualProgress.ts';
 import type { AlignmentPack, PageLayout } from '../src/core/types.ts';
 
 function fillRect(
@@ -249,4 +254,102 @@ test('resolveVisualProgress handles single, half with cross-page nextCue, spread
   });
   assert.equal(fbP2.activePage, 2);
   assert.ok(Math.abs(fbP2.activePageProgress - 0.5) < 0.01);
+});
+
+test('expandSystemsForDualNotation extends sparse teaching scores without altering dense classical pages', () => {
+  // Real coordinates from photo-1.jpg (3 dual-notation systems)
+  const photo1 = [
+    { system_index: 0, top: 0.182, bottom: 0.3171, left: 0.1638, right: 0.8875 },
+    { system_index: 1, top: 0.3968, bottom: 0.553, left: 0.1275, right: 0.8788 },
+    { system_index: 2, top: 0.6564, bottom: 0.7669, left: 0.1275, right: 0.8788 },
+  ];
+  const expanded1 = expandSystemsForDualNotation(photo1);
+  assert.ok(expanded1[0].bottom > photo1[0].bottom);
+  assert.ok(expanded1[0].bottom < photo1[1].top);
+  assert.ok(expanded1[1].bottom > photo1[1].bottom);
+  assert.ok(expanded1[1].bottom < photo1[2].top);
+  assert.ok(expanded1[2].bottom > photo1[2].bottom);
+  assert.ok(expanded1[2].bottom <= 0.94);
+
+  // Real coordinates from photo-2.jpg (2 dual-notation systems)
+  const photo2 = [
+    { system_index: 0, top: 0.141, bottom: 0.2522, left: 0.1275, right: 0.8788 },
+    { system_index: 1, top: 0.6088, bottom: 0.7199, left: 0.1275, right: 0.8788 },
+  ];
+  const expanded2 = expandSystemsForDualNotation(photo2);
+  assert.ok(expanded2[0].bottom >= 0.40 && expanded2[0].bottom < 0.60);
+  assert.ok(expanded2[1].bottom >= 0.86 && expanded2[1].bottom <= 0.94);
+
+  // Dense 6-system classical page (small inter-system gap < 0.055) stays untouched
+  const denseClassical = Array.from({ length: 6 }, (_, i) => ({
+    system_index: i,
+    top: Number((0.08 + i * 0.14).toFixed(4)),
+    bottom: Number((0.18 + i * 0.14).toFixed(4)),
+    left: 0.07,
+    right: 0.93,
+  }));
+  const expandedDense = expandSystemsForDualNotation(denseClassical);
+  assert.deepEqual(expandedDense, denseClassical);
+});
+
+test('computeSmartSplitRatio snaps to inter-group gaps and avoids slicing dual-notation rows', () => {
+  const photo1 = [
+    { system_index: 0, top: 0.182, bottom: 0.3171, left: 0.1638, right: 0.8875 },
+    { system_index: 1, top: 0.3968, bottom: 0.553, left: 0.1275, right: 0.8788 },
+    { system_index: 2, top: 0.6564, bottom: 0.7669, left: 0.1275, right: 0.8788 },
+  ];
+  const split1 = computeSmartSplitRatio(photo1, true);
+  assert.ok(split1 > 0.38 && split1 < 0.41, `Expected photo-1 dual split ~0.393, got ${split1}`);
+
+  const photo2 = [
+    { system_index: 0, top: 0.141, bottom: 0.2522, left: 0.1275, right: 0.8788 },
+    { system_index: 1, top: 0.6088, bottom: 0.7199, left: 0.1275, right: 0.8788 },
+  ];
+  const split2 = computeSmartSplitRatio(photo2, true);
+  assert.ok(split2 > 0.50 && split2 < 0.58, `Expected photo-2 dual split ~0.53, got ${split2}`);
+
+  assert.equal(computeSmartSplitRatio([photo1[0]], true), 0.5);
+  assert.equal(computeSmartSplitRatio([], false), 0.5);
+});
+
+test('projectToClipHalf and resolveVisualProgress respect dynamic splitRatio and dualNotation', () => {
+  const splitRatio = 0.393;
+  const topProj = projectToClipHalf(0.182, 0.3888, 'top', splitRatio);
+  assert.equal(topProj.visible, true);
+  assert.ok(topProj.topPct > 40 && topProj.topPct < 50);
+  assert.ok(topProj.topPct + topProj.heightPct <= 100);
+
+  const botHidden = projectToClipHalf(0.182, 0.3888, 'bottom', splitRatio);
+  assert.equal(botHidden.visible, false);
+
+  const botSys = projectToClipHalf(0.3968, 0.6484, 'bottom', splitRatio);
+  assert.equal(botSys.visible, true);
+  assert.ok(botSys.topPct >= 0 && botSys.topPct < 2);
+
+  const layoutByPage: Record<number, PageLayout> = {
+    1: {
+      page: 1,
+      source: 'detected',
+      systems: [
+        { system_index: 0, top: 0.182, bottom: 0.3171, left: 0.1638, right: 0.8875 },
+        { system_index: 1, top: 0.3968, bottom: 0.553, left: 0.1275, right: 0.8788 },
+        { system_index: 2, top: 0.6564, bottom: 0.7669, left: 0.1275, right: 0.8788 },
+      ],
+    },
+  };
+  const vp = resolveVisualProgress({
+    currentPage: 1,
+    totalPages: 1,
+    turnMode: 'half',
+    viewProgress: 0.1,
+    followMode: 'energy_fallback',
+    pack: null,
+    cursorFrameFloat: 0,
+    layoutByPage,
+    dualNotation: true,
+    splitRatio,
+  });
+  assert.equal(vp.activeSystemIndex, 0);
+  assert.equal(vp.activeHalf, 'top');
+  assert.ok(vp.systemBox.bottom > 0.38);
 });

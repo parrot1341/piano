@@ -78,21 +78,22 @@ export class PageTurner {
   public static computeHalfPageView(
     currentPage: number,
     totalPages: number,
-    preTurnNextHalf: boolean
+    preTurnNextHalf: boolean,
+    splitRatio = 0.5
   ): HalfPageView {
     if (preTurnNextHalf && currentPage < totalPages) {
       return {
         topPage: currentPage + 1,
         bottomPage: currentPage,
         isPreTurned: true,
-        splitRatio: 0.5,
+        splitRatio,
       };
     }
     return {
       topPage: currentPage,
       bottomPage: currentPage,
       isPreTurned: false,
-      splitRatio: 0.5,
+      splitRatio,
     };
   }
 }

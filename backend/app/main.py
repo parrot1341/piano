@@ -18,7 +18,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pypdf import PdfReader
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -31,6 +31,11 @@ from .auth import (
     hash_password,
     require_admin,
     verify_password,
+)
+from .book_splitter import (
+    analyze_pdf_book,
+    extract_single_page_pdf_bytes,
+    slice_pdf_to_file,
 )
 from .config import settings
 from .database import Base, SessionLocal, engine, get_db
@@ -55,6 +60,12 @@ from .omr_worker import run_omr_pipeline
 from .schemas import (
     AlignAnchorsUpdate,
     AlignmentPackOut,
+    BookAnalyzeInboxRequest,
+    BookAnalyzeResponse,
+    BookCommitRequest,
+    BookCommitResponse,
+    BookInboxFileOut,
+    BookPieceCandidateOut,
     ExternalImportRequest,
     ExternalImportResponse,
     ExternalSearchItem,
@@ -94,6 +105,10 @@ def _bootstrap_admin() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    settings.pdf_dir.mkdir(parents=True, exist_ok=True)
+    settings.align_dir.mkdir(parents=True, exist_ok=True)
+    settings.inbox_dir.mkdir(parents=True, exist_ok=True)
+    settings.book_sessions_dir.mkdir(parents=True, exist_ok=True)
     Base.metadata.create_all(bind=engine)
     _bootstrap_admin()
     yield
@@ -1053,6 +1068,367 @@ def external_import_score(
         align_status=align_status,
         message=resp_message,
     )
+
+
+# ---------- Songbook Auto-Splitter ----------
+
+_BOOK_SESSION_ID_RE = re.compile(r"^[a-f0-9]{16,64}$")
+
+
+def _cleanup_stale_book_sessions(max_age_hours: int = 24) -> None:
+    sess_dir = settings.book_sessions_dir
+    if not sess_dir.exists():
+        return
+    cutoff = datetime.now(timezone.utc).timestamp() - max_age_hours * 3600
+    for meta_path in sess_dir.glob("*.json"):
+        try:
+            if meta_path.stat().st_mtime >= cutoff:
+                continue
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("source_type") == "upload":
+                src = Path(str(data.get("source_path") or ""))
+                if src.exists() and src.resolve().parent == sess_dir.resolve():
+                    src.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
+        except Exception:
+            continue
+
+
+def _save_book_session(session_id: str, data: dict) -> None:
+    settings.book_sessions_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = settings.book_sessions_dir / f"{session_id}.json"
+    meta_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def _load_book_session(session_id: str, current_user: User) -> dict:
+    if not _BOOK_SESSION_ID_RE.match(session_id or ""):
+        raise HTTPException(status_code=400, detail="无效的拆书会话 ID")
+    meta_path = settings.book_sessions_dir / f"{session_id}.json"
+    if not meta_path.exists():
+        raise HTTPException(status_code=404, detail="拆书会话不存在或已过期，请重新分析")
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=500, detail="拆书会话数据损坏") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=500, detail="拆书会话格式无效")
+    if current_user.role != "admin" and data.get("user_id") != current_user.id:
+        raise HTTPException(status_code=403, detail="无权访问该拆书会话")
+    src = Path(str(data.get("source_path") or ""))
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="源 PDF 文件已不存在，请重新扫描或上传")
+    return data
+
+
+def _delete_book_session(session_id: str, session: dict) -> None:
+    sess_dir = settings.book_sessions_dir.resolve()
+    meta_path = settings.book_sessions_dir / f"{session_id}.json"
+    meta_path.unlink(missing_ok=True)
+    if session.get("source_type") == "upload":
+        src = Path(str(session.get("source_path") or ""))
+        try:
+            if src.exists() and src.resolve().parent == sess_dir:
+                src.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _pieces_to_schema(pieces: list) -> list[BookPieceCandidateOut]:
+    return [
+        BookPieceCandidateOut(
+            id=p.id,
+            title=p.title,
+            composer=p.composer,
+            key_signature=p.key_signature,
+            start_page=p.start_page,
+            end_page=p.end_page,
+            include=p.include,
+            is_front_matter=p.is_front_matter,
+            confidence=p.confidence,
+            reason=p.reason,
+        )
+        for p in pieces
+    ]
+
+
+@app.get("/api/books/inbox", response_model=list[BookInboxFileOut], tags=["books"])
+def list_book_inbox(
+    _current_user: User = Depends(get_current_user),
+):
+    settings.inbox_dir.mkdir(parents=True, exist_ok=True)
+    items: list[tuple[float, BookInboxFileOut]] = []
+    for entry in settings.inbox_dir.iterdir():
+        if not entry.is_file() or entry.suffix.lower() != ".pdf":
+            continue
+        stat = entry.stat()
+        mod_iso = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
+        items.append(
+            (
+                stat.st_mtime,
+                BookInboxFileOut(
+                    filename=entry.name,
+                    size_bytes=stat.st_size,
+                    modified_at=mod_iso,
+                ),
+            )
+        )
+    items.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _ts, item in items]
+
+
+@app.post("/api/books/analyze-inbox", response_model=BookAnalyzeResponse, tags=["books"])
+def analyze_inbox_book(
+    payload: BookAnalyzeInboxRequest,
+    current_user: User = Depends(get_current_user),
+):
+    _cleanup_stale_book_sessions()
+    filename = payload.filename.strip()
+    if (
+        not filename
+        or Path(filename).name != filename
+        or ".." in filename
+        or not filename.lower().endswith(".pdf")
+    ):
+        raise HTTPException(status_code=400, detail="无效的 PDF 文件名")
+
+    inbox_root = settings.inbox_dir.resolve()
+    target = (settings.inbox_dir / filename).resolve()
+    if target.parent != inbox_root or not target.is_file():
+        raise HTTPException(status_code=404, detail="inbox 目录中未找到该 PDF 文件")
+
+    try:
+        page_count, method, pieces = analyze_pdf_book(target)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"解析 PDF 失败：{exc}") from exc
+
+    if page_count <= 0:
+        raise HTTPException(status_code=400, detail="该 PDF 不包含任何页面")
+
+    session_id = uuid.uuid4().hex
+    _save_book_session(
+        session_id,
+        {
+            "session_id": session_id,
+            "user_id": current_user.id,
+            "source_type": "inbox",
+            "source_name": filename,
+            "source_path": str(target),
+            "page_count": page_count,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    return BookAnalyzeResponse(
+        session_id=session_id,
+        source_type="inbox",
+        source_name=filename,
+        page_count=page_count,
+        detected_method=method,
+        pieces=_pieces_to_schema(pieces),
+    )
+
+
+@app.post("/api/books/analyze-upload", response_model=BookAnalyzeResponse, tags=["books"])
+async def analyze_uploaded_book(
+    pdf_file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+):
+    _cleanup_stale_book_sessions()
+    if not pdf_file.filename or not pdf_file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="请上传 PDF 格式的曲集文件")
+
+    settings.book_sessions_dir.mkdir(parents=True, exist_ok=True)
+    session_id = uuid.uuid4().hex
+    temp_pdf = settings.book_sessions_dir / f"{session_id}.pdf"
+    total_written = 0
+    header_sample = bytearray()
+    chunk_size = 1024 * 1024
+
+    try:
+        with temp_pdf.open("wb") as out_fh:
+            while True:
+                chunk = await pdf_file.read(chunk_size)
+                if not chunk:
+                    break
+                if len(header_sample) < 1024:
+                    need = 1024 - len(header_sample)
+                    header_sample.extend(chunk[:need])
+                total_written += len(chunk)
+                if total_written > settings.max_book_pdf_bytes:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"曲集 PDF 超过体积限制（最大 {settings.max_book_pdf_bytes // (1024 * 1024)} MB）",
+                    )
+                out_fh.write(chunk)
+    except HTTPException:
+        temp_pdf.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        temp_pdf.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"保存上传曲集失败：{exc}") from exc
+
+    if total_written == 0 or b"%PDF-" not in bytes(header_sample):
+        temp_pdf.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="上传文件不是有效的 PDF 文件")
+
+    try:
+        page_count, method, pieces = analyze_pdf_book(temp_pdf)
+    except Exception as exc:
+        temp_pdf.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"解析 PDF 失败：{exc}") from exc
+
+    if page_count <= 0:
+        temp_pdf.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="该 PDF 不包含任何页面")
+
+    _save_book_session(
+        session_id,
+        {
+            "session_id": session_id,
+            "user_id": current_user.id,
+            "source_type": "upload",
+            "source_name": Path(pdf_file.filename).name,
+            "source_path": str(temp_pdf),
+            "page_count": page_count,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    return BookAnalyzeResponse(
+        session_id=session_id,
+        source_type="upload",
+        source_name=Path(pdf_file.filename).name,
+        page_count=page_count,
+        detected_method=method,
+        pieces=_pieces_to_schema(pieces),
+    )
+
+
+@app.get("/api/books/sessions/{session_id}/page/{page_num}/pdf", tags=["books"])
+def preview_book_session_page(
+    session_id: str,
+    page_num: int,
+    current_user: User = Depends(get_current_user),
+):
+    session = _load_book_session(session_id, current_user)
+    src = Path(str(session["source_path"]))
+    try:
+        pdf_bytes = extract_single_page_pdf_bytes(src, page_num)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@app.post(
+    "/api/books/sessions/{session_id}/commit",
+    response_model=BookCommitResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["books"],
+)
+def commit_book_split(
+    session_id: str,
+    payload: BookCommitRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    session = _load_book_session(session_id, current_user)
+    src = Path(str(session["source_path"]))
+    total_pages = int(session.get("page_count") or 0)
+
+    for idx, piece in enumerate(payload.pieces, start=1):
+        if piece.start_page < 1 or piece.end_page < piece.start_page or piece.end_page > total_pages:
+            raise HTTPException(
+                status_code=400,
+                detail=f"第 {idx} 首《{piece.title}》页码范围无效：{piece.start_page}-{piece.end_page}（共 {total_pages} 页）",
+            )
+
+    settings.pdf_dir.mkdir(parents=True, exist_ok=True)
+    created_files: list[Path] = []
+    created_scores: list[Score] = []
+    lib_entries: dict[int, UserLibrary] = {}
+
+    try:
+        reader = PdfReader(str(src))
+        book_tag = payload.book_tag.strip()
+        default_composer = payload.default_composer.strip()
+
+        for piece in payload.pieces:
+            pdf_name = f"{uuid.uuid4().hex}.pdf"
+            out_path = settings.pdf_dir / pdf_name
+            pages_written = slice_pdf_to_file(reader, piece.start_page, piece.end_page, out_path)
+            created_files.append(out_path)
+
+            merged_tags: list[str] = []
+            if book_tag:
+                merged_tags.append(book_tag)
+            for t in _split_tags(_join_tags(piece.tags)):
+                if t not in merged_tags:
+                    merged_tags.append(t)
+
+            score = Score(
+                title=piece.title.strip()[:200],
+                composer=(piece.composer.strip() or default_composer)[:160],
+                tags=_join_tags(merged_tags),
+                key_signature=piece.key_signature.strip()[:32],
+                difficulty="",
+                page_count=pages_written,
+                pdf_filename=pdf_name,
+                align_filename=None,
+                omr_status="manual_only",
+                omr_message="从曲集拆分入库（可绑定对齐轨或待 P2 OMR 识别）",
+                visibility=payload.visibility,
+                uploaded_by=current_user.id,
+            )
+            db.add(score)
+            db.flush()
+            created_scores.append(score)
+
+            if payload.add_to_library:
+                entry = UserLibrary(user_id=current_user.id, score_id=score.id)
+                db.add(entry)
+                lib_entries[score.id] = entry
+
+            job = OMRJob(
+                score_id=score.id,
+                status="ready",
+                progress=100,
+                engine="book-split-v1",
+            )
+            db.add(job)
+
+        db.commit()
+        for score in created_scores:
+            db.refresh(score)
+    except HTTPException:
+        db.rollback()
+        for fp in created_files:
+            fp.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        db.rollback()
+        for fp in created_files:
+            fp.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"批量拆分入库失败：{exc}") from exc
+
+    _delete_book_session(session_id, session)
+
+    return BookCommitResponse(
+        created_count=len(created_scores),
+        scores=[_serialize_score(s, lib_entries.get(s.id)) for s in created_scores],
+        message=f"已从《{session.get('source_name', '曲集')}》拆分入库 {len(created_scores)} 首乐谱",
+    )
+
+
+@app.delete("/api/books/sessions/{session_id}", tags=["books"])
+def cancel_book_session(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    session = _load_book_session(session_id, current_user)
+    _delete_book_session(session_id, session)
+    return {"ok": True}
 
 
 # ---------- Personal Library ----------

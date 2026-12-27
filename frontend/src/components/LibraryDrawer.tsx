@@ -19,10 +19,13 @@ import {
   WifiOff,
   HardDrive,
   CloudDownload,
+  FolderOpen,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { formatBytesHuman } from '../core/offlineLogic';
 import {
+  BookAnalyzeResponse,
+  BookInboxFile,
   ExternalSearchItem,
   OMRJob,
   OfflineScoreCacheInfo,
@@ -58,10 +61,11 @@ interface LibraryDrawerProps {
   onRemoveCachedScore: (score: Score) => Promise<void>;
   onCacheVisibleScores: () => Promise<void>;
   onRetryOnline: () => Promise<void>;
+  onOpenBookSplitter: (analysis: BookAnalyzeResponse) => void;
 }
 
 type DrawerTab = 'library' | 'import' | 'admin';
-type ImportMode = 'local' | 'mutopia' | 'url';
+type ImportMode = 'local' | 'book' | 'mutopia' | 'url';
 
 const MUTOPIA_QUICK_PICKS = ['Elise', 'BWV 846', 'Chopin', 'Moonlight'];
 
@@ -89,6 +93,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   onRemoveCachedScore,
   onCacheVisibleScores,
   onRetryOnline,
+  onOpenBookSplitter,
 }) => {
   const [tab, setTab] = useState<DrawerTab>('library');
   const [importMode, setImportMode] = useState<ImportMode>('local');
@@ -109,6 +114,13 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const [alignFile, setAlignFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [importMsg, setImportMsg] = useState<string | null>(null);
+
+  // Songbook splitter state
+  const [inboxFiles, setInboxFiles] = useState<BookInboxFile[]>([]);
+  const [inboxLoading, setInboxLoading] = useState(false);
+  const [bookPdfFile, setBookPdfFile] = useState<File | null>(null);
+  const [bookAnalyzing, setBookAnalyzing] = useState<string | null>(null);
+  const [bookMsg, setBookMsg] = useState<{ text: string; isError?: boolean } | null>(null);
 
   // Mutopia search & import state
   const [mutopiaQuery, setMutopiaQuery] = useState('');
@@ -131,12 +143,72 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const [adminUsers, setAdminUsers] = useState<User[]>([]);
   const [adminJobs, setAdminJobs] = useState<OMRJob[]>([]);
 
+  const loadBookInbox = async () => {
+    setInboxLoading(true);
+    setBookMsg(null);
+    try {
+      const files = await api.listBookInbox();
+      setInboxFiles(files);
+    } catch (err) {
+      setBookMsg({
+        text: err instanceof Error ? err.message : '读取 inbox 目录失败',
+        isError: true,
+      });
+    } finally {
+      setInboxLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (open && tab === 'admin' && user?.role === 'admin' && !isOffline) {
       api.adminListUsers().then(setAdminUsers).catch(() => {});
       api.adminListOmrJobs().then(setAdminJobs).catch(() => {});
     }
   }, [open, tab, user, isOffline]);
+
+  useEffect(() => {
+    if (open && tab === 'import' && importMode === 'book' && user && !isOffline) {
+      void loadBookInbox();
+    }
+  }, [open, tab, importMode, user, isOffline]);
+
+  const handleAnalyzeInboxBook = async (filename: string) => {
+    setBookAnalyzing(filename);
+    setBookMsg(null);
+    try {
+      const res = await api.analyzeInboxBook(filename);
+      onOpenBookSplitter(res);
+    } catch (err) {
+      setBookMsg({
+        text: err instanceof Error ? err.message : '曲集分析失败',
+        isError: true,
+      });
+    } finally {
+      setBookAnalyzing(null);
+    }
+  };
+
+  const handleAnalyzeUploadedBook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bookPdfFile) {
+      setBookMsg({ text: '请先选择需要拆分的曲集 PDF 文件', isError: true });
+      return;
+    }
+    setBookAnalyzing('__upload__');
+    setBookMsg(null);
+    try {
+      const res = await api.analyzeUploadedBook(bookPdfFile);
+      setBookPdfFile(null);
+      onOpenBookSplitter(res);
+    } catch (err) {
+      setBookMsg({
+        text: err instanceof Error ? err.message : '上传分析失败',
+        isError: true,
+      });
+    } finally {
+      setBookAnalyzing(null);
+    }
+  };
 
   if (!open) return null;
 
@@ -750,11 +822,12 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                 <p className="text-sm text-slate-400">请先在上方登录后再导入乐谱。</p>
               ) : (
                 <>
-                  {/* 3-mode import switcher */}
-                  <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-950/70 border border-slate-800">
+                  {/* 4-mode import switcher */}
+                  <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-950/70 border border-slate-800">
                     {(
                       [
                         { key: 'local', label: '本地上传' },
+                        { key: 'book', label: '曲集拆书' },
                         { key: 'mutopia', label: 'Mutopia 曲库' },
                         { key: 'url', label: '直链 URL' },
                       ] as const
@@ -773,6 +846,122 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                       </button>
                     ))}
                   </div>
+
+                  {importMode === 'book' && (
+                    <div className="space-y-3">
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                            <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
+                            NAS inbox 目录曲集
+                          </span>
+                          <button
+                            type="button"
+                            disabled={inboxLoading}
+                            onClick={() => void loadBookInbox()}
+                            className="inline-flex items-center gap-1 text-[11px] text-amber-300 hover:text-amber-200 disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${inboxLoading ? 'animate-spin' : ''}`} />
+                            刷新列表
+                          </button>
+                        </div>
+
+                        <p className="text-[11px] text-slate-500 leading-relaxed">
+                          大文件推荐直接放入飞牛目录 <code className="text-slate-300">/vol1/1000/docker/piano/data/inbox/</code>，无需浏览器上传。
+                        </p>
+
+                        {inboxLoading ? (
+                          <div className="flex items-center gap-2 py-3 text-xs text-slate-400">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                            正在扫描 inbox 目录...
+                          </div>
+                        ) : inboxFiles.length === 0 ? (
+                          <div className="rounded-lg border border-dashed border-slate-700 bg-slate-950/40 px-3 py-3 text-xs text-slate-500">
+                            inbox 目录暂无 PDF 曲集文件
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {inboxFiles.map((f) => {
+                              const isBusy = bookAnalyzing === f.filename;
+                              return (
+                                <div
+                                  key={f.filename}
+                                  className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-800/60 border border-slate-700/70"
+                                >
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-medium text-slate-100 truncate">
+                                      {f.filename}
+                                    </p>
+                                    <p className="text-[11px] text-slate-400 mt-0.5">
+                                      {formatBytesHuman(f.size_bytes)}
+                                    </p>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={bookAnalyzing !== null}
+                                    onClick={() => void handleAnalyzeInboxBook(f.filename)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500 text-slate-950 text-xs font-medium hover:bg-amber-400 disabled:opacity-50 shrink-0"
+                                  >
+                                    {isBusy ? (
+                                      <>
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                        分析中
+                                      </>
+                                    ) : (
+                                      '自动分析'
+                                    )}
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="border-t border-slate-800 pt-3">
+                        <form onSubmit={handleAnalyzeUploadedBook} className="space-y-2.5">
+                          <label className="block text-xs text-slate-300">
+                            或直接上传曲集 PDF（最大 300 MB）
+                          </label>
+                          <input
+                            type="file"
+                            accept="application/pdf,.pdf"
+                            onChange={(e) => setBookPdfFile(e.target.files?.[0] || null)}
+                            className="w-full text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-700 file:text-slate-100"
+                          />
+                          <button
+                            type="submit"
+                            disabled={bookAnalyzing !== null || !bookPdfFile}
+                            className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-slate-100 text-xs font-medium hover:bg-slate-700 disabled:opacity-50"
+                          >
+                            {bookAnalyzing === '__upload__' ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                                正在解析文本层与曲目边界...
+                              </>
+                            ) : (
+                              <>
+                                <BookOpen className="w-3.5 h-3.5 text-amber-400" />
+                                上传并自动分析
+                              </>
+                            )}
+                          </button>
+                        </form>
+                      </div>
+
+                      {bookMsg && (
+                        <p
+                          className={`text-xs rounded-lg px-2.5 py-2 border ${
+                            bookMsg.isError
+                              ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                              : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                          }`}
+                        >
+                          {bookMsg.text}
+                        </p>
+                      )}
+                    </div>
+                  )}
 
                   {importMode === 'local' && (
                     <form onSubmit={handleUpload} className="space-y-3">

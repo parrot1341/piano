@@ -1,6 +1,10 @@
 import {
   AlignmentEvent,
   AlignmentPack,
+  BookAnalyzeResponse,
+  BookCommitPiecePayload,
+  BookCommitResponse,
+  BookInboxFile,
   CURRENT_LAYOUT_VERSION,
   ExternalImportResponse,
   ExternalSearchResponse,
@@ -383,5 +387,62 @@ export const api = {
     request<ExternalImportResponse>('/api/external/import', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  listBookInbox: () =>
+    request<BookInboxFile[]>('/api/books/inbox', { cache: 'no-store' }, { timeoutMs: 5000 }),
+
+  analyzeInboxBook: (filename: string) =>
+    request<BookAnalyzeResponse>('/api/books/analyze-inbox', {
+      method: 'POST',
+      body: JSON.stringify({ filename }),
+    }),
+
+  analyzeUploadedBook: (pdfFile: File) => {
+    const form = new FormData();
+    form.append('pdf_file', pdfFile);
+    return request<BookAnalyzeResponse>('/api/books/analyze-upload', {
+      method: 'POST',
+      body: form,
+    });
+  },
+
+  fetchBookSessionPagePdf: async (sessionId: string, pageNum: number): Promise<ArrayBuffer> => {
+    const headers = buildAuthHeaders();
+    const res = await fetch(
+      `/api/books/sessions/${encodeURIComponent(sessionId)}/page/${pageNum}/pdf`,
+      { headers }
+    );
+    if (!res.ok) {
+      let msg = `预览第 ${pageNum} 页失败 (${res.status})`;
+      try {
+        const data = await res.json();
+        if (data?.detail) msg = data.detail;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(msg, res.status, false);
+    }
+    return res.arrayBuffer();
+  },
+
+  commitBookSplit: (
+    sessionId: string,
+    payload: {
+      pieces: BookCommitPiecePayload[];
+      book_tag: string;
+      default_composer: string;
+      visibility: Visibility;
+      add_to_library: boolean;
+    }
+  ) =>
+    request<BookCommitResponse>(`/api/books/sessions/${encodeURIComponent(sessionId)}/commit`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  cancelBookSession: (sessionId: string) =>
+    request<{ ok: boolean }>(`/api/books/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
     }),
 };

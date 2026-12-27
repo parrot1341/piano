@@ -223,4 +223,59 @@ class ExternalImportResponse(BaseModel):
     message: str = ""
 
 
+class BookInboxFileOut(BaseModel):
+    filename: str
+    size_bytes: int
+    modified_at: str
+
+
+class BookPieceCandidateOut(BaseModel):
+    id: str
+    title: str
+    composer: str = ""
+    key_signature: str = ""
+    start_page: int = Field(..., ge=1)
+    end_page: int = Field(..., ge=1)
+    include: bool = True
+    is_front_matter: bool = False
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    reason: str = ""
+
+
+class BookAnalyzeInboxRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=260)
+
+
+class BookAnalyzeResponse(BaseModel):
+    session_id: str
+    source_type: Literal["inbox", "upload"]
+    source_name: str
+    page_count: int
+    detected_method: Literal["pdf_outline", "text_layout_heuristic", "manual_fallback"]
+    pieces: list[BookPieceCandidateOut] = Field(default_factory=list)
+
+
+class BookCommitPieceIn(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    composer: str = Field(default="", max_length=160)
+    key_signature: str = Field(default="", max_length=32)
+    tags: str | list[str] | None = None
+    start_page: int = Field(..., ge=1)
+    end_page: int = Field(..., ge=1)
+
+
+class BookCommitRequest(BaseModel):
+    pieces: list[BookCommitPieceIn] = Field(..., min_length=1)
+    book_tag: str = Field(default="", max_length=80)
+    default_composer: str = Field(default="", max_length=160)
+    visibility: VisibilityType = "public"
+    add_to_library: bool = True
+
+
+class BookCommitResponse(BaseModel):
+    created_count: int
+    scores: list[ScoreOut] = Field(default_factory=list)
+    message: str = ""
+
+
 TokenResponse.model_rebuild()

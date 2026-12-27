@@ -5,7 +5,11 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { PageTurner } from '../core/pageTurner';
 import { buildFallbackSystems, detectPageSystems } from '../core/systemDetector';
 import { FollowMode, PageLayout, TurnMode } from '../core/types';
-import { VisualProgressState, projectToClipHalf } from '../core/visualProgress';
+import {
+  VisualProgressState,
+  computeSmartSplitRatio,
+  projectToClipHalf,
+} from '../core/visualProgress';
 import { api } from '../api/client';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -18,6 +22,7 @@ interface ScoreViewerProps {
   turnMode: TurnMode;
   preTurnNextHalf: boolean;
   showOverlay: boolean;
+  dualNotation?: boolean;
   isFollowing: boolean;
   followMode: FollowMode;
   confidence: number;
@@ -78,6 +83,7 @@ const PdfPageCanvas: React.FC<{
   pdf: PDFDocumentProxy;
   pageNumber: number;
   clipHalf?: 'top' | 'bottom' | 'full';
+  splitRatio?: number;
   className?: string;
   showOverlay: boolean;
   isFollowing: boolean;
@@ -90,6 +96,7 @@ const PdfPageCanvas: React.FC<{
   pdf,
   pageNumber,
   clipHalf = 'full',
+  splitRatio = 0.5,
   className = '',
   showOverlay,
   isFollowing,
@@ -133,17 +140,20 @@ const PdfPageCanvas: React.FC<{
         const ctx = target.getContext('2d');
         if (!ctx) return;
 
+        const splitPx = Math.max(
+          1,
+          Math.min(viewport.height - 1, Math.round(viewport.height * splitRatio))
+        );
+
         if (clipHalf === 'top') {
-          const halfH = Math.floor(viewport.height / 2);
           target.width = viewport.width;
-          target.height = halfH;
-          ctx.drawImage(offscreen, 0, 0, viewport.width, halfH, 0, 0, viewport.width, halfH);
+          target.height = splitPx;
+          ctx.drawImage(offscreen, 0, 0, viewport.width, splitPx, 0, 0, viewport.width, splitPx);
         } else if (clipHalf === 'bottom') {
-          const halfH = Math.floor(viewport.height / 2);
-          const remH = viewport.height - halfH;
+          const remH = Math.max(1, viewport.height - splitPx);
           target.width = viewport.width;
           target.height = remH;
-          ctx.drawImage(offscreen, 0, halfH, viewport.width, remH, 0, 0, viewport.width, remH);
+          ctx.drawImage(offscreen, 0, splitPx, viewport.width, remH, 0, 0, viewport.width, remH);
         } else {
           target.width = viewport.width;
           target.height = viewport.height;
@@ -166,7 +176,7 @@ const PdfPageCanvas: React.FC<{
         }
       }
     };
-  }, [pdf, pageNumber, clipHalf]);
+  }, [pdf, pageNumber, clipHalf, splitRatio]);
 
   // Measure rendered canvas inside its relative container without affecting Safari flexbox sizing
   useEffect(() => {
@@ -201,7 +211,12 @@ const PdfPageCanvas: React.FC<{
   const tone = getToneClasses(isFollowing, confidence, isPedalHeld);
   const activeProj =
     showOverlay && visualProgress && visualProgress.activePage === pageNumber
-      ? projectToClipHalf(visualProgress.systemBox.top, visualProgress.systemBox.bottom, clipHalf)
+      ? projectToClipHalf(
+          visualProgress.systemBox.top,
+          visualProgress.systemBox.bottom,
+          clipHalf,
+          splitRatio
+        )
       : null;
 
   const cueProj =
@@ -209,7 +224,8 @@ const PdfPageCanvas: React.FC<{
       ? projectToClipHalf(
           visualProgress.nextCue.systemBox.top,
           visualProgress.nextCue.systemBox.bottom,
-          clipHalf
+          clipHalf,
+          splitRatio
         )
       : null;
 
@@ -295,6 +311,7 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
   turnMode,
   preTurnNextHalf,
   showOverlay,
+  dualNotation = false,
   isFollowing,
   followMode,
   confidence,
@@ -448,7 +465,15 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
     );
   }
 
-  const halfView = PageTurner.computeHalfPageView(currentPage, totalPages || pdf.numPages, preTurnNextHalf);
+  const baseHalfView = PageTurner.computeHalfPageView(currentPage, totalPages || pdf.numPages, preTurnNextHalf);
+  const topSplit = computeSmartSplitRatio(layoutByPage[baseHalfView.topPage]?.systems ?? [], dualNotation);
+  const bottomSplit = computeSmartSplitRatio(layoutByPage[baseHalfView.bottomPage]?.systems ?? [], dualNotation);
+  const halfView = PageTurner.computeHalfPageView(
+    currentPage,
+    totalPages || pdf.numPages,
+    preTurnNextHalf,
+    bottomSplit
+  );
   const tone = getToneClasses(isFollowing, confidence, isPedalHeld);
   const railPct = Math.round((visualProgress?.viewProgress ?? 0) * 100);
   const isTopFocused = turnMode === 'half' && showOverlay && visualProgress?.activeHalf === 'top' && !halfView.isPreTurned;
@@ -551,7 +576,8 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
       ) : turnMode === 'half' ? (
         <div className="flex flex-col items-center justify-center h-full w-full px-10 py-3 gap-0">
           <div
-            className={`relative w-full flex-1 flex items-end justify-center overflow-hidden rounded-t-lg transition-shadow ${
+            style={{ flexGrow: Math.max(0.15, topSplit), flexBasis: 0 }}
+            className={`relative w-full min-h-0 flex items-end justify-center overflow-hidden rounded-t-lg transition-shadow ${
               isTopFocused ? 'ring-1 ring-inset ring-emerald-400/45' : ''
             }`}
           >
@@ -559,6 +585,7 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
               pdf={pdf}
               pageNumber={halfView.topPage}
               clipHalf="top"
+              splitRatio={topSplit}
               className="rounded-t-lg shadow-2xl"
               showOverlay={showOverlay}
               isFollowing={isFollowing}
@@ -574,9 +601,10 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
               </span>
             )}
           </div>
-          <div className="w-full max-w-3xl h-0.5 bg-amber-400/70 shadow-sm z-10" />
+          <div className="w-full max-w-3xl h-0.5 bg-amber-400/70 shadow-sm z-10 shrink-0" />
           <div
-            className={`relative w-full flex-1 flex items-start justify-center overflow-hidden rounded-b-lg transition-shadow ${
+            style={{ flexGrow: Math.max(0.15, 1 - bottomSplit), flexBasis: 0 }}
+            className={`relative w-full min-h-0 flex items-start justify-center overflow-hidden rounded-b-lg transition-shadow ${
               isBottomFocused ? 'ring-1 ring-inset ring-emerald-400/45' : ''
             }`}
           >
@@ -584,6 +612,7 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
               pdf={pdf}
               pageNumber={halfView.bottomPage}
               clipHalf="bottom"
+              splitRatio={bottomSplit}
               className="rounded-b-lg shadow-2xl"
               showOverlay={showOverlay}
               isFollowing={isFollowing}

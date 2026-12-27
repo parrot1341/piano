@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     external_timeout_sec: int = 25
     max_pdf_bytes: int = 50 * 1024 * 1024
     max_align_bytes: int = 10 * 1024 * 1024
+    max_book_pdf_bytes: int = 300 * 1024 * 1024
 
     model_config = SettingsConfigDict(env_prefix="PIANO_", env_file=".env", extra="ignore")
 
@@ -42,6 +43,14 @@ class Settings(BaseSettings):
     @property
     def external_sources_path(self) -> Path:
         return self.data_dir / "external_sources.json"
+
+    @property
+    def inbox_dir(self) -> Path:
+        return self.data_dir / "inbox"
+
+    @property
+    def book_sessions_dir(self) -> Path:
+        return self.data_dir / "book_sessions"
 
 
 settings = Settings()

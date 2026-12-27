@@ -20,6 +20,7 @@ import {
   setStoredToken,
 } from './api/client';
 import { AlignCalibratorModal } from './components/AlignCalibratorModal';
+import { BookSplitterModal } from './components/BookSplitterModal';
 import { LibraryDrawer } from './components/LibraryDrawer';
 import { ScoreViewer } from './components/ScoreViewer';
 import { classifySyncError, filterCachedScores } from './core/offlineLogic';
@@ -28,18 +29,21 @@ import { ScoreFollower } from './core/scoreFollower';
 import {
   AlignmentEvent,
   AlignmentPack,
+  BookAnalyzeResponse,
+  BookCommitResponse,
   CURRENT_LAYOUT_VERSION,
   FollowMode,
   MicSensitivity,
   OfflineLibraryPrefPatch,
   OfflineScoreCacheInfo,
   OfflineStorageSummary,
+  OverlayMode,
   PageLayout,
   Score,
   TurnMode,
   User,
 } from './core/types';
-import { resolveVisualProgress } from './core/visualProgress';
+import { computeSmartSplitRatio, resolveVisualProgress } from './core/visualProgress';
 import { MicrophoneAdapter } from './platform/audio';
 import {
   LAYOUT_CACHE_NAME,
@@ -130,13 +134,17 @@ export default function App() {
   const [alignLoading, setAlignLoading] = useState(false);
   const [alignError, setAlignError] = useState<string | null>(null);
   const [calibratorOpen, setCalibratorOpen] = useState(false);
+  const [bookAnalysis, setBookAnalysis] = useState<BookAnalyzeResponse | null>(null);
 
-  // L1 + L2 visual progress overlay state
-  const [showOverlay, setShowOverlay] = useState<boolean>(() => {
+  // L1 + L2 visual progress overlay mode (staff / dual / off)
+  const [overlayMode, setOverlayMode] = useState<OverlayMode>(() => {
     try {
-      return localStorage.getItem(OVERLAY_STORAGE_KEY) !== '0';
+      const raw = localStorage.getItem(OVERLAY_STORAGE_KEY);
+      if (raw === '0' || raw === 'off') return 'off';
+      if (raw === 'dual') return 'dual';
+      return 'staff';
     } catch {
-      return true;
+      return 'staff';
     }
   });
   const [layoutByPage, setLayoutByPage] = useState<Record<number, PageLayout>>({});
@@ -738,16 +746,26 @@ export default function App() {
     setSensitivity(next);
   };
 
-  const toggleOverlay = () => {
-    setShowOverlay((prev) => {
-      const next = !prev;
+  const cycleOverlayMode = () => {
+    setOverlayMode((prev) => {
+      const next: OverlayMode = prev === 'staff' ? 'dual' : prev === 'dual' ? 'off' : 'staff';
       try {
-        localStorage.setItem(OVERLAY_STORAGE_KEY, next ? '1' : '0');
+        localStorage.setItem(OVERLAY_STORAGE_KEY, next);
       } catch {
         // ignore storage errors
       }
       return next;
     });
+  };
+
+  const handleBookCommitted = async (res: BookCommitResponse) => {
+    setBookAnalysis(null);
+    await refreshScores();
+    if (res.scores.length > 0) {
+      handleSelectScore(res.scores[0]);
+    }
+    setDrawerOpen(false);
+    showSyncNotice(res.message);
   };
 
   const handleSaveAnchors = async (pageStartMeasures: number[]) => {
@@ -892,6 +910,15 @@ export default function App() {
     }
   };
 
+  const currentSplitRatio = useMemo(
+    () =>
+      computeSmartSplitRatio(
+        layoutByPage[currentPage]?.systems ?? [],
+        overlayMode === 'dual'
+      ),
+    [layoutByPage, currentPage, overlayMode]
+  );
+
   const visualProgress = useMemo(() => {
     if (!activeScore) return null;
     return resolveVisualProgress({
@@ -903,6 +930,8 @@ export default function App() {
       pack: alignPack,
       cursorFrameFloat,
       layoutByPage,
+      dualNotation: overlayMode === 'dual',
+      splitRatio: currentSplitRatio,
     });
   }, [
     activeScore,
@@ -914,6 +943,8 @@ export default function App() {
     followMode,
     cursorFrameFloat,
     layoutByPage,
+    overlayMode,
+    currentSplitRatio,
   ]);
 
   const confDotClass =
@@ -995,7 +1026,8 @@ export default function App() {
           totalPages={totalPages}
           turnMode={turnMode}
           preTurnNextHalf={preTurnNextHalf}
-          showOverlay={showOverlay}
+          showOverlay={overlayMode !== 'off'}
+          dualNotation={overlayMode === 'dual'}
           isFollowing={isFollowing}
           followMode={alignPack ? 'dtw' : followMode}
           confidence={confidence}
@@ -1065,7 +1097,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => changeTurnMode('half')}
-              title="半页预翻（推荐）"
+              title="半页预翻（推荐，按行隙智能切分）"
               className={`p-1.5 rounded-lg ${
                 turnMode === 'half' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
               }`}
@@ -1084,19 +1116,27 @@ export default function App() {
             </button>
           </div>
 
-          {/* Visual overlay toggle */}
+          {/* Visual overlay mode cycle: staff -> dual -> off */}
           <button
             type="button"
-            onClick={toggleOverlay}
-            title="显示/隐藏谱面进度高亮与光标"
+            onClick={cycleOverlayMode}
+            title="切换谱面光标模式（仅五线谱 / 双谱联动 / 关闭）"
             className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
-              showOverlay
+              overlayMode === 'dual'
+                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                : overlayMode === 'staff'
                 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                 : 'bg-slate-800 text-slate-400 hover:text-slate-200'
             }`}
           >
             <ScanLine className="w-3.5 h-3.5" />
-            <span>{showOverlay ? '光标:开' : '光标:关'}</span>
+            <span>
+              {overlayMode === 'dual'
+                ? '光标:双谱'
+                : overlayMode === 'staff'
+                ? '光标:五线'
+                : '光标:关'}
+            </span>
           </button>
 
           {/* Mic sensitivity cycle */}
@@ -1188,6 +1228,14 @@ export default function App() {
         onRemoveCachedScore={handleRemoveCachedScore}
         onCacheVisibleScores={handleCacheVisibleScores}
         onRetryOnline={handleRetryOnline}
+        onOpenBookSplitter={(analysis) => setBookAnalysis(analysis)}
+      />
+
+      {/* Songbook Auto-Splitter Modal */}
+      <BookSplitterModal
+        analysis={bookAnalysis}
+        onClose={() => setBookAnalysis(null)}
+        onCommitted={handleBookCommitted}
       />
 
       {/* Page-Measure & System Anchor Calibration Modal */}

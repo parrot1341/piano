@@ -138,12 +138,18 @@ npm run build
 4. **传统钢琴与反复记号**：踩延音踏板保持期间由衰减冻结保护防止游标漂移；不同来源 MIDI 对反复记号处理不一（例如 Mutopia《致爱丽丝》未展开反复、1/8 弱起小节计为 `M1`），验证纯跟弹精度建议优先使用无反复无弱起的 **BWV 846**。
 5. **无 Alembic 的 SQLite 兼容性**：对齐特征包与布局 JSON 独立存储于 `/data/uploads/align/`，升级无需手动迁移飞牛上的 `piano.db`；后续若修改行检测算法，同步递增 `CURRENT_LAYOUT_VERSION` 即可自动刷新旧缓存。
 6. **密钥与数据安全**：本仓库为 Public，`.env`、`data/`、`caddy_data/`、`caddy_config/` 已在 `.gitignore` 中忽略；部署后请及时修改默认密钥/密码并定期备份 `./data`。
+7. **PWA 离线运行注意事项**：当前 `vite.config.ts` 的 `globPatterns` 尚未包含 `.mjs`（`pdf.worker.min.mjs` 约 1.37 MB），且 `/api/scores`、`/api/auth/me` 未做离线镜像；详见下方 **P1.5** 开发计划。
 
 ---
 
 ## 后续开发计划（Roadmap）
 
 1. **P1 — 外部渠道下载并入库**：后端新增 `backend/app/importers/`（直链 URL 导入 + Mutopia 公有领域搜索一键配对拉取 PDF & MIDI），支持可选 `HTTP_PROXY`/`HTTPS_PROXY` 代理环境变量、URL 去重、魔数校验与 SSRF 防护；前端在「导入扫描谱」Tab 内新增「外部导入」子选项。
-2. **P2 — 阶段 3（OMR 扫描谱自动识别）**：在 x86_64 飞牛上以独立容器接入 **Homr / oemer / Audiveris**，升级 `omr_worker.py` 完成「扫描版 PDF → 纠偏去噪 → MusicXML → 复用 `build_alignment_pack`」。
-3. **P3 — 练琴体验与运维优化**：反复记号展开策略、行级边界可视化拖拽微调（解决紧凑排版末行紧贴底栏问题）、示范音频导入（Audio-to-Audio Chroma 模板）、可选 GitHub Actions 自动推送 x64 镜像至 GHCR。
-4. **P4 — 阶段 4（演奏打分与原生迁移）**：基于已预留的 `AlignmentEvent` 与 `practice_sessions` 实现独立 `ScoringEngine`；按需通过 **Capacitor** 套壳（替换为 `AVAudioEngine`）或基于 OpenAPI 契约重写原生 **SwiftUI** 客户端。
+2. **P1.5 — PWA 完整离线运行支持**（预估 < 1 天）：
+   - 修复 Workbox 预缓存 `globPatterns` 补入 `.mjs`（并提高 `maximumFileSizeToCacheInBytes` 至 3 MB 以上以容纳 `pdf.worker.min.mjs`）。
+   - 为 `NetworkFirst` 缓存增加 `networkTimeoutSeconds: 3` 与 `ignoreSearch`（避免 `?v=...` 查询参数导致离线命中失败）。
+   - 将曲库列表元数据（`/api/scores`）与登录用户信息镜像至 `localStorage`/`IndexedDB`，断网时不误清 token，自动降级为只读离线曲库。
+   - 增加「离线可用」徽章、主动「缓存到本地」按钮、顶部离线提示、`navigator.storage.persist()` 持久化请求，以及离线练习日志/页码偏好补传队列。
+3. **P2 — 阶段 3（OMR 扫描谱自动识别）**：在 x86_64 飞牛上以独立容器接入 **Homr / oemer / Audiveris**，升级 `omr_worker.py` 完成「扫描版 PDF → 纠偏去噪 → MusicXML → 复用 `build_alignment_pack`」。
+4. **P3 — 练琴体验与运维优化**：反复记号展开策略、行级边界可视化拖拽微调（解决紧凑排版末行紧贴底栏问题）、示范音频导入（Audio-to-Audio Chroma 模板）、可选 GitHub Actions 自动推送 x64 镜像至 GHCR。
+5. **P4 — 阶段 4（演奏打分与原生迁移）**：基于已预留的 `AlignmentEvent` 与 `practice_sessions` 实现独立 `ScoringEngine`；按需通过 **Capacitor** 套壳（替换为 `AVAudioEngine`）或基于 OpenAPI 契约重写原生 **SwiftUI** 客户端。

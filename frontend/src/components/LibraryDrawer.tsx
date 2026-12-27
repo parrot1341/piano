@@ -12,6 +12,7 @@ import {
   Globe,
   Shield,
   Music,
+  Link2,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { OMRJob, Score, User, Visibility } from '../core/types';
@@ -28,6 +29,7 @@ interface LibraryDrawerProps {
   onSearchChange: (q: string) => void;
   onSelectScore: (score: Score) => void;
   onRefreshScores: () => Promise<void>;
+  onScoreUpdated?: (score: Score) => void;
   onAuthChange: (user: User | null, token?: string | null) => void;
 }
 
@@ -45,9 +47,12 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   onSearchChange,
   onSelectScore,
   onRefreshScores,
+  onScoreUpdated,
   onAuthChange,
 }) => {
   const [tab, setTab] = useState<DrawerTab>('library');
+  const [alignBusyId, setAlignBusyId] = useState<number | null>(null);
+  const [alignFeedback, setAlignFeedback] = useState<string | null>(null);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -147,6 +152,22 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const handleRetryOmr = async (score: Score) => {
     await api.retryOmr(score.id);
     await onRefreshScores();
+  };
+
+  const handleBindAlignTrack = async (score: Score, file: File | null) => {
+    if (!file) return;
+    setAlignBusyId(score.id);
+    setAlignFeedback(null);
+    try {
+      const updated = await api.uploadAlignTrack(score.id, file);
+      setAlignFeedback(`《${updated.title}》对齐轨已更新，可启用精准跟弹`);
+      await onRefreshScores();
+      onScoreUpdated?.(updated);
+    } catch (err) {
+      setAlignFeedback(err instanceof Error ? err.message : '对齐轨上传失败');
+    } finally {
+      setAlignBusyId(null);
+    }
   };
 
   const toggleUserActive = async (u: User) => {
@@ -342,6 +363,12 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                 </button>
               </div>
 
+              {alignFeedback && (
+                <p className="text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 border border-amber-500/40 text-amber-300">
+                  {alignFeedback}
+                </p>
+              )}
+
               {/* List */}
               <div className="space-y-2 pt-1">
                 {scores.length === 0 ? (
@@ -350,6 +377,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                   scores.map((score) => {
                     const isActive = score.id === activeScoreId;
                     const canManage = user && (user.role === 'admin' || score.uploaded_by === user.id);
+                    const isAlignBusy = alignBusyId === score.id;
                     return (
                       <div
                         key={score.id}
@@ -394,6 +422,28 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                             )}
                             {canManage && (
                               <>
+                                <label
+                                  title={score.has_alignment_track ? '更新对齐轨' : '绑定对齐轨'}
+                                  className={`p-1.5 rounded-lg cursor-pointer ${
+                                    isAlignBusy
+                                      ? 'text-amber-300 opacity-50 pointer-events-none'
+                                      : score.has_alignment_track
+                                      ? 'text-emerald-400 hover:bg-slate-700'
+                                      : 'text-slate-400 hover:bg-slate-700 hover:text-amber-300'
+                                  }`}
+                                >
+                                  <Link2 className="w-3.5 h-3.5" />
+                                  <input
+                                    type="file"
+                                    accept=".mid,.midi,.musicxml,.xml,.mxl,.json"
+                                    className="hidden"
+                                    onChange={(e) => {
+                                      const file = e.target.files?.[0] || null;
+                                      e.target.value = '';
+                                      handleBindAlignTrack(score, file);
+                                    }}
+                                  />
+                                </label>
                                 <button
                                   type="button"
                                   title="重试识别"

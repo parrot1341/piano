@@ -37,6 +37,14 @@ export default defineConfig({
               expiration: { maxEntries: 30, maxAgeSeconds: 60 * 60 * 24 * 30 },
             },
           },
+          {
+            urlPattern: /\/api\/scores\/\d+\/align-pack/,
+            handler: 'NetworkFirst',
+            options: {
+              cacheName: 'piano-align-packs',
+              expiration: { maxEntries: 30, maxAgeSeconds: 60 * 60 * 24 * 30 },
+            },
+          },
         ],
       },
     }),

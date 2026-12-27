@@ -36,6 +36,10 @@ export class PageTurner {
     this.config = { ...DEFAULT_TURNER_CONFIG, ...config };
   }
 
+  public resetCooldown(): void {
+    this.lastTurnAt = 0;
+  }
+
   public evaluate(params: {
     currentPage: number;
     totalPages: number;

@@ -1,6 +1,8 @@
 export type TurnMode = 'single' | 'half' | 'spread';
 export type UserRole = 'admin' | 'user';
 export type Visibility = 'public' | 'private';
+export type FollowMode = 'dtw' | 'energy_fallback';
+export type MicSensitivity = 'low' | 'normal' | 'high';
 
 export interface User {
   id: number;
@@ -30,6 +32,31 @@ export interface Score {
   preferred_turn_mode: TurnMode;
   last_page: number;
   pdf_url: string;
+  align_pack_url?: string | null;
+}
+
+export interface PageAnchor {
+  page: number;
+  start_frame: number;
+  end_frame: number;
+  start_measure: number;
+  end_measure: number;
+}
+
+export interface AlignmentPack {
+  version: number;
+  score_id: number;
+  source_type: string;
+  hop_ms: number;
+  total_frames: number;
+  total_duration_sec: number;
+  total_measures: number;
+  page_count: number;
+  page_anchors: PageAnchor[];
+  chroma_frames: number[][];
+  frame_measures: number[];
+  frame_beats: number[];
+  frame_onsets: number[];
 }
 
 export interface OMRJob {
@@ -53,12 +80,15 @@ export interface AlignmentEvent {
   beat_offset: number;
   confidence: number;
   detected_chroma?: number[];
+  global_frame?: number;
+  matched_page?: number;
 }
 
 export interface AudioFrame {
   tsMs: number;
   rms: number;
-  chroma: number[]; // length 12, pitch classes C..B normalized to 0..1
+  chroma: number[]; // length 12, pitch classes C..B normalized to 0..1 (L2)
+  onset?: number;   // normalized spectral flux attack weight [0, 1]
 }
 
 export interface HalfPageView {

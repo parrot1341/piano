@@ -1,4 +1,12 @@
-import { AlignmentEvent, OMRJob, Score, TurnMode, User, Visibility } from '../core/types';
+import {
+  AlignmentEvent,
+  AlignmentPack,
+  OMRJob,
+  Score,
+  TurnMode,
+  User,
+  Visibility,
+} from '../core/types';
 
 const TOKEN_KEY = 'piano_auth_token';
 
@@ -117,6 +125,23 @@ export const api = {
     if (!res.ok) throw new Error('无法加载乐谱 PDF');
     return res.arrayBuffer();
   },
+
+  getAlignPack: (scoreId: number, cacheKey?: string) => {
+    const qs = cacheKey ? `?v=${encodeURIComponent(cacheKey)}` : '';
+    return request<AlignmentPack>(`/api/scores/${scoreId}/align-pack${qs}`);
+  },
+
+  uploadAlignTrack: (scoreId: number, alignFile: File) => {
+    const form = new FormData();
+    form.append('align_file', alignFile);
+    return request<Score>(`/api/scores/${scoreId}/align`, { method: 'POST', body: form });
+  },
+
+  updateAlignAnchors: (scoreId: number, pageStartMeasures: number[]) =>
+    request<AlignmentPack>(`/api/scores/${scoreId}/align-anchors`, {
+      method: 'PUT',
+      body: JSON.stringify({ page_start_measures: pageStartMeasures }),
+    }),
 
   savePracticeSession: (payload: {
     score_id: number;

@@ -21,6 +21,7 @@ from pypdf import PdfReader
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from .align_builder import build_alignment_pack, reanchor_alignment_pack
 from .auth import (
     create_access_token,
     get_current_user,
@@ -34,6 +35,8 @@ from .database import Base, SessionLocal, engine, get_db
 from .models import OMRJob, PracticeSession, Score, User, UserLibrary
 from .omr_worker import run_omr_pipeline
 from .schemas import (
+    AlignAnchorsUpdate,
+    AlignmentPackOut,
     LibraryPreferenceUpdate,
     LoginRequest,
     OMRJobOut,
@@ -100,6 +103,10 @@ def _join_tags(tags: list[str] | str | None) -> str:
     return ",".join(t.strip() for t in tags if t.strip())
 
 
+def _align_pack_path(score_id: int) -> Path:
+    return settings.align_dir / f"score_{score_id}.align.json"
+
+
 def _serialize_score(score: Score, lib_entry: UserLibrary | None) -> ScoreOut:
     return ScoreOut(
         id=score.id,
@@ -120,6 +127,7 @@ def _serialize_score(score: Score, lib_entry: UserLibrary | None) -> ScoreOut:
         preferred_turn_mode=(lib_entry.preferred_turn_mode if lib_entry else "half"),
         last_page=(lib_entry.last_page if lib_entry else 1),
         pdf_url=f"/api/scores/{score.id}/pdf",
+        align_pack_url=(f"/api/scores/{score.id}/align-pack" if score.align_filename else None),
     )
 
 
@@ -400,6 +408,7 @@ def delete_score(
     (settings.pdf_dir / score.pdf_filename).unlink(missing_ok=True)
     if score.align_filename:
         (settings.align_dir / score.align_filename).unlink(missing_ok=True)
+    _align_pack_path(score.id).unlink(missing_ok=True)
 
     db.delete(score)
     db.commit()
@@ -427,6 +436,156 @@ def get_score_pdf(
         media_type="application/pdf",
         filename=f"{score.title}.pdf",
     )
+
+
+def _load_or_build_align_pack(score: Score, db: Session) -> dict:
+    pack_path = _align_pack_path(score.id)
+    target_pages = max(1, score.page_count or 1)
+
+    if pack_path.exists():
+        try:
+            pack = json.loads(pack_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            pack = None
+        if isinstance(pack, dict) and pack.get("chroma_frames"):
+            if int(pack.get("page_count", 0)) != target_pages:
+                pack = reanchor_alignment_pack(pack, target_pages)
+                pack_path.write_text(json.dumps(pack, ensure_ascii=False), encoding="utf-8")
+            return pack
+
+    if not score.align_filename:
+        raise HTTPException(status_code=404, detail="该乐谱尚未绑定对齐轨")
+
+    source_path = settings.align_dir / score.align_filename
+    if not source_path.exists():
+        raise HTTPException(status_code=404, detail="对齐轨源文件丢失，请重新上传")
+
+    try:
+        pack = build_alignment_pack(
+            source_path=source_path,
+            score_id=score.id,
+            page_count=target_pages,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    pack_path.write_text(json.dumps(pack, ensure_ascii=False), encoding="utf-8")
+    if score.omr_status != "ready":
+        score.omr_status = "ready"
+        score.omr_message = f"对齐特征包已就绪（共 {pack['total_measures']} 小节）"
+        db.commit()
+    return pack
+
+
+@app.get("/api/scores/{score_id}/align-pack", response_model=AlignmentPackOut, tags=["scores"])
+def get_score_align_pack(
+    score_id: int,
+    db: Session = Depends(get_db),
+    current_user: User | None = Depends(get_current_user_optional),
+):
+    score = db.query(Score).filter(Score.id == score_id).first()
+    if not score:
+        raise HTTPException(status_code=404, detail="乐谱不存在")
+    if not _can_view_score(score, current_user):
+        raise HTTPException(status_code=403, detail="无权访问该乐谱对齐数据")
+
+    pack = _load_or_build_align_pack(score, db)
+    return AlignmentPackOut.model_validate(pack)
+
+
+@app.post("/api/scores/{score_id}/align", response_model=ScoreOut, tags=["scores"])
+async def upload_score_align_track(
+    score_id: int,
+    align_file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    score = db.query(Score).filter(Score.id == score_id).first()
+    if not score:
+        raise HTTPException(status_code=404, detail="乐谱不存在")
+    if not _can_edit_score(score, current_user):
+        raise HTTPException(status_code=403, detail="无权更新该乐谱对齐轨")
+
+    if not align_file.filename:
+        raise HTTPException(status_code=400, detail="请选择对齐轨文件")
+
+    ext = Path(align_file.filename).suffix.lower()
+    if ext not in (".mid", ".midi", ".musicxml", ".xml", ".mxl", ".json"):
+        raise HTTPException(
+            status_code=400,
+            detail="对齐轨仅支持 .mid / .midi / .musicxml / .xml / .mxl / .json",
+        )
+
+    content = await align_file.read()
+    if len(content) == 0:
+        raise HTTPException(status_code=400, detail="上传的对齐轨文件为空")
+
+    new_align_name = f"{uuid.uuid4().hex}{ext}"
+    new_align_path = settings.align_dir / new_align_name
+    new_align_path.write_bytes(content)
+
+    try:
+        pack = build_alignment_pack(
+            source_path=new_align_path,
+            score_id=score.id,
+            page_count=max(1, score.page_count or 1),
+        )
+    except Exception as exc:
+        new_align_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"对齐轨解析失败: {exc}") from exc
+
+    old_align_name = score.align_filename
+    pack_path = _align_pack_path(score.id)
+    pack_path.write_text(json.dumps(pack, ensure_ascii=False), encoding="utf-8")
+
+    score.align_filename = new_align_name
+    score.omr_status = "ready"
+    score.omr_message = f"对齐特征包已就绪（共 {pack['total_measures']} 小节）"
+    score.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(score)
+
+    if old_align_name and old_align_name != new_align_name:
+        (settings.align_dir / old_align_name).unlink(missing_ok=True)
+
+    lib_entry = (
+        db.query(UserLibrary)
+        .filter(UserLibrary.user_id == current_user.id, UserLibrary.score_id == score_id)
+        .first()
+    )
+    return _serialize_score(score, lib_entry)
+
+
+@app.put("/api/scores/{score_id}/align-anchors", response_model=AlignmentPackOut, tags=["scores"])
+def update_score_align_anchors(
+    score_id: int,
+    payload: AlignAnchorsUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    score = db.query(Score).filter(Score.id == score_id).first()
+    if not score:
+        raise HTTPException(status_code=404, detail="乐谱不存在")
+    if not _can_edit_score(score, current_user):
+        raise HTTPException(status_code=403, detail="无权校准该乐谱页码锚点")
+
+    pack = _load_or_build_align_pack(score, db)
+    target_pages = max(1, score.page_count or 1)
+    try:
+        updated_pack = reanchor_alignment_pack(
+            pack=pack,
+            page_count=target_pages,
+            page_start_measures=payload.page_start_measures,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    _align_pack_path(score.id).write_text(
+        json.dumps(updated_pack, ensure_ascii=False), encoding="utf-8"
+    )
+    score.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    return AlignmentPackOut.model_validate(updated_pack)
 
 
 @app.post("/api/scores/{score_id}/omr/retry", response_model=OMRJobOut, tags=["omr"])

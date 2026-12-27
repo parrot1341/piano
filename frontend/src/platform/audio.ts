@@ -1,17 +1,234 @@
 import { AudioFrame } from '../core/types';
 
 /**
+ * Self-contained AudioWorkletProcessor code (plain JS, zero external deps).
+ * Performs 5-tap anti-aliasing low-pass filtering + 4x downsampling (e.g. 48k -> 12k),
+ * 2048-point Radix-2 FFT (~5.86 Hz/bin), per-bin noise-floor subtraction,
+ * CLP log compression, half-wave rectified spectral flux onset detection,
+ * and 12-dim L2-normalized Chroma output every ~80 ms.
+ */
+const WORKLET_SOURCE = `
+class PianoChromaProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.fftSize = 2048;
+    this.halfBins = 1024;
+    this.downsampleFactor = 4;
+    this.downSampleRate = sampleRate / this.downsampleFactor;
+    this.hopSamples = Math.max(128, Math.round(this.downSampleRate * 0.08));
+    this.binHz = this.downSampleRate / this.fftSize;
+
+    // 5-tap FIR low-pass anti-aliasing filter (sum = 1.0)
+    this.fir = new Float32Array([0.0625, 0.25, 0.375, 0.25, 0.0625]);
+    this.firHist = new Float32Array(5);
+    this.firCount = 0;
+    this.decimCounter = 0;
+
+    // Ring buffer for downsampled signal
+    this.ring = new Float32Array(this.fftSize);
+    this.ringWrite = 0;
+    this.samplesSinceHop = 0;
+    this.hopEnergySum = 0;
+    this.hopEnergyCount = 0;
+
+    // Precompute Hann window & FFT tables
+    this.window = new Float32Array(this.fftSize);
+    for (let i = 0; i < this.fftSize; i++) {
+      this.window[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (this.fftSize - 1)));
+    }
+    this.re = new Float32Array(this.fftSize);
+    this.im = new Float32Array(this.fftSize);
+    this.bitRev = new Uint16Array(this.fftSize);
+    for (let i = 0; i < this.fftSize; i++) {
+      let x = i;
+      let r = 0;
+      for (let b = 0; b < 11; b++) {
+        r = (r << 1) | (x & 1);
+        x >>= 1;
+      }
+      this.bitRev[i] = r;
+    }
+
+    // Spectral state for noise floor and flux onset
+    this.noiseFloor = new Float32Array(this.halfBins);
+    this.prevLogMag = new Float32Array(this.halfBins);
+    this.binPitchClass = new Int8Array(this.halfBins);
+    this.binPitchClass.fill(-1);
+    for (let k = 1; k < this.halfBins; k++) {
+      const hz = k * this.binHz;
+      if (hz >= 55 && hz <= 4200) {
+        const midi = 69 + 12 * Math.log2(hz / 440);
+        this.binPitchClass[k] = ((Math.round(midi) % 12) + 12) % 12;
+      }
+    }
+    this.hasPrev = false;
+  }
+
+  fftInPlace() {
+    const N = this.fftSize;
+    const re = this.re;
+    const im = this.im;
+    for (let i = 0; i < N; i++) {
+      const j = this.bitRev[i];
+      if (j > i) {
+        const tr = re[i]; re[i] = re[j]; re[j] = tr;
+        const ti = im[i]; im[i] = im[j]; im[j] = ti;
+      }
+    }
+    for (let size = 2; size <= N; size <<= 1) {
+      const half = size >> 1;
+      const angleStep = (-2 * Math.PI) / size;
+      const wMulRe = Math.cos(angleStep);
+      const wMulIm = Math.sin(angleStep);
+      for (let start = 0; start < N; start += size) {
+        let wRe = 1.0;
+        let wIm = 0.0;
+        for (let k = 0; k < half; k++) {
+          const i1 = start + k;
+          const i2 = i1 + half;
+          const tRe = wRe * re[i2] - wIm * im[i2];
+          const tIm = wRe * im[i2] + wIm * re[i2];
+          re[i2] = re[i1] - tRe;
+          im[i2] = im[i1] - tIm;
+          re[i1] += tRe;
+          im[i1] += tIm;
+          const nwRe = wRe * wMulRe - wIm * wMulIm;
+          wIm = wRe * wMulIm + wIm * wMulRe;
+          wRe = nwRe;
+        }
+      }
+    }
+  }
+
+  emitFrame() {
+    const N = this.fftSize;
+    const re = this.re;
+    const im = this.im;
+    for (let i = 0; i < N; i++) {
+      const idx = (this.ringWrite + i) % N;
+      re[i] = this.ring[idx] * this.window[i];
+      im[i] = 0.0;
+    }
+    this.fftInPlace();
+
+    const chroma = new Float32Array(12);
+    let fluxSum = 0.0;
+    let activeBins = 0;
+    const invNorm = 2.0 / N;
+
+    for (let k = 1; k < this.halfBins; k++) {
+      const pc = this.binPitchClass[k];
+      if (pc < 0) continue;
+      activeBins++;
+
+      const mag = Math.hypot(re[k], im[k]) * invNorm;
+      const fl = this.noiseFloor[k];
+      if (mag < fl) {
+        this.noiseFloor[k] = 0.9 * fl + 0.1 * mag;
+      } else {
+        this.noiseFloor[k] = 0.992 * fl + 0.008 * mag;
+      }
+      const cleanMag = Math.max(0.0, mag - this.noiseFloor[k] * 1.15);
+      const logMag = Math.log1p(25.0 * cleanMag);
+
+      const posFlux = this.hasPrev ? Math.max(0.0, logMag - this.prevLogMag[k]) : 0.0;
+      this.prevLogMag[k] = logMag;
+      fluxSum += posFlux;
+
+      chroma[pc] += 0.55 * logMag + 0.45 * posFlux;
+    }
+    this.hasPrev = true;
+
+    let sumSq = 0.0;
+    for (let i = 0; i < 12; i++) sumSq += chroma[i] * chroma[i];
+    const norm = Math.sqrt(sumSq);
+    const outChroma = new Array(12);
+    if (norm > 1e-8) {
+      for (let i = 0; i < 12; i++) outChroma[i] = Number((chroma[i] / norm).toFixed(4));
+    } else {
+      for (let i = 0; i < 12; i++) outChroma[i] = 0;
+    }
+
+    const rms = this.hopEnergyCount > 0 ? Math.sqrt(this.hopEnergySum / this.hopEnergyCount) : 0;
+    this.hopEnergySum = 0;
+    this.hopEnergyCount = 0;
+
+    const meanFlux = activeBins > 0 ? fluxSum / activeBins : 0;
+    const onset = Math.min(1.0, Math.max(0.0, meanFlux * 16.0));
+
+    this.port.postMessage({
+      rms: Number(rms.toFixed(5)),
+      chroma: outChroma,
+      onset: Number(onset.toFixed(4)),
+    });
+  }
+
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || input.length === 0) return true;
+    const ch = input[0];
+    if (!ch || ch.length === 0) return true;
+
+    for (let i = 0; i < ch.length; i++) {
+      const s = ch[i];
+      this.hopEnergySum += s * s;
+      this.hopEnergyCount++;
+
+      // Shift 5-tap FIR delay line
+      this.firHist[0] = this.firHist[1];
+      this.firHist[1] = this.firHist[2];
+      this.firHist[2] = this.firHist[3];
+      this.firHist[3] = this.firHist[4];
+      this.firHist[4] = s;
+
+      this.decimCounter++;
+      if (this.decimCounter >= this.downsampleFactor) {
+        this.decimCounter = 0;
+        const y =
+          this.fir[0] * this.firHist[0] +
+          this.fir[1] * this.firHist[1] +
+          this.fir[2] * this.firHist[2] +
+          this.fir[3] * this.firHist[3] +
+          this.fir[4] * this.firHist[4];
+        this.ring[this.ringWrite] = y;
+        this.ringWrite = (this.ringWrite + 1) % this.fftSize;
+        this.samplesSinceHop++;
+        if (this.samplesSinceHop >= this.hopSamples) {
+          this.samplesSinceHop = 0;
+          this.emitFrame();
+        }
+      }
+    }
+    return true;
+  }
+}
+
+registerProcessor('piano-chroma-processor', PianoChromaProcessor);
+`;
+
+/**
  * Platform adapter for microphone capture on iPad Safari PWA.
+ * Uses AudioWorklet (4x downsampled 2048-pt FFT, CLP log-chroma + spectral flux onset),
+ * falling back automatically to high-resolution AnalyserNode (fftSize=16384).
  * Can be swapped with a native AVAudioEngine adapter when migrating to iOS/Capacitor.
  */
 export class MicrophoneAdapter {
   private stream: MediaStream | null = null;
   private ctx: AudioContext | null = null;
+  private workletNode: AudioWorkletNode | null = null;
+  private muteGain: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
   private timerId: number | null = null;
+  private blobUrl: string | null = null;
 
   public async start(onFrame: (frame: AudioFrame) => void): Promise<void> {
     if (this.ctx) return;
+
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+      throw new Error(
+        '无法访问麦克风：请使用受信任的 HTTPS 地址打开（Tailscale 域名或已信任根证书的局域网 HTTPS）'
+      );
+    }
 
     // Must be called from a user gesture on iPad Safari
     const stream = await navigator.mediaDevices.getUserMedia({
@@ -23,24 +240,81 @@ export class MicrophoneAdapter {
       video: false,
     });
 
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new AudioCtx();
     if (ctx.state === 'suspended') {
       await ctx.resume();
     }
 
-    const source = ctx.createMediaStreamSource(stream);
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 2048;
-    analyser.smoothingTimeConstant = 0.6;
-    source.connect(analyser);
-
     this.stream = stream;
     this.ctx = ctx;
+
+    const source = ctx.createMediaStreamSource(stream);
+
+    // Primary path: AudioWorklet DSP pipeline
+    if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+      try {
+        const blob = new Blob([WORKLET_SOURCE], { type: 'application/javascript' });
+        const url = URL.createObjectURL(blob);
+        this.blobUrl = url;
+        await ctx.audioWorklet.addModule(url);
+        URL.revokeObjectURL(url);
+        this.blobUrl = null;
+
+        const node = new AudioWorkletNode(ctx, 'piano-chroma-processor');
+        node.port.onmessage = (event: MessageEvent<{ rms: number; chroma: number[]; onset: number }>) => {
+          onFrame({
+            tsMs: Date.now(),
+            rms: event.data.rms,
+            chroma: event.data.chroma,
+            onset: event.data.onset,
+          });
+        };
+
+        // Route through muted gain node so WebKit keeps pulling the worklet graph without feedback
+        const muteGain = ctx.createGain();
+        muteGain.gain.value = 0;
+        source.connect(node);
+        node.connect(muteGain);
+        muteGain.connect(ctx.destination);
+
+        this.workletNode = node;
+        this.muteGain = muteGain;
+        return;
+      } catch {
+        // Fall through to AnalyserNode path if AudioWorklet is blocked
+        if (this.blobUrl) {
+          URL.revokeObjectURL(this.blobUrl);
+          this.blobUrl = null;
+        }
+      }
+    }
+
+    // Fallback path: high-resolution AnalyserNode (fftSize = 16384 => ~2.9 Hz/bin at 48 kHz)
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 16384;
+    analyser.smoothingTimeConstant = 0.35;
+    source.connect(analyser);
     this.analyser = analyser;
 
-    const timeData = new Float32Array(analyser.fftSize);
-    const freqData = new Float32Array(analyser.frequencyBinCount);
+    const timeData = new Float32Array(2048);
+    const freqDb = new Float32Array(analyser.frequencyBinCount);
+    const noiseFloor = new Float32Array(analyser.frequencyBinCount);
+    const prevLogMag = new Float32Array(analyser.frequencyBinCount);
+    let hasPrev = false;
+
+    const binHz = ctx.sampleRate / analyser.fftSize;
+    const binPitchClass = new Int8Array(analyser.frequencyBinCount);
+    binPitchClass.fill(-1);
+    for (let k = 1; k < analyser.frequencyBinCount; k++) {
+      const hz = k * binHz;
+      if (hz >= 55 && hz <= 4200) {
+        const midi = 69 + 12 * Math.log2(hz / 440);
+        binPitchClass[k] = ((Math.round(midi) % 12) + 12) % 12;
+      }
+    }
 
     this.timerId = window.setInterval(() => {
       if (!this.analyser || !this.ctx) return;
@@ -52,13 +326,48 @@ export class MicrophoneAdapter {
       }
       const rms = Math.sqrt(sumSq / timeData.length);
 
-      this.analyser.getFloatFrequencyData(freqData);
-      const chroma = computeSimpleChroma(freqData, this.ctx.sampleRate, this.analyser.fftSize);
+      this.analyser.getFloatFrequencyData(freqDb);
+      const chroma = new Array<number>(12).fill(0);
+      let fluxSum = 0;
+      let activeBins = 0;
+
+      for (let k = 1; k < freqDb.length; k++) {
+        const pc = binPitchClass[k];
+        if (pc < 0) continue;
+        activeBins++;
+
+        const db = freqDb[k];
+        const mag = db > -110 ? Math.pow(10, db / 20) : 0;
+        const fl = noiseFloor[k];
+        if (mag < fl) {
+          noiseFloor[k] = 0.9 * fl + 0.1 * mag;
+        } else {
+          noiseFloor[k] = 0.99 * fl + 0.01 * mag;
+        }
+        const cleanMag = Math.max(0, mag - noiseFloor[k] * 1.15);
+        const logMag = Math.log1p(25 * cleanMag);
+        const posFlux = hasPrev ? Math.max(0, logMag - prevLogMag[k]) : 0;
+        prevLogMag[k] = logMag;
+        fluxSum += posFlux;
+
+        chroma[pc] += 0.55 * logMag + 0.45 * posFlux;
+      }
+      hasPrev = true;
+
+      let cSq = 0;
+      for (let i = 0; i < 12; i++) cSq += chroma[i] * chroma[i];
+      const cNorm = Math.sqrt(cSq);
+      const outChroma =
+        cNorm > 1e-8 ? chroma.map((v) => Number((v / cNorm).toFixed(4))) : new Array<number>(12).fill(0);
+
+      const meanFlux = activeBins > 0 ? fluxSum / activeBins : 0;
+      const onset = Math.min(1, Math.max(0, meanFlux * 16));
 
       onFrame({
         tsMs: Date.now(),
-        rms,
-        chroma,
+        rms: Number(rms.toFixed(5)),
+        chroma: outChroma,
+        onset: Number(onset.toFixed(4)),
       });
     }, 80);
   }
@@ -67,6 +376,19 @@ export class MicrophoneAdapter {
     if (this.timerId !== null) {
       window.clearInterval(this.timerId);
       this.timerId = null;
+    }
+    if (this.workletNode) {
+      this.workletNode.port.onmessage = null;
+      this.workletNode.disconnect();
+      this.workletNode = null;
+    }
+    if (this.muteGain) {
+      this.muteGain.disconnect();
+      this.muteGain = null;
+    }
+    if (this.blobUrl) {
+      URL.revokeObjectURL(this.blobUrl);
+      this.blobUrl = null;
     }
     if (this.stream) {
       this.stream.getTracks().forEach((t) => t.stop());
@@ -78,25 +400,4 @@ export class MicrophoneAdapter {
     }
     this.analyser = null;
   }
-}
-
-function computeSimpleChroma(freqDb: Float32Array, sampleRate: number, fftSize: number): number[] {
-  const chroma = new Array<number>(12).fill(0);
-  const binHz = sampleRate / fftSize;
-
-  // Piano fundamental range roughly A0 (27.5 Hz) to C8 (4186 Hz)
-  for (let i = 1; i < freqDb.length; i++) {
-    const hz = i * binHz;
-    if (hz < 55 || hz > 4200) continue;
-    const db = freqDb[i];
-    if (db < -90) continue;
-
-    const energy = Math.pow(10, db / 20);
-    const midi = 69 + 12 * Math.log2(hz / 440);
-    const pitchClass = ((Math.round(midi) % 12) + 12) % 12;
-    chroma[pitchClass] += energy;
-  }
-
-  const maxVal = Math.max(...chroma, 1e-6);
-  return chroma.map((v) => Number((v / maxVal).toFixed(3)));
 }

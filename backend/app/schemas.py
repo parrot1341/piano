@@ -64,6 +64,35 @@ class ScoreOut(BaseModel):
     preferred_turn_mode: TurnModeType = "half"
     last_page: int = 1
     pdf_url: str
+    align_pack_url: str | None = None
+
+
+class PageAnchorSchema(BaseModel):
+    page: int
+    start_frame: int
+    end_frame: int
+    start_measure: int
+    end_measure: int
+
+
+class AlignmentPackOut(BaseModel):
+    version: int
+    score_id: int
+    source_type: str
+    hop_ms: int
+    total_frames: int
+    total_duration_sec: float
+    total_measures: int
+    page_count: int
+    page_anchors: list[PageAnchorSchema]
+    chroma_frames: list[list[float]]
+    frame_measures: list[int]
+    frame_beats: list[float]
+    frame_onsets: list[float]
+
+
+class AlignAnchorsUpdate(BaseModel):
+    page_start_measures: list[int] = Field(..., min_length=1)
 
 
 class ScoreUpdate(BaseModel):

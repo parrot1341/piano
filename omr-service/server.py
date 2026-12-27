@@ -14,6 +14,8 @@ Endpoints:
 """
 from __future__ import annotations
 
+import importlib.util
+import re
 import shutil
 import subprocess
 import tempfile
@@ -24,6 +26,15 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
 app = FastAPI(title="Piano Studio OMR Service", version="0.1.0")
+
+
+def _has_onnxruntime() -> bool:
+    return importlib.util.find_spec("onnxruntime") is not None
+
+
+def _page_sort_key(path: Path) -> tuple[int, str]:
+    match = re.search(r"-(\d+)\.png$", path.name, flags=re.IGNORECASE)
+    return (int(match.group(1)) if match else 0, path.name)
 
 
 def _clean_score_image(src_png: Path, dst_png: Path, max_chroma: int = 42, max_lum: int = 185) -> None:
@@ -90,22 +101,34 @@ def _run_homr_on_images(images: list[Path], work_dir: Path) -> str:
     homr_bin = shutil.which("homr")
     if not homr_bin:
         raise HTTPException(status_code=503, detail="homr CLI 未安装")
+    if not _has_onnxruntime():
+        raise HTTPException(status_code=503, detail="onnxruntime 未安装，请安装 homr[cpu]")
 
     xml_outputs: list[Path] = []
+    empty_markers = ("No staffs found", "No noteheads or clefs found", "NoStaffDetectedError")
     for img in images:
-        out_dir = work_dir / f"xml_{img.stem}"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        expected_xml = img.with_suffix(".musicxml")
+        expected_xml.unlink(missing_ok=True)
         proc = subprocess.run(
-            [homr_bin, str(img), "--output-dir", str(out_dir)],
+            [homr_bin, "--no-title", str(img)],
+            cwd=str(work_dir),
             capture_output=True,
             text=True,
-            timeout=180,
+            timeout=600,
         )
-        candidates = sorted(out_dir.rglob("*.musicxml")) + sorted(out_dir.rglob("*.xml"))
-        if not candidates:
-            err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
-            raise RuntimeError(f"Homr 未生成 MusicXML（{img.name}）: {err_tail}")
-        xml_outputs.append(candidates[0])
+        if expected_xml.exists() and expected_xml.stat().st_size > 0:
+            xml_outputs.append(expected_xml)
+            continue
+
+        combined = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+        if proc.returncode == 2 and any(marker in combined for marker in empty_markers):
+            continue
+
+        err_tail = combined.strip()[-400:]
+        raise RuntimeError(f"Homr 识别失败（{img.name}, exit={proc.returncode}）: {err_tail}")
+
+    if not xml_outputs:
+        raise RuntimeError("所有页面均未检测到有效五线谱，无法生成 MusicXML")
 
     return _merge_musicxml_pages(xml_outputs)
 
@@ -113,10 +136,12 @@ def _run_homr_on_images(images: list[Path], work_dir: Path) -> str:
 @app.get("/health")
 def health():
     has_homr = shutil.which("homr") is not None
+    has_ort = _has_onnxruntime()
     return {
-        "status": "ok" if has_homr else "degraded",
+        "status": "ok" if (has_homr and has_ort) else "degraded",
         "engine": "homr-v1",
         "homr_installed": has_homr,
+        "onnxruntime_installed": has_ort,
         "pdftoppm_installed": shutil.which("pdftoppm") is not None,
     }
 
@@ -167,7 +192,7 @@ async def render_and_recognize(pdf_file: UploadFile = File(...)):
         if proc.returncode != 0:
             raise HTTPException(status_code=400, detail=f"pdftoppm 失败: {(proc.stderr or proc.stdout)[:300]}")
 
-        raw_pngs = sorted(raw_dir.glob("page-*.png"))
+        raw_pngs = sorted(raw_dir.glob("page-*.png"), key=_page_sort_key)
         if not raw_pngs:
             raise HTTPException(status_code=400, detail="PDF 未渲染出有效页面")
 

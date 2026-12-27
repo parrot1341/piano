@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import sys
 import tempfile
@@ -141,6 +142,56 @@ class TestOMREngineAdapter(unittest.TestCase):
 
         self.assertEqual(max_active, 1)
         self.assertEqual(executed, [10, 20, 30])
+
+    def test_omr_server_invokes_homr_without_output_dir_and_skips_empty_page(self):
+        server_path = Path(__file__).resolve().parents[2] / "omr-service" / "server.py"
+        spec = importlib.util.spec_from_file_location("piano_omr_server_test", server_path)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        server_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(server_mod)
+
+        recorded_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            recorded_cmds.append(list(cmd))
+            img_path = Path(cmd[-1])
+            proc = mock.MagicMock()
+            if img_path.name == "page-1.png":
+                proc.returncode = 2
+                proc.stdout = ""
+                proc.stderr = "No staffs found on any page"
+                return proc
+            img_path.with_suffix(".musicxml").write_text(
+                '<score-partwise><part id="P1"><measure number="1"/></part></score-partwise>',
+                encoding="utf-8",
+            )
+            proc.returncode = 0
+            proc.stdout = ""
+            proc.stderr = ""
+            return proc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            p1 = work / "page-1.png"
+            p2 = work / "page-2.png"
+            p1.write_bytes(b"\x89PNG\r\n\x1a\n")
+            p2.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            with (
+                mock.patch.object(server_mod.shutil, "which", return_value="/usr/local/bin/homr"),
+                mock.patch.object(server_mod, "_has_onnxruntime", return_value=True),
+                mock.patch.object(server_mod.subprocess, "run", side_effect=fake_run),
+            ):
+                xml_text = server_mod._run_homr_on_images([p1, p2], work)
+
+        self.assertEqual(len(recorded_cmds), 2)
+        for cmd in recorded_cmds:
+            self.assertNotIn("--output-dir", cmd)
+            self.assertIn("--no-title", cmd)
+        self.assertIn("<score-partwise>", xml_text)
+        self.assertIn('<measure number="1"', xml_text)
+
 
 
 if __name__ == "__main__":

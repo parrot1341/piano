@@ -1126,6 +1126,14 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                                 <p className="text-xs text-slate-400 mt-0.5">
                                   {score.composer || '未知作曲家'} · {score.page_count || 1} 页
                                 </p>
+                                {score.omr_status === 'failed' && score.omr_message && (
+                                  <p
+                                    title={score.omr_message}
+                                    className="text-[11px] text-rose-300/90 mt-1 line-clamp-2 break-all leading-snug"
+                                  >
+                                    {score.omr_message}
+                                  </p>
+                                )}
                               </div>
                             </button>
 
@@ -2008,14 +2016,32 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                   {adminJobs.slice(0, 12).map((job) => (
                     <div
                       key={job.id}
-                      className="flex items-center justify-between text-xs p-2 rounded bg-slate-800/40"
+                      className="text-xs p-2 rounded bg-slate-800/40"
                     >
-                      <span className="text-slate-300">
-                        乐谱 #{job.score_id} · {job.engine}
-                      </span>
-                      <span className="text-slate-400">
-                        {job.status} ({job.progress}%)
-                      </span>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">
+                          乐谱 #{job.score_id} · {job.engine}
+                        </span>
+                        <span
+                          className={
+                            job.status === 'failed'
+                              ? 'text-rose-300'
+                              : job.status === 'ready'
+                                ? 'text-emerald-300'
+                                : 'text-amber-300'
+                          }
+                        >
+                          {job.status} ({job.progress}%)
+                        </span>
+                      </div>
+                      {job.error_message && (
+                        <p
+                          title={job.error_message}
+                          className="text-[11px] text-rose-300/90 mt-1 break-all line-clamp-3 leading-snug"
+                        >
+                          {job.error_message}
+                        </p>
+                      )}
                     </div>
                   ))}
                 </div>

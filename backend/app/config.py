@@ -28,7 +28,7 @@ class Settings(BaseSettings):
 
     # Optional external OMR microservice (e.g. http://omr:8090 with --profile omr)
     omr_service_url: str | None = None
-    omr_timeout_sec: int = 300
+    omr_timeout_sec: int = 600
 
     model_config = SettingsConfigDict(env_prefix="PIANO_", env_file=".env", extra="ignore")
 

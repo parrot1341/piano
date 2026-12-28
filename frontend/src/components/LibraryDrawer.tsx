@@ -28,6 +28,7 @@ import {
   Square,
   Copy,
   Check,
+  CircleStop,
 } from 'lucide-react';
 import { api } from '../api/client';
 import {
@@ -188,6 +189,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const [adminLogSource, setAdminLogSource] = useState<'omr' | 'backend'>('omr');
   const [adminSyncMsg, setAdminSyncMsg] = useState<string | null>(null);
   const [adminLogCopied, setAdminLogCopied] = useState(false);
+  const [omrCancellingKey, setOmrCancellingKey] = useState<string | null>(null);
   const adminLogTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const handleCopyAdminLogs = async () => {
@@ -753,6 +755,53 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
     await onRefreshScores();
   };
 
+  const handleCancelOmr = async (scoreId: number, titleText?: string) => {
+    const key = `score-${scoreId}`;
+    setOmrCancellingKey(key);
+    try {
+      const res = await api.cancelOmr(scoreId);
+      const msg = res.message || `已停止${titleText ? `《${titleText}》` : `乐谱 #${scoreId}`}的识别任务`;
+      notifyFeedback(msg);
+      if (tab === 'admin') {
+        setAdminSyncMsg(msg);
+        api.adminListOmrJobs().then(setAdminJobs).catch(() => {});
+        void loadAdminOmrDiagnostics(true);
+      }
+      await onRefreshScores();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '停止识别失败';
+      notifyFeedback(msg);
+      if (tab === 'admin') setAdminSyncMsg(msg);
+    } finally {
+      setOmrCancellingKey(null);
+    }
+  };
+
+  const handleCancelAllOmr = async () => {
+    if (
+      !window.confirm('确定停止全部进行中与排队中的 OMR 识别任务吗？已识别完成的乐谱不受影响。')
+    ) {
+      return;
+    }
+    setOmrCancellingKey('all');
+    try {
+      const res = await api.cancelAllOmr();
+      notifyFeedback(res.message || '已停止全部识别任务');
+      if (tab === 'admin') {
+        setAdminSyncMsg(res.message || '已停止全部识别任务');
+        api.adminListOmrJobs().then(setAdminJobs).catch(() => {});
+        void loadAdminOmrDiagnostics(true);
+      }
+      await onRefreshScores();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '停止全部识别失败';
+      notifyFeedback(msg);
+      if (tab === 'admin') setAdminSyncMsg(msg);
+    } finally {
+      setOmrCancellingKey(null);
+    }
+  };
+
   const handleBindAlignTrack = async (score: Score, file: File | null) => {
     if (!file) return;
     setAlignBusyId(score.id);
@@ -783,6 +832,8 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
         return <span className="text-[11px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300">识别中</span>;
       case 'failed':
         return <span className="text-[11px] px-2 py-0.5 rounded bg-rose-500/20 text-rose-300">识别失败</span>;
+      case 'cancelled':
+        return <span className="text-[11px] px-2 py-0.5 rounded bg-slate-700/90 text-amber-200/80">已停止</span>;
       default:
         return <span className="text-[11px] px-2 py-0.5 rounded bg-slate-700 text-slate-300">仅PDF</span>;
     }
@@ -1189,6 +1240,28 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                   </div>
                 )}
 
+                {user && !isOffline && scores.some((s) => s.omr_status === 'pending' || s.omr_status === 'processing') && (
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-200">
+                    <span>
+                      正在识别/排队{' '}
+                      {scores.filter((s) => s.omr_status === 'pending' || s.omr_status === 'processing').length} 首
+                    </span>
+                    <button
+                      type="button"
+                      disabled={omrCancellingKey !== null}
+                      onClick={() => void handleCancelAllOmr()}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-200 hover:bg-rose-500/30 disabled:opacity-40"
+                    >
+                      {omrCancellingKey === 'all' ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <CircleStop className="w-3 h-3" />
+                      )}
+                      停止全部识别
+                    </button>
+                  </div>
+                )}
+
                 {alignFeedback && (
                   <p className="text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 border border-amber-500/40 text-amber-300">
                     {alignFeedback}
@@ -1361,6 +1434,21 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                                         }}
                                       />
                                     </label>
+                                    {(score.omr_status === 'pending' || score.omr_status === 'processing') && (
+                                      <button
+                                        type="button"
+                                        title="停止识别"
+                                        disabled={omrCancellingKey !== null}
+                                        onClick={() => void handleCancelOmr(score.id, score.title)}
+                                        className="p-1.5 rounded-lg text-rose-300 hover:bg-rose-500/20 hover:text-rose-200 disabled:opacity-40"
+                                      >
+                                        {omrCancellingKey === `score-${score.id}` ? (
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        ) : (
+                                          <CircleStop className="w-3.5 h-3.5" />
+                                        )}
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       title="重试识别"
@@ -2308,6 +2396,23 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                       </button>
                     </div>
 
+                    {(adminOmrDiag.health.busy ||
+                      adminJobs.some((j) => j.status === 'pending' || j.status === 'processing')) && (
+                      <button
+                        type="button"
+                        disabled={omrCancellingKey !== null}
+                        onClick={() => void handleCancelAllOmr()}
+                        className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-200 hover:bg-rose-500/30 disabled:opacity-40"
+                      >
+                        {omrCancellingKey === 'all' ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <CircleStop className="w-3 h-3" />
+                        )}
+                        停止全部识别
+                      </button>
+                    )}
+
                     {adminSyncMsg && (
                       <p
                         className="text-[11px] px-2 py-1 rounded bg-slate-900/80 border border-slate-700 text-amber-200 break-all selectable-text"
@@ -2387,17 +2492,32 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                         <span className="text-slate-300">
                           乐谱 #{job.score_id} · {job.engine}
                         </span>
-                        <span
-                          className={
-                            job.status === 'failed'
-                              ? 'text-rose-300'
-                              : job.status === 'ready'
-                                ? 'text-emerald-300'
-                                : 'text-amber-300'
-                          }
-                        >
-                          {job.status} ({job.progress}%)
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={
+                              job.status === 'failed'
+                                ? 'text-rose-300'
+                                : job.status === 'ready'
+                                  ? 'text-emerald-300'
+                                  : job.status === 'cancelled'
+                                    ? 'text-slate-400'
+                                    : 'text-amber-300'
+                            }
+                          >
+                            {job.status} ({job.progress}%)
+                          </span>
+                          {(job.status === 'pending' || job.status === 'processing') && (
+                            <button
+                              type="button"
+                              disabled={omrCancellingKey !== null}
+                              onClick={() => void handleCancelOmr(job.score_id)}
+                              className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-200 hover:bg-rose-500/30 disabled:opacity-40"
+                            >
+                              <CircleStop className="w-2.5 h-2.5" />
+                              停止
+                            </button>
+                          )}
+                        </div>
                       </div>
                       {job.error_message && (
                         <p

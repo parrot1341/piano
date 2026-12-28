@@ -35,10 +35,10 @@ const SENSITIVITY_RMS_GATE: Record<MicSensitivity, number> = {
 const GAMMA = 0.90;
 const TRANS_PENALTY = [0.012, 0.0, 0.018, 0.045] as const;
 const NORMAL_BACK_WIN = 38; // ~3.0s at 80ms hop
-const NORMAL_FWD_WIN = 75;  // ~6.0s at 80ms hop
+const NORMAL_FWD_WIN = 95;  // ~7.6s at 80ms hop (<120 frames/page to avoid rondo teleport)
 const RECOVERY_BACK_WIN = 75;
 const RECOVERY_FWD_WIN = 150;
-const LOW_CONF_RECOVERY_FRAMES = 35; // ~2.8s mismatch before widening local window
+const LOW_CONF_RECOVERY_FRAMES = 28; // ~2.2s mismatch before widening local window
 const PEDAL_HOLD_MIN_FRAMES = 6;     // ~480ms sustained decay without onset
 
 function l2Normalize(vec: number[]): number[] {
@@ -124,10 +124,13 @@ export class ScoreFollower {
   private sensitivity: MicSensitivity = 'normal';
 
   // DTW / Viterbi state
+  private refIsSilent: Uint8Array = new Uint8Array(0);
   private scores: Float64Array = new Float64Array(0);
   private scratchScores: Float64Array = new Float64Array(0);
   private cursorFrame = 0;
   private lowConfFrames = 0;
+  private stagnantActiveFrames = 0;
+  private stagnantAnchorFrame = 0;
   private ambientFloor = 0.003;
 
   // Sustain-pedal decay guard
@@ -185,15 +188,28 @@ export class ScoreFollower {
     if (!pack || pack.total_frames <= 0 || pack.chroma_frames.length === 0) {
       this.refChroma = [];
       this.refOnsets = new Float32Array(0);
+      this.refIsSilent = new Uint8Array(0);
       this.anchors = [];
       this.scores = new Float64Array(0);
       this.scratchScores = new Float64Array(0);
       this.cursorFrame = 0;
+      this.stagnantActiveFrames = 0;
+      this.stagnantAnchorFrame = 0;
       return;
     }
 
     const n = pack.chroma_frames.length;
-    this.refChroma = pack.chroma_frames.map((row) => {
+    this.refIsSilent = new Uint8Array(n);
+    this.refChroma = pack.chroma_frames.map((row, idx) => {
+      let sumSq = 0;
+      for (let k = 0; k < 12; k++) {
+        const v = row[k] || 0;
+        sumSq += v * v;
+      }
+      if (Math.sqrt(sumSq) <= 1e-4) {
+        this.refIsSilent[idx] = 1;
+        return new Float32Array(12);
+      }
       const norm = l2Normalize(row);
       return Float32Array.from(norm);
     });
@@ -227,6 +243,8 @@ export class ScoreFollower {
     }
     this.decayHoldFrames = 0;
     this.lowConfFrames = 0;
+    this.stagnantActiveFrames = 0;
+    this.stagnantAnchorFrame = this.cursorFrame;
     this.prevRms = 0;
     this.prevChroma = new Array<number>(12).fill(0);
   }
@@ -241,6 +259,8 @@ export class ScoreFollower {
     this.fallbackPageProgress = 0;
     this.decayHoldFrames = 0;
     this.lowConfFrames = 0;
+    this.stagnantActiveFrames = 0;
+    this.stagnantAnchorFrame = 0;
     if (this.pack && this.pack.total_frames > 0) {
       this.seedPriorAtPage(this.currentPage);
     } else {
@@ -253,6 +273,7 @@ export class ScoreFollower {
     this.fallbackPageProgress = 0;
     this.decayHoldFrames = 0;
     this.lowConfFrames = 0;
+    this.stagnantActiveFrames = 0;
     if (this.pack && this.pack.total_frames > 0) {
       this.seedPriorAtPage(this.currentPage);
     }
@@ -320,6 +341,8 @@ export class ScoreFollower {
     }
     this.cursorFrame = clamped;
     this.lowConfFrames = 0;
+    this.stagnantActiveFrames = 0;
+    this.stagnantAnchorFrame = clamped;
   }
 
   private processDtwFrame(frame: AudioFrame, pack: AlignmentPack): void {
@@ -371,10 +394,36 @@ export class ScoreFollower {
     }
 
     const inRecovery = this.lowConfFrames >= LOW_CONF_RECOVERY_FRAMES;
-    const backWin = inRecovery ? RECOVERY_BACK_WIN : NORMAL_BACK_WIN;
-    const fwdWin = inRecovery ? RECOVERY_FWD_WIN : NORMAL_FWD_WIN;
-
     const center = Math.round(this.cursorFrame);
+
+    // Detect upcoming empty/OMR-missed reference frames (e.g., missing treble staff measures)
+    const scanEnd = Math.min(n - 1, center + 60);
+    let silentAheadCount = 0;
+    for (let k = center; k <= scanEnd; k++) {
+      if (this.refIsSilent[k] === 1) silentAheadCount += 1;
+    }
+    const nearEmptyGap = silentAheadCount >= 8;
+
+    // Track active stagnation so repeated chords before a bad/empty gap cannot pin the cursor forever
+    if (Math.abs(this.cursorFrame - this.stagnantAnchorFrame) <= 8) {
+      this.stagnantActiveFrames += 1;
+    } else {
+      this.stagnantAnchorFrame = this.cursorFrame;
+      this.stagnantActiveFrames = 0;
+    }
+    const allowBridge = nearEmptyGap || inRecovery || this.stagnantActiveFrames >= 24;
+    const maxFwdBridge = nearEmptyGap ? 90 : 115;
+    const bridgeDiscount = Math.min(0.08, Math.max(0, this.stagnantActiveFrames - 24) * 0.004);
+    const applyPinDecay = this.stagnantActiveFrames >= 24 && (nearEmptyGap || inRecovery);
+    const pinDecay = applyPinDecay ? Math.min(0.18, (this.stagnantActiveFrames - 23) * 0.008) : 0;
+
+    const backWin = inRecovery ? RECOVERY_BACK_WIN : NORMAL_BACK_WIN;
+    const fwdWin = inRecovery
+      ? RECOVERY_FWD_WIN
+      : allowBridge
+        ? Math.max(NORMAL_FWD_WIN, maxFwdBridge)
+        : NORMAL_FWD_WIN;
+
     const winStart = Math.max(0, center - backWin);
     const winEnd = Math.min(n - 1, center + fwdWin);
 
@@ -397,16 +446,36 @@ export class ScoreFollower {
         if (cand > bestPrev) bestPrev = cand;
       }
 
-      // Allow local 1-2 measure skips (e.g., skipping a 1st ending straight into the 2nd ending)
-      const distFromCursor = Math.abs(j - center);
-      if (distFromCursor >= 4 && distFromCursor <= 40) {
-        const skipCand = peakPrevScore - (0.22 + 0.003 * distFromCursor);
-        if (skipCand > bestPrev) bestPrev = skipCand;
+      if (j < center) {
+        const backDist = center - j;
+        if (backDist >= 4 && backDist <= 40) {
+          const skipCand = peakPrevScore - (0.22 + 0.003 * backDist);
+          if (skipCand > bestPrev) bestPrev = skipCand;
+        }
+      } else if (j > center) {
+        const fwdDist = j - center;
+        if (fwdDist >= 4 && fwdDist <= 40) {
+          const skipCand = peakPrevScore - (0.22 + 0.003 * fwdDist);
+          if (skipCand > bestPrev) bestPrev = skipCand;
+        }
+        if (allowBridge && this.refIsSilent[j] === 0 && fwdDist >= 4 && fwdDist <= maxFwdBridge) {
+          const bridgePenalty = Math.max(0.08, 0.16 + 0.0016 * fwdDist - bridgeDiscount);
+          const bridgeCand = peakPrevScore - bridgePenalty;
+          if (bridgeCand > bestPrev) bestPrev = bridgeCand;
+        }
       }
 
-      const rawDot = dot12(this.refChroma[j], liveChroma);
-      const sim = clamp01(rawDot + 0.08 * Math.min(liveOnset, this.refOnsets[j]));
-      const nextScore = GAMMA * bestPrev + (1 - GAMMA) * sim;
+      let sim: number;
+      if (this.refIsSilent[j] === 1) {
+        sim = j >= center && j <= center + 4 ? 0.54 : 0.45;
+      } else {
+        const rawDot = dot12(this.refChroma[j], liveChroma);
+        sim = clamp01(rawDot + 0.08 * Math.min(liveOnset, this.refOnsets[j]));
+      }
+      let nextScore = GAMMA * bestPrev + (1 - GAMMA) * sim;
+      if (applyPinDecay && j <= center + 2) {
+        nextScore = Math.max(0, nextScore - pinDecay);
+      }
       this.scratchScores[j] = nextScore;
 
       const penalized = nextScore - 0.0004 * Math.abs(j - this.cursorFrame);
@@ -428,12 +497,15 @@ export class ScoreFollower {
     }
 
     const confidence = clamp01(0.55 * bestRawScore + 0.45 * bestLocalSim);
+    const canAdvance =
+      confidence >= 0.48 || (nearEmptyGap && bestFrame > this.cursorFrame && confidence >= 0.42);
 
-    if (confidence >= 0.48) {
+    if (canAdvance) {
       this.lowConfFrames = 0;
       const delta = bestFrame - this.cursorFrame;
-      // Allow crisp forward/backward catch-up on ending skips while damping spikes
-      const boundedDelta = Math.max(-22, Math.min(32, delta));
+      // Allow crisp forward catch-up across empty/missed measures while damping backward spikes
+      const maxFwdDelta = nearEmptyGap || inRecovery ? 72 : 32;
+      const boundedDelta = Math.max(-22, Math.min(maxFwdDelta, delta));
       const smoothing = Math.abs(boundedDelta) <= 4 ? 0.85 : 0.65;
       this.cursorFrame = Math.max(0, Math.min(n - 1, this.cursorFrame + boundedDelta * smoothing));
     } else {

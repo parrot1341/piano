@@ -14,6 +14,7 @@ import {
   ExternalImportResponse,
   ExternalSearchResponse,
   ExternalSourceType,
+  OMRCancelResponse,
   OMRDiagnosticsResponse,
   OMRJob,
   PageLayout,
@@ -400,6 +401,20 @@ export const api = {
       `/api/admin/omr-models/sync?download=${download ? 'true' : 'false'}`,
       { method: 'POST' },
       { timeoutMs: download ? 130000 : 15000 }
+    ),
+
+  cancelOmr: (scoreId: number) =>
+    request<OMRCancelResponse>(
+      `/api/scores/${scoreId}/omr/cancel`,
+      { method: 'POST' },
+      { timeoutMs: 10000 }
+    ),
+
+  cancelAllOmr: () =>
+    request<OMRCancelResponse>(
+      '/api/omr/cancel-all',
+      { method: 'POST' },
+      { timeoutMs: 12000 }
     ),
 
   searchExternalScores: (q: string, source: ExternalSourceType = 'mutopia', limit = 15) => {

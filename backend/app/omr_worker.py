@@ -28,6 +28,7 @@ from .omr_engine import (
     call_omr_recognize_images,
     call_omr_recognize_pdf,
     call_omr_recognize_pdf_page,
+    cancel_omr_service_task,
     has_pdftoppm,
     merge_musicxml_pages,
     record_omr_log,
@@ -36,12 +37,46 @@ from .omr_engine import (
 from .omr_preprocess import preprocess_teaching_score_image
 
 
+class _JobCancelled(Exception):
+    """Internal control-flow signal raised when an OMR job is cancelled."""
+
+
+def _restore_score_status_after_cancel(score: Score) -> None:
+    has_pack = bool(score.align_filename) and (
+        settings.align_dir / f"score_{score.id}.align.json"
+    ).exists()
+    if has_pack:
+        score.omr_status = "ready"
+        score.omr_message = "已手动停止重新识别（保留原有对齐轨）"
+    else:
+        score.omr_status = "cancelled"
+        score.omr_message = "已手动停止识别"
+
+
+def _is_job_cancelled(db, job_id: int) -> bool:
+    if _omr_queue.is_cancelled(job_id):
+        return True
+    try:
+        status_row = db.query(OMRJob.status).filter(OMRJob.id == job_id).first()
+        return bool(status_row and status_row[0] == "cancelled")
+    except Exception:
+        return False
+
+
+def _ensure_not_cancelled(db, job_id: int) -> None:
+    if _is_job_cancelled(db, job_id):
+        raise _JobCancelled()
+
+
 def run_omr_pipeline(job_id: int) -> None:
     db = SessionLocal()
     job_started = time.monotonic()
     try:
         job = db.query(OMRJob).filter(OMRJob.id == job_id).first()
         if not job:
+            return
+        if job.status == "cancelled" or _omr_queue.is_cancelled(job_id):
+            record_omr_log(f"Job #{job_id} 启动前已取消，直接跳过")
             return
         score = db.query(Score).filter(Score.id == job.score_id).first()
         if not score:
@@ -60,6 +95,7 @@ def run_omr_pipeline(job_id: int) -> None:
 
         # 1. If an alignment track is already bound, compile it directly (Phase 2 fast path)
         if score.align_filename:
+            _ensure_not_cancelled(db, job_id)
             record_omr_log(
                 f"Job #{job.id} (score #{score.id}《{score.title}》) 编译已绑定对齐轨 {score.align_filename}"
             )
@@ -72,6 +108,7 @@ def run_omr_pipeline(job_id: int) -> None:
                 score_id=score.id,
                 page_count=max(1, score.page_count or 1),
             )
+            _ensure_not_cancelled(db, job_id)
             pack_path = settings.align_dir / f"score_{score.id}.align.json"
             pack_path.write_text(json.dumps(pack, ensure_ascii=False), encoding="utf-8")
 
@@ -107,6 +144,7 @@ def run_omr_pipeline(job_id: int) -> None:
             stats_list: list[dict] = []
 
             if has_pdftoppm():
+                _ensure_not_cancelled(db, job_id)
                 raw_pngs = render_pdf_to_pngs(
                     pdf_path,
                     raw_dir,
@@ -114,11 +152,13 @@ def run_omr_pipeline(job_id: int) -> None:
                     max_pages=max_pages,
                 )
                 for idx, raw_png in enumerate(raw_pngs, start=1):
+                    _ensure_not_cancelled(db, job_id)
                     out_png = clean_dir / f"page-{idx:03d}.png"
                     st = preprocess_teaching_score_image(raw_png, out_png)
                     clean_paths.append(out_png)
                     stats_list.append(st.to_dict())
 
+                _ensure_not_cancelled(db, job_id)
                 job.progress = 55
                 score.omr_message = f"已完成 {len(clean_paths)} 页去色/裁谱预处理，正在识别音符..."
                 db.commit()
@@ -128,12 +168,14 @@ def run_omr_pipeline(job_id: int) -> None:
                     clean_paths,
                     timeout_sec=settings.omr_timeout_sec,
                 )
+                _ensure_not_cancelled(db, job_id)
             else:
                 page_xmls: list[bytes] = []
                 empty_details: list[str] = []
                 engine_name = "homr-v1"
                 fell_back_to_whole_pdf = False
                 for page_num in range(1, max_pages + 1):
+                    _ensure_not_cancelled(db, job_id)
                     job.progress = 20 + int((page_num - 1) * 70 / max_pages)
                     score.omr_message = f"正在识别第 {page_num}/{max_pages} 页（Homr）..."
                     db.commit()
@@ -147,6 +189,7 @@ def run_omr_pipeline(job_id: int) -> None:
                             empty_details=empty_details,
                         )
                     except OMRNotFoundError:
+                        _ensure_not_cancelled(db, job_id)
                         if page_num == 1:
                             record_omr_log(
                                 f"Job #{job.id} OMR 容器不支持单页接口，回退整份 PDF 接口",
@@ -162,6 +205,7 @@ def run_omr_pipeline(job_id: int) -> None:
                             fell_back_to_whole_pdf = True
                             break
                         raise
+                    _ensure_not_cancelled(db, job_id)
                     dt_page = time.monotonic() - t_page
                     if xml_bytes is not None:
                         page_xmls.append(xml_bytes)
@@ -187,6 +231,7 @@ def run_omr_pipeline(job_id: int) -> None:
                         f"Job #{job.id} 已合并 {len(page_xmls)} 页 MusicXML ({len(musicxml_bytes)} B)"
                     )
 
+            _ensure_not_cancelled(db, job_id)
             settings.align_dir.mkdir(parents=True, exist_ok=True)
             align_filename = f"{uuid.uuid4().hex}.musicxml"
             align_path = settings.align_dir / align_filename
@@ -197,6 +242,7 @@ def run_omr_pipeline(job_id: int) -> None:
                 score_id=score.id,
                 page_count=max(1, score.page_count or 1),
             )
+            _ensure_not_cancelled(db, job_id)
             pack_path = settings.align_dir / f"score_{score.id}.align.json"
             pack_path.write_text(json.dumps(pack, ensure_ascii=False), encoding="utf-8")
 
@@ -214,14 +260,40 @@ def run_omr_pipeline(job_id: int) -> None:
             return
 
         # 3. Graceful fallback when no alignment track and no OMR service configured
+        _ensure_not_cancelled(db, job_id)
         job.engine = "stub-v1"
         job.progress = 100
         job.status = "ready"
         score.omr_status = "manual_only"
         score.omr_message = "PDF 已入库（绑定 .mid/.musicxml 对齐轨即可精准跟弹；或启动 --profile omr 并配置 PIANO_OMR_SERVICE_URL 启用自动 OMR）"
         db.commit()
+    except _JobCancelled:
+        db.rollback()
+        job = db.query(OMRJob).filter(OMRJob.id == job_id).first()
+        if job:
+            job.status = "cancelled"
+            job.error_message = "已手动停止识别"
+            score = db.query(Score).filter(Score.id == job.score_id).first()
+            if score:
+                _restore_score_status_after_cancel(score)
+            db.commit()
+        record_omr_log(f"Job #{job_id} 已手动停止 (耗时 {time.monotonic() - job_started:.1f}s)", level="warning")
     except Exception as exc:  # pragma: no cover
         db.rollback()
+        if _is_job_cancelled(db, job_id):
+            job = db.query(OMRJob).filter(OMRJob.id == job_id).first()
+            if job:
+                job.status = "cancelled"
+                job.error_message = "已手动停止识别"
+                score = db.query(Score).filter(Score.id == job.score_id).first()
+                if score:
+                    _restore_score_status_after_cancel(score)
+                db.commit()
+            record_omr_log(
+                f"Job #{job_id} 已手动停止 (中断原任务: {time.monotonic() - job_started:.1f}s)",
+                level="warning",
+            )
+            return
         record_omr_log(
             f"Job #{job_id} 失败 (耗时 {time.monotonic() - job_started:.1f}s): {exc}",
             level="error",
@@ -250,3 +322,159 @@ def enqueue_omr_job(job_id: int) -> bool:
 def enqueue_omr_jobs(job_ids: list[int]) -> int:
     """Queue multiple OMR jobs in order onto the serialized background worker."""
     return _omr_queue.enqueue_many(job_ids)
+
+
+def recover_unfinished_omr_jobs() -> int:
+    """Re-enqueue unfinished pending/processing OMR jobs after a backend restart."""
+    db = SessionLocal()
+    try:
+        unfinished = (
+            db.query(OMRJob)
+            .filter(OMRJob.status.in_(["pending", "processing"]))
+            .order_by(OMRJob.id.asc())
+            .all()
+        )
+        if not unfinished:
+            return 0
+
+        # Keep only the latest unfinished job per score_id; cancel older duplicates
+        latest_by_score: dict[int, OMRJob] = {}
+        duplicates: list[OMRJob] = []
+        for job in unfinished:
+            prev = latest_by_score.get(job.score_id)
+            if prev is not None:
+                duplicates.append(prev)
+            latest_by_score[job.score_id] = job
+
+        for dup in duplicates:
+            dup.status = "cancelled"
+            dup.error_message = "服务重启时已合并至最新识别任务"
+
+        kept_jobs = sorted(latest_by_score.values(), key=lambda j: j.id)
+        kept_ids: list[int] = []
+        for job in kept_jobs:
+            job.status = "pending"
+            job.progress = 0
+            job.error_message = ""
+            kept_ids.append(job.id)
+            score = db.query(Score).filter(Score.id == job.score_id).first()
+            if score:
+                score.omr_status = "pending"
+                score.omr_message = "服务重启后已自动恢复排队识别"
+
+        db.commit()
+        added = enqueue_omr_jobs(kept_ids)
+        record_omr_log(
+            f"启动自动恢复: 共重新入队 {added} 个未完成 OMR 任务（去重取消 {len(duplicates)} 个旧任务）"
+        )
+        return added
+    finally:
+        db.close()
+
+
+def cancel_score_omr_jobs(db, score_id: int) -> dict:
+    """Cancel all pending/processing OMR jobs for a single score and stop active Homr if needed."""
+    jobs = (
+        db.query(OMRJob)
+        .filter(OMRJob.score_id == score_id, OMRJob.status.in_(["pending", "processing"]))
+        .all()
+    )
+    job_ids = [j.id for j in jobs]
+    had_processing = any(j.status == "processing" for j in jobs)
+    for job in jobs:
+        job.status = "cancelled"
+        job.error_message = "已手动停止识别"
+
+    score = db.query(Score).filter(Score.id == score_id).first()
+    score_updated = False
+    if score and score.omr_status in ("pending", "processing"):
+        _restore_score_status_after_cancel(score)
+        score_updated = True
+
+    db.commit()
+
+    q_res = _omr_queue.cancel_jobs(job_ids)
+    stopped_active = False
+    if (had_processing or q_res.get("hit_active")) and (settings.omr_service_url or "").strip():
+        c_res = cancel_omr_service_task(settings.omr_service_url)
+        stopped_active = bool(c_res.get("killed_active_process"))
+
+    cancelled_score_ids = [score_id] if (jobs or score_updated) else []
+    count = len(jobs)
+    msg = (
+        f"已停止乐谱 #{score_id} 的识别任务（共 {count} 个）"
+        if count > 0 or score_updated
+        else f"乐谱 #{score_id} 当前没有进行中或排队中的识别任务"
+    )
+    if stopped_active:
+        msg += "，已立即终止后台 Homr 进程"
+    record_omr_log(msg, level="warning")
+    return {
+        "ok": True,
+        "cancelled_jobs": count,
+        "cancelled_score_ids": cancelled_score_ids,
+        "stopped_active_process": stopped_active,
+        "message": msg,
+    }
+
+
+def cancel_all_omr_jobs(db, owner_id: int | None = None) -> dict:
+    """Cancel pending/processing OMR jobs (all for admin, or owned scores for regular user)."""
+    if owner_id is None:
+        jobs = db.query(OMRJob).filter(OMRJob.status.in_(["pending", "processing"])).all()
+        scores = db.query(Score).filter(Score.omr_status.in_(["pending", "processing"])).all()
+    else:
+        owned_scores = db.query(Score.id).filter(Score.uploaded_by == owner_id).all()
+        owned_ids = [row[0] for row in owned_scores]
+        if owned_ids:
+            jobs = (
+                db.query(OMRJob)
+                .filter(OMRJob.score_id.in_(owned_ids), OMRJob.status.in_(["pending", "processing"]))
+                .all()
+            )
+            scores = (
+                db.query(Score)
+                .filter(Score.id.in_(owned_ids), Score.omr_status.in_(["pending", "processing"]))
+                .all()
+            )
+        else:
+            jobs = []
+            scores = []
+
+    job_ids = [j.id for j in jobs]
+    had_processing = any(j.status == "processing" for j in jobs)
+    score_ids: set[int] = {j.score_id for j in jobs}
+    for job in jobs:
+        job.status = "cancelled"
+        job.error_message = "已手动停止识别"
+    for score in scores:
+        _restore_score_status_after_cancel(score)
+        score_ids.add(score.id)
+
+    db.commit()
+
+    if owner_id is None:
+        q_res = _omr_queue.cancel_all()
+    else:
+        q_res = _omr_queue.cancel_jobs(job_ids)
+
+    stopped_active = False
+    should_kill_remote = (
+        (owner_id is None or had_processing or bool(q_res.get("hit_active")))
+        and bool((settings.omr_service_url or "").strip())
+    )
+    if should_kill_remote:
+        c_res = cancel_omr_service_task(settings.omr_service_url)
+        stopped_active = bool(c_res.get("killed_active_process"))
+
+    msg = f"已停止全部 {len(jobs)} 个识别任务（涉及 {len(score_ids)} 首乐谱）"
+    if stopped_active:
+        msg += "，已立即终止后台 Homr 进程"
+    record_omr_log(msg, level="warning")
+    return {
+        "ok": True,
+        "cancelled_jobs": len(jobs),
+        "cancelled_score_ids": sorted(score_ids),
+        "stopped_active_process": stopped_active,
+        "message": msg,
+    }

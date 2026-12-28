@@ -54,12 +54,29 @@ class PianoChromaProcessor extends AudioWorkletProcessor {
     this.prevLogMag = new Float32Array(this.halfBins);
     this.binPitchClass = new Int8Array(this.halfBins);
     this.binPitchClass.fill(-1);
+    this.binWeight = new Float32Array(this.halfBins);
+    const binMidi = new Int16Array(this.halfBins);
+    binMidi.fill(-1);
+    const semitoneCount = new Uint16Array(128);
     for (let k = 1; k < this.halfBins; k++) {
       const hz = k * this.binHz;
       if (hz >= 55 && hz <= 4200) {
-        const midi = 69 + 12 * Math.log2(hz / 440);
-        this.binPitchClass[k] = ((Math.round(midi) % 12) + 12) % 12;
+        const midi = Math.max(33, Math.min(108, Math.round(69 + 12 * Math.log2(hz / 440))));
+        binMidi[k] = midi;
+        semitoneCount[midi]++;
+        this.binPitchClass[k] = ((midi % 12) + 12) % 12;
       }
+    }
+    for (let k = 1; k < this.halfBins; k++) {
+      const midi = binMidi[k];
+      if (midi < 0) continue;
+      let regWeight = 1.0;
+      if (midi < 36) {
+        regWeight = 0.75;
+      } else if (midi > 84) {
+        regWeight = Math.max(0.45, 1.0 - ((midi - 84) / 24) * 0.55);
+      }
+      this.binWeight[k] = regWeight / Math.max(1, semitoneCount[midi]);
     }
     this.hasPrev = false;
   }
@@ -126,16 +143,16 @@ class PianoChromaProcessor extends AudioWorkletProcessor {
       if (mag < fl) {
         this.noiseFloor[k] = 0.9 * fl + 0.1 * mag;
       } else {
-        this.noiseFloor[k] = 0.992 * fl + 0.008 * mag;
+        this.noiseFloor[k] = 0.997 * fl + 0.003 * mag;
       }
-      const cleanMag = Math.max(0.0, mag - this.noiseFloor[k] * 1.15);
+      const cleanMag = Math.max(0.0, mag - this.noiseFloor[k] * 1.05);
       const logMag = Math.log1p(25.0 * cleanMag);
 
       const posFlux = this.hasPrev ? Math.max(0.0, logMag - this.prevLogMag[k]) : 0.0;
       this.prevLogMag[k] = logMag;
       fluxSum += posFlux;
 
-      chroma[pc] += 0.55 * logMag + 0.45 * posFlux;
+      chroma[pc] += (0.75 * logMag + 0.25 * posFlux) * this.binWeight[k];
     }
     this.hasPrev = true;
 
@@ -422,7 +439,7 @@ export class MicrophoneAdapter {
     // Fallback path: high-resolution AnalyserNode (fftSize = 16384 => ~2.9 Hz/bin at 48 kHz)
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 16384;
-    analyser.smoothingTimeConstant = 0.35;
+    analyser.smoothingTimeConstant = 0.18;
     inputNode.connect(analyser);
     this.analyser = analyser;
 
@@ -435,12 +452,29 @@ export class MicrophoneAdapter {
     const binHz = ctx.sampleRate / analyser.fftSize;
     const binPitchClass = new Int8Array(analyser.frequencyBinCount);
     binPitchClass.fill(-1);
+    const binWeight = new Float32Array(analyser.frequencyBinCount);
+    const binMidi = new Int16Array(analyser.frequencyBinCount);
+    binMidi.fill(-1);
+    const semitoneCount = new Uint16Array(128);
     for (let k = 1; k < analyser.frequencyBinCount; k++) {
       const hz = k * binHz;
       if (hz >= 55 && hz <= 4200) {
-        const midi = 69 + 12 * Math.log2(hz / 440);
-        binPitchClass[k] = ((Math.round(midi) % 12) + 12) % 12;
+        const midi = Math.max(33, Math.min(108, Math.round(69 + 12 * Math.log2(hz / 440))));
+        binMidi[k] = midi;
+        semitoneCount[midi]++;
+        binPitchClass[k] = ((midi % 12) + 12) % 12;
       }
+    }
+    for (let k = 1; k < analyser.frequencyBinCount; k++) {
+      const midi = binMidi[k];
+      if (midi < 0) continue;
+      let regWeight = 1.0;
+      if (midi < 36) {
+        regWeight = 0.75;
+      } else if (midi > 84) {
+        regWeight = Math.max(0.45, 1.0 - ((midi - 84) / 24) * 0.55);
+      }
+      binWeight[k] = regWeight / Math.max(1, semitoneCount[midi]);
     }
 
     this.timerId = window.setInterval(() => {
@@ -472,15 +506,15 @@ export class MicrophoneAdapter {
         if (mag < fl) {
           noiseFloor[k] = 0.9 * fl + 0.1 * mag;
         } else {
-          noiseFloor[k] = 0.99 * fl + 0.01 * mag;
+          noiseFloor[k] = 0.996 * fl + 0.004 * mag;
         }
-        const cleanMag = Math.max(0, mag - noiseFloor[k] * 1.15);
+        const cleanMag = Math.max(0, mag - noiseFloor[k] * 1.05);
         const logMag = Math.log1p(25 * cleanMag);
         const posFlux = hasPrev ? Math.max(0, logMag - prevLogMag[k]) : 0;
         prevLogMag[k] = logMag;
         fluxSum += posFlux;
 
-        chroma[pc] += 0.55 * logMag + 0.45 * posFlux;
+        chroma[pc] += (0.75 * logMag + 0.25 * posFlux) * binWeight[k];
       }
       hasPrev = true;
 

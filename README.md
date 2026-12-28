@@ -111,12 +111,12 @@ piano/
 
 ### 9. P2：教学双谱 OMR 预处理、可选 Homr 容器 & 竖/横屏点击翻页
 - **教学双谱预处理**（`backend/app/omr_preprocess.py`）：针对带彩色批注（橘/绿/粉）与浅灰水印的「五线谱 + 简谱」教学谱，纯 Python + 懒加载 Pillow 完成 **色度去彩批注 → 亮度去浅灰水印（`max_luminance=185`）→ 去左右黑边 → 水平投影隔离五线谱行（去除简谱）**。
-- **可选 OMR 容器服务**（`omr-service/` + `docker-compose.yml` `profiles: ["omr"]`）：默认 `docker compose up -d --build` 保持轻量不拉取 OMR 依赖；需要自动识谱时执行 `docker compose --profile omr up -d --build` 并在 `.env` 配置 `PIANO_OMR_SERVICE_URL=http://omr:8090`，即可由 `omr_worker.py` 自动完成「PDF → 逐页预处理 → Homr → MusicXML → `build_alignment_pack`」。模型权重持久化于宿主机 `/vol1/1000/Docker/piano/data/homr_models/`（挂载至 `/models`），支持自动解压 `.zip` 并软链至 Homr 目录；重建容器不再丢失权重。管理员可在抽屉「管理 → **OMR 服务与模型监控**」查看权重状态、执行「扫描权重目录 / 联网拉取权重」及实时查看 OMR 容器/后端调度日志。
+- **可选 OMR 容器服务**（`omr-service/` + `docker-compose.yml` `profiles: ["omr"]`）：默认 `docker compose up -d --build` 保持轻量不拉取 OMR 依赖；需要自动识谱时执行 `docker compose --profile omr up -d --build` 并在 `.env` 配置 `PIANO_OMR_SERVICE_URL=http://omr:8090`，即可由 `omr_worker.py` 自动完成「PDF → 逐页 300 DPI 软灰度预处理（自适应留白、防截取 `8va`/上加线） → Homr → 谱表退化自动对比原图择优 → MusicXML → `build_alignment_pack`」。模型权重持久化于宿主机 `/vol1/1000/Docker/piano/data/homr_models/`（挂载至 `/models`），支持自动解压 `.zip` 并软链至 Homr 目录；重建容器不再丢失权重。管理员可在抽屉「管理 → **OMR 服务与模型监控**」查看权重状态、执行「扫描权重目录 / 联网拉取权重」、一键「复制日志」、查看实时容器/后端日志，并支持 **单曲/全部手动停止识别**。
 - **单页 / 双页全屏点击翻页**（`pageTurner.ts` + `ScoreViewer.tsx`）：演奏时在**单页**或**双页**模式下，**竖屏**点击上半屏 = 上一页、下半屏 = 下一页；**横屏**点击左半屏 = 上一页、右半屏 = 下一页（附 220 ms 轻微半屏闪烁反馈）；半页预翻模式保留左右边缘热区避免误触。
 
 ### 10. 曲库批量管理（入库 / 缓存 / 串行 OMR / 删除）
 - **多选批量操作面板**（`LibraryDrawer.tsx`）：曲库缓存栏新增 **`批量管理` / `完成`** 切换（原 `缓存当前列表` 精简为 **`缓存全部`**）；进入多选模式后点击卡片切换勾选，提供 **`全选` / `反选` / `清空`**、**`批量入库` / `移出`**、**`批量缓存` / `清缓存`**、**`重新识别 (N)`** 与 **`批量删除 (N)`**。
-- **后端批量接口与串行 OMR 队列**：新增 `POST /api/scores/batch/library`、`POST /api/scores/batch/omr-retry` 与 `POST /api/scores/batch/delete`，均做 ID 保序去重与权限校验并返回跳过明细（`skipped`）；单曲与批量 OMR 重试统一经 `SerialJobQueue` 单线程 FIFO 串行调度（防飞牛 CPU/RAM 打满与 SQLite 写锁冲突），单任务异常不会中断后台 worker。
+- **后端批量接口、串行 OMR 队列与重启自动续跑**：新增 `POST /api/scores/batch/library`、`POST /api/scores/batch/omr-retry` 与 `POST /api/scores/batch/delete`，均做 ID 保序去重与权限校验并返回跳过明细（`skipped`）；单曲与批量 OMR 重试统一经 `SerialJobQueue` 单线程 FIFO 串行调度（防飞牛 CPU/RAM 打满与 SQLite 写锁冲突），单任务异常不会中断后台 worker。后端启动时自动扫描并续跑未完成的 `pending`/`processing` 任务；支持通过 `POST /api/scores/{id}/omr/cancel` 与 `POST /api/omr/cancel-all` 手动停止单曲或全部识别并立即终止运行中的 Homr 子进程。
 - **自动状态刷新与资源清理**：只要当前列表中存在 `pending` / `processing` 状态的曲目，曲库抽屉自动每 **4s** 轮询刷新直到完成；删除（单删或批删）同步清理 `/data/omr_work/score_{id}` 等临时目录，若删及正在演奏的曲目则自动停止跟弹并重置状态。
 
 ---
@@ -134,7 +134,7 @@ piano/
 | 对齐 / 校准 | `GET /api/scores/{id}/align-pack`、`POST /api/scores/{id}/align`、`PUT /api/scores/{id}/align-anchors` | 懒编译/读取特征包、绑定/更新对齐轨、页码锚点校准 |
 | 谱面布局 | `GET/PUT /api/scores/{id}/layout` | 读取/保存大谱表行坐标与行级小节微调（含 `layout_version=2`） |
 | 我的曲库 | `POST/DELETE/PATCH /api/library/{id}` | 收藏入库/移出、保存翻页模式与上次页码 |
-| OMR / 会话 | `GET /api/omr/status`、`GET /api/scores/{id}/omr/preview/{p}`、`POST /api/scores/{id}/omr/retry`、`GET /api/scores/{id}/omr/jobs`、`POST/GET /api/sessions` | OMR 服务健康检测、去色预处理图预览、异步识别任务与未来打分练习日志 |
+| OMR / 会话 | `GET /api/omr/status`、`GET /api/scores/{id}/omr/preview/{p}`、`POST /api/scores/{id}/omr/retry`、`POST /api/scores/{id}/omr/cancel`、`POST /api/omr/cancel-all`、`GET /api/scores/{id}/omr/jobs`、`POST/GET /api/sessions` | OMR 服务健康检测、去色预处理图预览、异步识别任务/手动停止与未来打分练习日志 |
 | 管理员 | `GET/PATCH /api/admin/users`、`GET /api/admin/omr-jobs`、`GET /api/admin/omr-diagnostics`、`POST /api/admin/omr-models/sync` | 用户启停/改角色/重置密码、任务列表、OMR 实时监测日志与持久化权重目录同步 |
 
 ---
@@ -154,7 +154,11 @@ tailscale serve --bg --https=8443 http://127.0.0.1:8088
 ```bash
 cd /vol1/1000/Docker/piano && git pull && docker compose up -d --build
 ```
-- **如需启用 P2 OMR 自动识别容器**（可选，需在 `.env` 设置 `PIANO_OMR_SERVICE_URL=http://omr:8090`）：
+- **如需仅更新前端而不中断正在进行的 OMR 队列**：
+  ```bash
+  cd /vol1/1000/Docker/piano && git pull && docker compose up -d --build --no-deps frontend
+  ```
+- **如需启用/升级 P2 OMR 自动识别容器**（需在 `.env` 设置 `PIANO_OMR_SERVICE_URL=http://omr:8090`）：
   ```bash
   docker compose --profile omr up -d --build
   ```
@@ -174,10 +178,10 @@ cd /vol1/1000/Docker/piano && git pull && docker compose up -d --build
 ## 本地开发与测试基线
 
 ```bash
-# 后端编译与单元测试（当前 41/41 通过）
+# 后端编译与单元测试（当前 47/47 通过）
 cd backend && python3 -m py_compile app/*.py app/importers/*.py ../omr-service/server.py && python3 -m unittest discover -s tests -v
 
-# 前端核心算法测试（当前 scoreFollower 5/5 + systemDetector 6/6 + offlineLogic 8/8 + pageTurner 4/4 通过）
+# 前端核心算法测试（当前 scoreFollower 6/6 + systemDetector 6/6 + offlineLogic 8/8 + pageTurner 4/4 通过）
 cd frontend && npm install
 ./node_modules/.bin/esbuild tests/scoreFollower.test.ts --bundle --platform=node --format=esm --outfile=/tmp/scoreFollower.test.mjs && node --test /tmp/scoreFollower.test.mjs
 ./node_modules/.bin/esbuild tests/systemDetector.test.ts --bundle --platform=node --format=esm --outfile=/tmp/systemDetector.test.mjs && node --test /tmp/systemDetector.test.mjs
@@ -203,8 +207,8 @@ npm run build
 8. **PWA 离线缓存键与更新**：客户端已统一去除 `align-pack` / `layout` 的 `?v=` 查询参数并在写入前清理历史变体，防止 `ignoreSearch: true` 命中旧版本；`nginx.conf` 对 `sw.js`、`index.html` 与 `manifest.webmanifest` 下发 `no-cache`，联网时自动拉取新版 Service Worker，离线时不影响已预缓存的外壳与 `pdf.worker.min-*.js`。为避免 `nginx:1.27-alpine` 默认把 `.mjs` 当作 `application/octet-stream` 返回导致 PDF.js worker 加载失败，构建时已将 `pdf.worker.min` 输出为 `.js`，同时在 `nginx.conf` 中显式将 `.mjs` 映射为 `text/javascript` 并禁止 `/assets/` 回退到 `index.html`。
 9. **200+ 页大曲集与拆书会话管理**：大文件推荐直接放入飞牛 `/vol1/1000/Docker/piano/data/inbox/`，避免 iPad 浏览器长时间上传大文件；拆书提交或取消仅清理 `/data/book_sessions/` 下的临时会话，不会删除 `inbox/` 中的源 PDF。预览接口位于 `/api/books/` 下，不会被 Workbox 离线缓存规则误缓存。
 10. **批量导入目录与临时会话**：手动拆分后的单曲 PDF、ZIP 或同名对齐轨可放入飞牛 `/vol1/1000/Docker/piano/data/batch_import/`；临时会话与解压文件存于 `/data/batch_sessions/`（24 小时自动清理），提交或取消绝不会删除 `batch_import/` 原文件。`nginx.conf` 已补齐 `proxy_send_timeout 300s`，防止大体积上传在弱网 Wi-Fi 下被提前断开。
-11. **OMR 串行队列保护**：单曲与批量重新识别统一经过 `SerialJobQueue`（单线程 FIFO 去重队列）调度，防止多个 Homr 识别任务并发占满飞牛 CPU/RAM 或引发 SQLite 写锁冲突；抽屉在列表存在 `pending`/`processing` 曲目时自动每 4s 轮询状态。
-12. **OMR 模型权重持久化与实时监控**：`piano-omr` 将宿主机 `/vol1/1000/Docker/piano/data/homr_models/` 挂载为 `/models`，启动时自动解压 `.zip` 并软链至 Homr 目录（重建容器不会丢失）；缺少权重时快速返回 `503` 提示（避免静默卡死至超时）。推理期间通过 `Popen` 流式采集实时日志，管理员可在「管理 → OMR 服务与模型监控」直接查看耗时、容器日志与后端调度日志。
+11. **OMR 串行队列、自动续跑与手动停止**：单曲与批量重新识别统一经过 `SerialJobQueue`（单线程 FIFO 去重队列）调度，防止多个 Homr 识别任务并发占满飞牛 CPU/RAM 或引发 SQLite 写锁冲突；后端重启时自动恢复数据库中未完成的 `pending`/`processing` 任务并合并重复任务。支持单曲（`POST /api/scores/{id}/omr/cancel`）与全部（`POST /api/omr/cancel-all`）手动停止，立即取消队列任务并调用 `omr-service` `POST /cancel` 终止运行中的 Homr 进程（若乐谱原有可用对齐轨则自动保留 `ready` 状态）。
+12. **OMR 模型权重持久化、实时监控与容错跟弹**：`piano-omr` 将宿主机 `/vol1/1000/Docker/piano/data/homr_models/` 挂载为 `/models`，启动时自动解压 `.zip` 并软链至 Homr 目录（重建容器不会丢失）；缺少权重时快速返回 `503` 提示。推理期间通过 `Popen` 流式采集实时日志，管理员可在「管理 → OMR 服务与模型监控」直接查看与一键复制日志。前端 `ScoreFollower` 内置空/漏识小节穿透与向前桥接容错，并按半音归一化 Chroma 频段权重，降低高频泛音干扰与局部漏识导致的卡死风险。
 
 ---
 

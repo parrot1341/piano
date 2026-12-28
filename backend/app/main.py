@@ -81,7 +81,13 @@ from .omr_engine import (
     has_pdftoppm,
     trigger_omr_models_sync,
 )
-from .omr_worker import enqueue_omr_job, enqueue_omr_jobs
+from .omr_worker import (
+    cancel_all_omr_jobs,
+    cancel_score_omr_jobs,
+    enqueue_omr_job,
+    enqueue_omr_jobs,
+    recover_unfinished_omr_jobs,
+)
 from .schemas import (
     AlignAnchorsUpdate,
     AlignmentPackOut,
@@ -151,6 +157,10 @@ async def lifespan(_app: FastAPI):
     settings.batch_sessions_dir.mkdir(parents=True, exist_ok=True)
     Base.metadata.create_all(bind=engine)
     _bootstrap_admin()
+    try:
+        recover_unfinished_omr_jobs()
+    except Exception:
+        pass
     yield
 
 
@@ -935,6 +945,29 @@ def retry_omr(
 
     background_tasks.add_task(enqueue_omr_job, job.id)
     return OMRJobOut.model_validate(job)
+
+
+@app.post("/api/scores/{score_id}/omr/cancel", tags=["omr"])
+def cancel_score_omr(
+    score_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    score = db.query(Score).filter(Score.id == score_id).first()
+    if not score:
+        raise HTTPException(status_code=404, detail="乐谱不存在")
+    if not _can_edit_score(score, current_user):
+        raise HTTPException(status_code=403, detail="无权停止该乐谱识别")
+    return cancel_score_omr_jobs(db, score_id)
+
+
+@app.post("/api/omr/cancel-all", tags=["omr"])
+def cancel_all_omr(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    owner_id = None if current_user.role == "admin" else current_user.id
+    return cancel_all_omr_jobs(db, owner_id=owner_id)
 
 
 @app.get("/api/scores/{score_id}/omr/jobs", response_model=list[OMRJobOut], tags=["omr"])

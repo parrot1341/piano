@@ -276,3 +276,138 @@ test('recovers within <10 frames when skipping a 1-measure 1st ending into 2nd e
     `expected catch-up to 2nd ending in <10 frames, got ${caughtUpInFrames} (final frame=${follower.getCurrentFrame()})`
   );
 });
+
+test('bridges across corrupted M11 + empty M12 gap onto M13-M14 and turns page 2->3', () => {
+  const framesPerMeasure = 25;
+  const zeroChroma = new Array<number>(12).fill(0);
+  const chroma_frames: number[][] = [];
+  const frame_measures: number[] = [];
+  const frame_beats: number[] = [];
+  const frame_onsets: number[] = [];
+
+  const pushMeasure = (measure: number, frames: number[][], onsets?: number[]) => {
+    for (let i = 0; i < framesPerMeasure; i++) {
+      chroma_frames.push(frames[i]);
+      frame_measures.push(measure);
+      frame_beats.push(Number(((i / framesPerMeasure) * 4).toFixed(2)));
+      frame_onsets.push(onsets ? onsets[i] : i % 6 === 0 ? 0.85 : 0.08);
+    }
+  };
+
+  // Page 1: M1-M6 (distinct filler)
+  for (let m = 1; m <= 6; m++) {
+    pushMeasure(m, Array.from({ length: framesPerMeasure }, () => oneHotL2([2, 6, 9])));
+  }
+  // Page 2: M7-M10 (valid C/F/G chords), M11 corrupted ([B] x 10 + empty x 15), M12 empty x 25
+  pushMeasure(7, Array.from({ length: framesPerMeasure }, () => oneHotL2([7, 0, 2, 9])));
+  pushMeasure(8, Array.from({ length: framesPerMeasure }, () => oneHotL2([0, 5, 7, 2])));
+  pushMeasure(9, Array.from({ length: framesPerMeasure }, () => oneHotL2([7, 0, 9, 2])));
+  pushMeasure(10, Array.from({ length: framesPerMeasure }, () => oneHotL2([0, 5, 7, 2])));
+  pushMeasure(
+    11,
+    [
+      ...Array.from({ length: 10 }, () => oneHotL2([11])),
+      ...Array.from({ length: 15 }, () => zeroChroma),
+    ],
+    [0.8, ...Array.from({ length: 24 }, () => 0.0)]
+  );
+  pushMeasure(12, Array.from({ length: framesPerMeasure }, () => zeroChroma), Array.from({ length: framesPerMeasure }, () => 0.0));
+
+  // Page 3: M13-M18 (M13 overlaps M9 somewhat, M14 G/E/C/D, rest distinct)
+  pushMeasure(13, Array.from({ length: framesPerMeasure }, () => oneHotL2([7, 0, 4, 9])));
+  pushMeasure(14, Array.from({ length: framesPerMeasure }, () => oneHotL2([7, 4, 0, 2])));
+  for (let m = 15; m <= 18; m++) {
+    pushMeasure(m, Array.from({ length: framesPerMeasure }, () => oneHotL2([4, 9, 11])));
+  }
+
+  const pack: AlignmentPack = {
+    version: 1,
+    score_id: 80,
+    source_type: 'musicxml',
+    hop_ms: 80,
+    total_frames: chroma_frames.length,
+    total_duration_sec: chroma_frames.length * 0.08,
+    total_measures: 18,
+    page_count: 3,
+    page_anchors: [
+      { page: 1, start_frame: 0, end_frame: 150, start_measure: 1, end_measure: 6 },
+      { page: 2, start_frame: 150, end_frame: 300, start_measure: 7, end_measure: 12 },
+      { page: 3, start_frame: 300, end_frame: 450, start_measure: 13, end_measure: 18 },
+    ],
+    chroma_frames,
+    frame_measures,
+    frame_beats,
+    frame_onsets,
+  };
+
+  const turner = new PageTurner();
+  let currentPage = 2;
+  const turns: Array<{ from: number; to: number }> = [];
+
+  const follower = new ScoreFollower({
+    onAlignment: (ev, progress) => {
+      const decision = turner.evaluate({
+        currentPage,
+        totalPages: 3,
+        pageProgress: progress,
+        confidence: ev.confidence,
+        mode: 'half',
+        nowMs: ev.ts_ms,
+      });
+      if (decision.reason === 'advance') {
+        turns.push({ from: currentPage, to: decision.nextPage });
+        currentPage = decision.nextPage;
+        follower.setCurrentPage(currentPage);
+      }
+    },
+  });
+
+  follower.setAlignmentPack(pack, 3);
+  follower.setTurnMode('half');
+  follower.start(0, 2);
+
+  let t = 0;
+  const feed = (vec: number[], onset = 0.25, rms = 0.14) => {
+    follower.pushAudioFrame({ tsMs: 1000 + t * 80, rms, chroma: vec, onset });
+    t++;
+  };
+
+  // Play M7-M10 cleanly
+  for (let m = 7; m <= 10; m++) {
+    const start = (m - 1) * framesPerMeasure;
+    for (let i = 0; i < framesPerMeasure; i++) {
+      feed(chroma_frames[start + i], i % 6 === 0 ? 0.85 : 0.12);
+    }
+  }
+  assert.ok(follower.getCurrentMeasure() >= 9 && follower.getCurrentMeasure() <= 10);
+
+  // Play real M11 arpeggios (C, D, F, G, A, Ab)
+  const m11Notes = [5, 2, 5, 8, 0, 2, 5, 9, 0, 2, 5, 9, 0, 2, 5, 8];
+  for (let i = 0; i < framesPerMeasure; i++) {
+    feed(oneHotL2([m11Notes[i % m11Notes.length]]), 0.7);
+  }
+  // Play real M12 high G then decaying rest
+  for (let i = 0; i < 10; i++) {
+    feed(oneHotL2([7]), i === 0 ? 0.85 : 0.08, 0.14 - i * 0.008);
+  }
+  for (let i = 0; i < 15; i++) {
+    feed(oneHotL2([7]), 0.0, 0.002);
+  }
+  // Play real M13 and M14
+  for (let i = 0; i < framesPerMeasure; i++) {
+    feed(oneHotL2([7, 0, 4, 9]), i % 6 === 0 ? 0.8 : 0.12);
+  }
+  for (let i = 0; i < framesPerMeasure; i++) {
+    feed(oneHotL2([7, 4, 0, 2]), i % 6 === 0 ? 0.8 : 0.12);
+  }
+
+  assert.equal(currentPage, 3, `expected page turn 2->3 across empty M11-M12, stayed on page ${currentPage} (M${follower.getCurrentMeasure()})`);
+  assert.ok(
+    turns.some((x) => x.from === 2 && x.to === 3),
+    'expected explicit advance 2->3'
+  );
+  assert.ok(
+    follower.getCurrentMeasure() >= 13,
+    `expected final measure >= 13, got M${follower.getCurrentMeasure()}`
+  );
+});

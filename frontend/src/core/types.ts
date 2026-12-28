@@ -22,7 +22,7 @@ export interface Score {
   difficulty: string;
   page_count: number;
   has_alignment_track: boolean;
-  omr_status: 'pending' | 'processing' | 'ready' | 'failed' | 'manual_only' | string;
+  omr_status: 'pending' | 'processing' | 'ready' | 'failed' | 'manual_only' | 'cancelled' | string;
   omr_message: string;
   visibility: Visibility;
   uploaded_by: number | null;
@@ -360,4 +360,12 @@ export interface OMRDiagnosticsResponse {
   backend_logs: string[];
   omr_service_logs: string[];
   omr_service_error: string;
+}
+
+export interface OMRCancelResponse {
+  ok: boolean;
+  cancelled_jobs: number;
+  cancelled_score_ids?: number[];
+  stopped_active_process: boolean;
+  message: string;
 }

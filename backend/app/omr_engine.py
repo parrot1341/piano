@@ -406,14 +406,34 @@ def _read_omr_response(req: urllib.request.Request, timeout_sec: int) -> tuple[b
     return raw, "homr-v1"
 
 
+def cancel_omr_service_task(service_url: str | None, timeout_sec: float = 5.0) -> dict[str, Any]:
+    """Best-effort POST {service_url}/cancel to kill an active Homr subprocess immediately."""
+    base = (service_url or "").strip().rstrip("/")
+    if not base:
+        return {"ok": False, "killed_active_process": False, "error": "未配置 PIANO_OMR_SERVICE_URL"}
+    req = urllib.request.Request(f"{base}/cancel", data=b"", method="POST")
+    record_omr_log(f"-> POST {base}/cancel (timeout={timeout_sec}s)", level="warning")
+    try:
+        with _open_omr_request(req, timeout_sec=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        killed = bool(data.get("killed_active_process"))
+        record_omr_log(f"<- OK /cancel (killed_active_process={killed})", level="warning")
+        return {"ok": True, "killed_active_process": killed}
+    except Exception as exc:
+        record_omr_log(f"<- /cancel 失败: {exc}", level="warning")
+        return {"ok": False, "killed_active_process": False, "error": str(exc)}
+
+
 class SerialJobQueue:
-    """Thread-safe deduplicating FIFO queue processed by a single daemon worker thread."""
+    """Thread-safe deduplicating FIFO queue with cooperative cancellation."""
 
     def __init__(self, handler: Callable[[int], None]) -> None:
         self._handler = handler
         self._queue: queue.Queue[int] = queue.Queue()
         self._lock = threading.Lock()
         self._queued_ids: set[int] = set()
+        self._cancelled_ids: set[int] = set()
+        self._active_job_id: int | None = None
         self._worker: threading.Thread | None = None
 
     def _ensure_worker_locked(self) -> None:
@@ -428,6 +448,13 @@ class SerialJobQueue:
     def _loop(self) -> None:
         while True:
             job_id = self._queue.get()
+            with self._lock:
+                if job_id in self._cancelled_ids:
+                    self._queued_ids.discard(job_id)
+                    self._cancelled_ids.discard(job_id)
+                    self._queue.task_done()
+                    continue
+                self._active_job_id = job_id
             try:
                 self._handler(job_id)
             except Exception:
@@ -435,13 +462,17 @@ class SerialJobQueue:
                 pass
             finally:
                 with self._lock:
+                    if self._active_job_id == job_id:
+                        self._active_job_id = None
                     self._queued_ids.discard(job_id)
+                    self._cancelled_ids.discard(job_id)
                 self._queue.task_done()
 
     def enqueue(self, job_id: int) -> bool:
         with self._lock:
             if job_id in self._queued_ids:
                 return False
+            self._cancelled_ids.discard(job_id)
             self._queued_ids.add(job_id)
             self._queue.put(job_id)
             self._ensure_worker_locked()
@@ -453,6 +484,38 @@ class SerialJobQueue:
             if self.enqueue(job_id):
                 added += 1
         return added
+
+    def is_cancelled(self, job_id: int) -> bool:
+        with self._lock:
+            return job_id in self._cancelled_ids
+
+    def cancel_jobs(self, job_ids: list[int]) -> dict[str, Any]:
+        target_set = set(job_ids)
+        with self._lock:
+            hit_active = self._active_job_id is not None and self._active_job_id in target_set
+            marked: list[int] = []
+            for jid in target_set:
+                if jid in self._queued_ids or jid == self._active_job_id:
+                    self._cancelled_ids.add(jid)
+                    marked.append(jid)
+            return {"cancelled_ids": sorted(marked), "hit_active": hit_active}
+
+    def cancel_all(self) -> dict[str, Any]:
+        with self._lock:
+            marked = set(self._queued_ids)
+            hit_active = self._active_job_id is not None
+            if self._active_job_id is not None:
+                marked.add(self._active_job_id)
+            self._cancelled_ids.update(marked)
+            return {"cancelled_ids": sorted(marked), "hit_active": hit_active}
+
+    def get_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "active_job_id": self._active_job_id,
+                "queued_count": len(self._queued_ids),
+                "cancelled_count": len(self._cancelled_ids),
+            }
 
     def wait_idle(self, timeout: float | None = None) -> None:
         if timeout is None:

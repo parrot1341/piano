@@ -472,6 +472,176 @@ class TestOMREngineAdapter(unittest.TestCase):
         logs = get_backend_omr_logs(tail=50)
         self.assertTrue(any(marker in line for line in logs))
 
+    def test_serial_job_queue_cancellation(self):
+        started = threading.Event()
+        release = threading.Event()
+        executed: list[int] = []
+
+        def handler(job_id: int) -> None:
+            executed.append(job_id)
+            if job_id == 1:
+                started.set()
+                release.wait(timeout=3.0)
+
+        q = SerialJobQueue(handler)
+        q.enqueue_many([1, 2, 3, 4])
+        self.assertTrue(started.wait(timeout=2.0))
+
+        # Cancel queued job 2 and active job 1
+        res_single = q.cancel_jobs([1, 2])
+        self.assertTrue(res_single["hit_active"])
+        self.assertTrue(q.is_cancelled(1))
+        self.assertIn(2, res_single["cancelled_ids"])
+
+        # Cancel remaining queued jobs (3, 4)
+        res_all = q.cancel_all()
+        self.assertTrue(3 in res_all["cancelled_ids"] and 4 in res_all["cancelled_ids"])
+
+        release.set()
+        q.wait_idle(timeout=3.0)
+        self.assertEqual(executed, [1])
+        self.assertEqual(q.get_snapshot()["queued_count"], 0)
+
+    def test_omr_server_adaptive_margin_stops_before_jianpu_above(self):
+        server_mod = self._load_omr_server_module("piano_omr_server_margin_test")
+        w, h = 400, 1000
+        row_counts = [0] * h
+        # Dense Jianpu block above (y=530..545)
+        for y in range(530, 546):
+            row_counts[y] = 160
+        # Whitespace gap y=546..584 (39 quiet rows)
+        # 5-line staff at y=585, 595, 605, 615, 625
+        for y in (585, 595, 605, 615, 625):
+            row_counts[y] = 320
+        # Faint 8va/ledger ink slightly above base_pad_top (32px -> 553..565)
+        for y in range(550, 566):
+            row_counts[y] = 18
+
+        bands = server_mod._detect_five_line_staff_bands(row_counts, w, h)
+        self.assertEqual(len(bands), 1)
+        y0, y1 = bands[0]
+        # Expanded past base_pad_top (585 - 32 = 553) to capture 8va ink at y=550,
+        # while stopping inside the gap strictly below Jianpu at y=545
+        self.assertLessEqual(y0, 550)
+        self.assertGreater(y0, 545)
+        self.assertGreaterEqual(y1, 625 + 28)
+
+    def test_omr_server_quality_guard_adopts_better_raw_musicxml(self):
+        server_mod = self._load_omr_server_module("piano_omr_server_quality_test")
+        degraded_xml = (
+            '<score-partwise><part id="P1">'
+            '<measure number="1"><note><pitch><step>C</step><octave>4</octave></pitch><staff>1</staff></note>'
+            '<note><pitch><step>G</step><octave>2</octave></pitch><staff>2</staff></note></measure>'
+            '<measure number="2"><print new-system="yes"/>'
+            '<note><pitch><step>B</step><octave>4</octave></pitch><staff>1</staff></note>'
+            '<note><rest/><staff>1</staff></note></measure>'
+            '<measure number="3"><note><rest measure="yes"/><staff>1</staff></note></measure>'
+            '</part></score-partwise>'
+        )
+        rich_xml = (
+            '<score-partwise><part id="P1">'
+            '<measure number="1"><note><pitch><step>C</step><octave>4</octave></pitch><staff>1</staff></note>'
+            '<note><pitch><step>G</step><octave>2</octave></pitch><staff>2</staff></note></measure>'
+            '<measure number="2"><print new-system="yes"/>'
+            '<note><pitch><step>C</step><octave>5</octave></pitch><staff>1</staff></note>'
+            '<note><pitch><step>D</step><octave>5</octave></pitch><staff>1</staff></note>'
+            '<note><pitch><step>F</step><octave>5</octave></pitch><staff>1</staff></note>'
+            '<note><pitch><step>G</step><octave>3</octave></pitch><staff>2</staff></note></measure>'
+            '<measure number="3"><note><pitch><step>G</step><octave>6</octave></pitch><staff>1</staff></note>'
+            '<note><pitch><step>G</step><octave>3</octave></pitch><staff>2</staff></note></measure>'
+            '</part></score-partwise>'
+        )
+        q1 = server_mod._assess_musicxml_quality(degraded_xml)
+        q2 = server_mod._assess_musicxml_quality(rich_xml)
+        self.assertTrue(q1["degraded"])
+        self.assertFalse(q2["degraded"])
+
+        def fake_run(cmd, **_kwargs):
+            proc = mock.MagicMock()
+            proc.returncode = 0
+            proc.stdout = ""
+            proc.stderr = ""
+            if cmd[0] == "pdftoppm":
+                prefix = Path(cmd[-1])
+                (prefix.parent / "page-2.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            return proc
+
+        def fake_clean(_src: Path, dst: Path):
+            dst.write_bytes(b"\x89PNG\r\n\x1a\n")
+            return {"staff_bands": [[10, 80]], "raw_dark_ratio": 0.08, "isolated_staves": True}
+
+        def fake_popen(cmd, **_kwargs):
+            img_path = Path(cmd[-1])
+            xml_body = rich_xml if img_path.name.startswith("raw-") else degraded_xml
+            img_path.with_suffix(".musicxml").write_text(xml_body, encoding="utf-8")
+            proc = mock.MagicMock()
+            proc.stdout = io.StringIO("Finished\n")
+            proc.wait.return_value = 0
+            proc.returncode = 0
+            proc.poll.return_value = 0
+            return proc
+
+        with (
+            mock.patch.object(server_mod.shutil, "which", side_effect=lambda name: f"/usr/local/bin/{name}"),
+            mock.patch.object(server_mod, "_has_onnxruntime", return_value=True),
+            mock.patch.object(server_mod, "_ensure_models_ready_or_raise", return_value=None),
+            mock.patch.object(server_mod, "_clean_score_image", side_effect=fake_clean),
+            mock.patch.object(server_mod.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(server_mod.subprocess, "Popen", side_effect=fake_popen),
+        ):
+            res = server_mod._render_and_recognize_pdf_page_sync(b"%PDF-1.4\n%%EOF\n", 2)
+
+        self.assertFalse(res["empty"])
+        self.assertTrue(res.get("used_fallback"))
+        self.assertIn("<step>D</step>", str(res["musicxml"]))
+
+    def test_omr_server_cancel_active_task_kills_popen(self):
+        server_mod = self._load_omr_server_module("piano_omr_server_cancel_test")
+        server_mod._reset_cancel_flag()
+        proc_started = threading.Event()
+        killed_event = threading.Event()
+
+        class FakeProc:
+            def __init__(self):
+                self.stdout = io.StringIO("Working...\n")
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def kill(self):
+                self.returncode = -9
+                killed_event.set()
+
+            def wait(self, timeout=None):
+                proc_started.set()
+                killed_event.wait(timeout=timeout or 3.0)
+                return self.returncode if self.returncode is not None else -9
+
+        result_holder: dict[str, object] = {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            img = work / "page-1.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            def runner():
+                try:
+                    server_mod._run_homr_single_image(img, work, "/usr/local/bin/homr")
+                except Exception as exc:
+                    result_holder["exc"] = exc
+
+            with mock.patch.object(server_mod.subprocess, "Popen", return_value=FakeProc()):
+                t = threading.Thread(target=runner)
+                t.start()
+                self.assertTrue(proc_started.wait(timeout=2.0))
+                cancel_res = server_mod.cancel_active_task()
+                t.join(timeout=3.0)
+
+        self.assertTrue(cancel_res["ok"])
+        self.assertTrue(cancel_res["killed_active_process"])
+        self.assertIsInstance(result_holder.get("exc"), server_mod.OMRCancelledError)
+
 
 if __name__ == "__main__":
     unittest.main()

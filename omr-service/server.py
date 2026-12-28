@@ -60,6 +60,42 @@ _LAST_MODEL_STATUS: dict[str, Any] | None = None
 _EMPTY_PAGE_MARKERS = ("No staffs found", "No noteheads or clefs found", "NoStaffDetectedError")
 _HOMR_RELEASE_BASE = "https://github.com/liebharc/homr/releases/download/onnx_checkpoints/"
 _HOMR_SINGLE_PAGE_TIMEOUT_SEC = 600
+_ACTIVE_PROC: subprocess.Popen[str] | None = None
+_CANCEL_REQUESTED = False
+
+
+class OMRCancelledError(RuntimeError):
+    """Raised when an active OMR recognition task is manually stopped."""
+
+
+def _reset_cancel_flag() -> None:
+    global _CANCEL_REQUESTED
+    with _STATE_LOCK:
+        _CANCEL_REQUESTED = False
+
+
+def _is_cancel_requested() -> bool:
+    with _STATE_LOCK:
+        return _CANCEL_REQUESTED
+
+
+def cancel_active_task() -> dict[str, Any]:
+    global _CANCEL_REQUESTED, _ACTIVE_PROC
+    killed = False
+    with _STATE_LOCK:
+        _CANCEL_REQUESTED = True
+        proc = _ACTIVE_PROC
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                killed = True
+        except Exception:
+            killed = False
+    _log(f"[control] 收到手动停止指令 (killed_active_process={killed})", level="warning")
+    if killed:
+        _set_runtime_state(last_detail="收到手动停止指令，正在终止 Homr 进程...")
+    return {"ok": True, "killed_active_process": killed}
 
 
 def _log(msg: str, level: str = "info") -> None:
@@ -467,20 +503,125 @@ def _detect_five_line_staff_bands(
                 return True
         return False
 
-    pad_top = int(height * 0.032)
-    pad_bottom = int(height * 0.028)
+    base_pad_top = int(height * 0.032)
+    base_pad_bottom = int(height * 0.028)
+    max_pad_top = int(height * 0.050)
+    max_pad_bottom = int(height * 0.038)
+    quiet_row_max = max(3, int(width * 0.008))
+    dense_row_min = max(10, int(width * 0.10))
+
+    def _expand_up(start_y: int) -> int:
+        limit = max(0, start_y - max_pad_top)
+        base_limit = max(0, start_y - base_pad_top)
+        quiet_streak = 0
+        best_y = start_y
+        for y in range(start_y - 1, limit - 1, -1):
+            cnt = row_dark_counts[y]
+            if cnt <= quiet_row_max:
+                quiet_streak += 1
+                best_y = y
+            else:
+                if quiet_streak >= 3 and cnt >= dense_row_min:
+                    # Stop cleanly inside the whitespace gap before hitting previous Jianpu/text
+                    break
+                quiet_streak = 0
+                best_y = y
+        if best_y > base_limit:
+            return base_limit
+        return best_y
+
+    def _expand_down(end_y: int) -> int:
+        limit = min(height, end_y + max_pad_bottom)
+        base_limit = min(height, end_y + base_pad_bottom)
+        quiet_streak = 0
+        best_y = end_y
+        for y in range(end_y + 1, limit):
+            cnt = row_dark_counts[y]
+            if cnt <= quiet_row_max:
+                quiet_streak += 1
+                best_y = y + 1
+            else:
+                if quiet_streak >= 3 and cnt >= dense_row_min:
+                    break
+                quiet_streak = 0
+                best_y = y + 1
+        if best_y < base_limit:
+            return base_limit
+        return best_y
+
     valid_bands: list[tuple[int, int]] = []
     for segs in groups:
         if not _has_regular_five_lines(segs):
             continue
-        y0 = max(0, segs[0][0] - pad_top)
-        y1 = min(height, segs[-1][1] + pad_bottom)
+        y0 = _expand_up(segs[0][0])
+        y1 = _expand_down(segs[-1][1])
         if valid_bands and y0 <= valid_bands[-1][1]:
             valid_bands[-1] = (valid_bands[-1][0], max(valid_bands[-1][1], y1))
         else:
             valid_bands.append((y0, y1))
 
     return valid_bands
+
+
+def _assess_musicxml_quality(xml_text: str) -> dict[str, Any]:
+    """Detect single-staff collapse or severe empty-measure drops in a single-page MusicXML."""
+    try:
+        root = ET.fromstring(xml_text)
+    except Exception:
+        return {
+            "measures": 0,
+            "notes": 0,
+            "empty_measures": 0,
+            "systems_with_two_staves": 0,
+            "systems_with_one_staff": 0,
+            "degraded": True,
+        }
+
+    measures = root.findall(".//part/measure")
+    total_measures = len(measures)
+    total_notes = 0
+    empty_measures = 0
+    system_staves: list[set[str]] = []
+    cur_staves: set[str] | None = None
+
+    for idx, m in enumerate(measures):
+        has_new_system = idx == 0 or any(
+            p.attrib.get("new-system") == "yes" for p in m.findall("print")
+        )
+        if has_new_system:
+            if cur_staves is not None:
+                system_staves.append(cur_staves)
+            cur_staves = set()
+        assert cur_staves is not None
+
+        m_notes = 0
+        for note in m.findall("note"):
+            staff_el = note.find("staff")
+            staff_id = (staff_el.text or "1").strip() if staff_el is not None else "1"
+            cur_staves.add(staff_id)
+            if note.find("rest") is None and note.find("pitch") is not None:
+                m_notes += 1
+        total_notes += m_notes
+        if m_notes == 0:
+            empty_measures += 1
+
+    if cur_staves is not None:
+        system_staves.append(cur_staves)
+
+    sys_two = sum(1 for st in system_staves if len(st) >= 2)
+    sys_one = sum(1 for st in system_staves if len(st) == 1)
+    degraded = (sys_two >= 1 and sys_one >= 1) or (
+        total_measures >= 2
+        and (total_notes < total_measures * 2 or empty_measures >= max(2, total_measures // 2))
+    )
+    return {
+        "measures": total_measures,
+        "notes": total_notes,
+        "empty_measures": empty_measures,
+        "systems_with_two_staves": sys_two,
+        "systems_with_one_staff": sys_one,
+        "degraded": degraded,
+    }
 
 
 def _summarize_homr_output(lines: list[str]) -> str:
@@ -745,6 +886,10 @@ def _should_retry_with_raw(clean_stats: dict[str, Any]) -> bool:
 
 
 def _run_homr_single_image(img: Path, work_dir: Path, homr_bin: str) -> tuple[Path | None, str]:
+    global _ACTIVE_PROC
+    if _is_cancel_requested():
+        raise OMRCancelledError("OMR 任务已被手动停止")
+
     expected_xml = img.with_suffix(".musicxml")
     expected_xml.unlink(missing_ok=True)
     cmd = [homr_bin, "--no-title", str(img)]
@@ -765,6 +910,8 @@ def _run_homr_single_image(img: Path, work_dir: Path, homr_bin: str) -> tuple[Pa
         text=True,
         bufsize=1,
     )
+    with _STATE_LOCK:
+        _ACTIVE_PROC = proc
 
     def _drain_stdout() -> None:
         if proc.stdout is None:
@@ -783,22 +930,31 @@ def _run_homr_single_image(img: Path, work_dir: Path, homr_bin: str) -> tuple[Pa
     reader.start()
 
     try:
-        rc = proc.wait(timeout=_HOMR_SINGLE_PAGE_TIMEOUT_SEC)
-    except subprocess.TimeoutExpired as exc:
-        proc.kill()
-        reader.join(timeout=2)
-        elapsed = time.monotonic() - t0
-        tail = "\n".join(lines)[-400:]
-        _log(
-            f"[homr] {img.name} 推理超时 ({elapsed:.1f}s > {_HOMR_SINGLE_PAGE_TIMEOUT_SEC}s)",
-            level="error",
-        )
-        raise RuntimeError(
-            f"Homr 单页推理超时（{img.name}, >{_HOMR_SINGLE_PAGE_TIMEOUT_SEC}s），最后输出: {tail}"
-        ) from exc
+        try:
+            rc = proc.wait(timeout=_HOMR_SINGLE_PAGE_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            reader.join(timeout=2)
+            elapsed = time.monotonic() - t0
+            tail = "\n".join(lines)[-400:]
+            _log(
+                f"[homr] {img.name} 推理超时 ({elapsed:.1f}s > {_HOMR_SINGLE_PAGE_TIMEOUT_SEC}s)",
+                level="error",
+            )
+            raise RuntimeError(
+                f"Homr 单页推理超时（{img.name}, >{_HOMR_SINGLE_PAGE_TIMEOUT_SEC}s），最后输出: {tail}"
+            ) from exc
+    finally:
+        with _STATE_LOCK:
+            if _ACTIVE_PROC is proc:
+                _ACTIVE_PROC = None
 
     reader.join(timeout=2)
     elapsed = time.monotonic() - t0
+    if _is_cancel_requested():
+        _log(f"[homr] {img.name} 已被手动停止 (耗时 {elapsed:.1f}s)", level="warning")
+        raise OMRCancelledError("OMR 任务已被手动停止")
+
     summary = _summarize_homr_output(lines)
     _log(f"[homr] {img.name} 结束: exit={rc}, 耗时 {elapsed:.1f}s")
 
@@ -830,6 +986,8 @@ def _run_homr_on_images(
     xml_outputs: list[Path] = []
     skip_summaries: list[str] = []
     for idx, img in enumerate(images):
+        if _is_cancel_requested():
+            raise OMRCancelledError("OMR 任务已被手动停止")
         xml_path, summary_1 = _run_homr_single_image(img, work_dir, homr_bin)
         if xml_path is None and raw_fallbacks and idx < len(raw_fallbacks):
             raw_stats = clean_stats_list[idx] if (clean_stats_list and idx < len(clean_stats_list)) else None
@@ -868,6 +1026,7 @@ def _run_homr_on_images(
 
 
 def _recognize_bytes_sync(payloads: list[tuple[str, bytes]]) -> tuple[int, str]:
+    _reset_cancel_flag()
     _set_runtime_state(
         busy=True,
         stage="recognize_images",
@@ -895,6 +1054,7 @@ def _render_and_recognize_pdf_sync(pdf_bytes: bytes) -> tuple[int, str]:
     if not shutil.which("pdftoppm"):
         raise HTTPException(status_code=503, detail="pdftoppm 未安装")
 
+    _reset_cancel_flag()
     _set_runtime_state(
         busy=True,
         stage="pdftoppm",
@@ -935,6 +1095,8 @@ def _render_and_recognize_pdf_sync(pdf_bytes: bytes) -> tuple[int, str]:
             cleaned: list[Path] = []
             clean_stats_list: list[dict[str, Any]] = []
             for raw_png in raw_pngs:
+                if _is_cancel_requested():
+                    raise OMRCancelledError("OMR 任务已被手动停止")
                 dst = clean_dir / raw_png.name
                 raw_stats = _clean_score_image(raw_png, dst)
                 cleaned.append(dst)
@@ -965,6 +1127,7 @@ def _render_and_recognize_pdf_page_sync(pdf_bytes: bytes, page: int) -> dict[str
     if not _has_onnxruntime():
         raise HTTPException(status_code=503, detail="onnxruntime 未安装，请安装 homr[cpu]")
 
+    _reset_cancel_flag()
     _set_runtime_state(
         busy=True,
         stage="model_check",
@@ -1064,6 +1227,44 @@ def _render_and_recognize_pdf_page_sync(pdf_bytes: bytes, page: int) -> dict[str
                 }
 
             xml_text = xml_path.read_text(encoding="utf-8", errors="replace")
+
+            # Quality guard: if preprocessed pass collapsed to single-staff or empty measures, compare with raw render
+            if not used_fallback and not _is_cancel_requested():
+                q1 = _assess_musicxml_quality(xml_text)
+                if q1["degraded"]:
+                    _log(
+                        f"[quality] 第 {page} 页检测到谱表/音符退化 "
+                        f"(measures={q1['measures']}, notes={q1['notes']}, empty={q1['empty_measures']}, "
+                        f"2staff={q1['systems_with_two_staves']}, 1staff={q1['systems_with_one_staff']})，对比原图重试...",
+                        level="warning",
+                    )
+                    fallback_img = work / f"raw-page-{page}.png"
+                    shutil.copy2(raw_pngs[0], fallback_img)
+                    _set_runtime_state(
+                        stage="homr_quality_fallback",
+                        current_task=f"第 {page} 页 (原图对比)",
+                        last_detail=f"检测到谱表退化，对比原图重试第 {page} 页...",
+                    )
+                    raw_xml_path, _summary_raw = _run_homr_single_image(fallback_img, work, homr_bin)
+                    if raw_xml_path is not None:
+                        raw_xml_text = raw_xml_path.read_text(encoding="utf-8", errors="replace")
+                        q2 = _assess_musicxml_quality(raw_xml_text)
+                        score1 = (q1["systems_with_two_staves"], q1["notes"], -q1["empty_measures"])
+                        score2 = (q2["systems_with_two_staves"], q2["notes"], -q2["empty_measures"])
+                        if score2 > score1:
+                            xml_text = raw_xml_text
+                            used_fallback = True
+                            _log(
+                                f"[task] 第 {page} 页原图对比更完整，已采用原图结果 "
+                                f"({score1} -> {score2})"
+                            )
+                        else:
+                            _log(
+                                f"[task] 第 {page} 页原图对比未优于预处理图，保留预处理结果 "
+                                f"({score1} >= {score2})"
+                            )
+
+            total_dt = time.monotonic() - t0
             tag = " [原图回退]" if used_fallback else ""
             _log(f"[task] 第 {page} 页识别完成{tag} ({len(xml_text)} 字符, 总耗时 {total_dt:.1f}s)")
             result: dict[str, object] = {
@@ -1119,6 +1320,11 @@ async def sync_models(download: bool = Query(default=False)):
     return JSONResponse(result)
 
 
+@app.post("/cancel")
+def cancel():
+    return JSONResponse(cancel_active_task())
+
+
 @app.post("/recognize")
 async def recognize(files: list[UploadFile] = File(...)):
     if not files:
@@ -1130,6 +1336,8 @@ async def recognize(files: list[UploadFile] = File(...)):
 
     try:
         page_count, musicxml = await asyncio.to_thread(_recognize_bytes_sync, payloads)
+    except OMRCancelledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except HTTPException:
         raise
     except Exception as exc:
@@ -1144,6 +1352,8 @@ async def render_and_recognize(pdf_file: UploadFile = File(...)):
     pdf_bytes = await pdf_file.read()
     try:
         page_count, musicxml = await asyncio.to_thread(_render_and_recognize_pdf_sync, pdf_bytes)
+    except OMRCancelledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except HTTPException:
         raise
     except Exception as exc:
@@ -1161,6 +1371,8 @@ async def render_and_recognize_page(
     pdf_bytes = await pdf_file.read()
     try:
         result = await asyncio.to_thread(_render_and_recognize_pdf_page_sync, pdf_bytes, page)
+    except OMRCancelledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except HTTPException:
         raise
     except Exception as exc:

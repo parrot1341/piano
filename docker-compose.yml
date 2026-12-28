@@ -63,5 +63,8 @@ services:
       HTTP_PROXY: ${HTTP_PROXY:-${PIANO_HTTP_PROXY:-}}
       HTTPS_PROXY: ${HTTPS_PROXY:-${PIANO_HTTPS_PROXY:-}}
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,omr,backend,frontend}
+      OMR_MODELS_DIR: /models
+    volumes:
+      - ./data/homr_models:/models
     expose:
       - "8090"

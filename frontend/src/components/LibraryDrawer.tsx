@@ -40,6 +40,7 @@ import {
   BookAnalyzeResponse,
   BookInboxFile,
   ExternalSearchItem,
+  OMRDiagnosticsResponse,
   OMRJob,
   OfflineScoreCacheInfo,
   OfflineStorageSummary,
@@ -179,6 +180,11 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   // Admin state
   const [adminUsers, setAdminUsers] = useState<User[]>([]);
   const [adminJobs, setAdminJobs] = useState<OMRJob[]>([]);
+  const [adminOmrDiag, setAdminOmrDiag] = useState<OMRDiagnosticsResponse | null>(null);
+  const [adminDiagLoading, setAdminDiagLoading] = useState(false);
+  const [adminModelSyncing, setAdminModelSyncing] = useState(false);
+  const [adminLogSource, setAdminLogSource] = useState<'omr' | 'backend'>('omr');
+  const [adminSyncMsg, setAdminSyncMsg] = useState<string | null>(null);
 
   const loadBookInbox = async () => {
     setInboxLoading(true);
@@ -212,12 +218,67 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
     }
   };
 
+  const loadAdminOmrDiagnostics = async (silent = false) => {
+    if (!silent) setAdminDiagLoading(true);
+    try {
+      const diag = await api.adminGetOmrDiagnostics(80);
+      setAdminOmrDiag(diag);
+    } catch (err) {
+      if (!silent) {
+        setAdminSyncMsg(err instanceof Error ? err.message : '获取 OMR 监控日志失败');
+      }
+    } finally {
+      if (!silent) setAdminDiagLoading(false);
+    }
+  };
+
+  const handleSyncOmrModels = async (download: boolean) => {
+    setAdminModelSyncing(true);
+    setAdminSyncMsg(null);
+    try {
+      const res = await api.adminSyncOmrModels(download);
+      const present = Number(res.models_present ?? 0);
+      const total = Number(res.models_total ?? 0);
+      const ready = Boolean(res.models_ready);
+      const errors = Array.isArray(res.errors) ? (res.errors as string[]) : [];
+      if (ready) {
+        setAdminSyncMsg(`权重已全部就绪 (${present}/${total})`);
+      } else {
+        const suffix = errors.length > 0 ? `：${errors[0]}` : '';
+        setAdminSyncMsg(`当前权重 ${present}/${total}，仍有缺失${suffix}`);
+      }
+      await loadAdminOmrDiagnostics(true);
+    } catch (err) {
+      setAdminSyncMsg(err instanceof Error ? err.message : '同步模型权重失败');
+    } finally {
+      setAdminModelSyncing(false);
+    }
+  };
+
   useEffect(() => {
     if (open && tab === 'admin' && user?.role === 'admin' && !isOffline) {
       api.adminListUsers().then(setAdminUsers).catch(() => {});
       api.adminListOmrJobs().then(setAdminJobs).catch(() => {});
+      void loadAdminOmrDiagnostics();
     }
   }, [open, tab, user, isOffline]);
+
+  const adminHasActiveOmr =
+    open &&
+    tab === 'admin' &&
+    user?.role === 'admin' &&
+    !isOffline &&
+    (Boolean(adminOmrDiag?.health?.busy) ||
+      adminJobs.some((j) => j.status === 'pending' || j.status === 'processing'));
+
+  useEffect(() => {
+    if (!adminHasActiveOmr) return;
+    const timer = window.setInterval(() => {
+      api.adminListOmrJobs().then(setAdminJobs).catch(() => {});
+      void loadAdminOmrDiagnostics(true);
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [adminHasActiveOmr]);
 
   useEffect(() => {
     if (open && tab === 'import' && importMode === 'book' && user && !isOffline) {
@@ -2035,6 +2096,183 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                     </div>
                   ))}
                 </div>
+              </div>
+
+              {/* OMR service health, persistent model weights & live logs */}
+              <div className="space-y-2 p-2.5 rounded-xl bg-slate-800/50 border border-slate-700/70">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-slate-200 uppercase">
+                    OMR 服务与模型监控
+                  </h3>
+                  <button
+                    type="button"
+                    disabled={adminDiagLoading}
+                    onClick={() => {
+                      api.adminListOmrJobs().then(setAdminJobs).catch(() => {});
+                      void loadAdminOmrDiagnostics();
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-slate-700/80 text-slate-200 hover:bg-slate-600 disabled:opacity-50"
+                  >
+                    {adminDiagLoading ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3 h-3" />
+                    )}
+                    刷新日志
+                  </button>
+                </div>
+
+                {adminOmrDiag ? (
+                  <div className="space-y-2 text-[11px]">
+                    <div className="flex flex-wrap gap-1.5">
+                      <span
+                        className={`px-1.5 py-0.5 rounded ${
+                          adminOmrDiag.health.available
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : 'bg-rose-500/20 text-rose-300'
+                        }`}
+                      >
+                        {adminOmrDiag.health.available ? '服务在线' : '服务不可达'}
+                      </span>
+                      {adminOmrDiag.health.available && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded ${
+                            adminOmrDiag.health.onnxruntime_installed
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-rose-500/20 text-rose-300'
+                          }`}
+                        >
+                          onnxruntime {adminOmrDiag.health.onnxruntime_installed ? '就绪' : '缺失'}
+                        </span>
+                      )}
+                      {adminOmrDiag.health.available && (adminOmrDiag.health.models_total ?? 0) > 0 && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded ${
+                            adminOmrDiag.health.models_ready
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-rose-500/20 text-rose-300'
+                          }`}
+                        >
+                          权重 {adminOmrDiag.health.models_present ?? 0}/{adminOmrDiag.health.models_total}
+                          {adminOmrDiag.health.models_ready
+                            ? ' 已持久化就绪'
+                            : `（缺失 ${(adminOmrDiag.health.models_total ?? 0) - (adminOmrDiag.health.models_present ?? 0)} 个）`}
+                        </span>
+                      )}
+                      <span
+                        className={`px-1.5 py-0.5 rounded ${
+                          adminOmrDiag.health.busy
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : 'bg-slate-700/80 text-slate-300'
+                        }`}
+                      >
+                        {adminOmrDiag.health.busy
+                          ? `执行中: ${adminOmrDiag.health.stage || 'running'} (${adminOmrDiag.health.elapsed_sec ?? 0}s)`
+                          : '空闲'}
+                      </span>
+                    </div>
+
+                    {adminOmrDiag.health.busy && adminOmrDiag.health.last_detail && (
+                      <p className="text-amber-300/90 truncate" title={adminOmrDiag.health.last_detail}>
+                        当前: {adminOmrDiag.health.current_task ? `[${adminOmrDiag.health.current_task}] ` : ''}
+                        {adminOmrDiag.health.last_detail}
+                      </p>
+                    )}
+
+                    {adminOmrDiag.health.missing_models && adminOmrDiag.health.missing_models.length > 0 && (
+                      <div className="p-2 rounded bg-rose-500/10 border border-rose-500/30 text-rose-200/95 space-y-1">
+                        <p>
+                          请将缺失的 `.zip` / `.onnx` 放入宿主机{' '}
+                          <code className="text-[10px] text-rose-100">/vol1/1000/Docker/piano/data/homr_models/</code>{' '}
+                          后点击「扫描权重目录」：
+                        </p>
+                        <p className="text-[10px] break-all text-rose-300">
+                          {adminOmrDiag.health.missing_models.map((m) => m.zip_name).join('、')}
+                        </p>
+                      </div>
+                    )}
+
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        disabled={adminModelSyncing || !adminOmrDiag.health.configured}
+                        onClick={() => void handleSyncOmrModels(false)}
+                        className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-slate-700/80 text-slate-100 hover:bg-slate-600 disabled:opacity-40"
+                      >
+                        {adminModelSyncing ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <HardDrive className="w-3 h-3" />
+                        )}
+                        扫描权重目录
+                      </button>
+                      <button
+                        type="button"
+                        disabled={adminModelSyncing || !adminOmrDiag.health.configured}
+                        onClick={() => void handleSyncOmrModels(true)}
+                        className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-sky-500/20 border border-sky-500/35 text-sky-200 hover:bg-sky-500/30 disabled:opacity-40"
+                      >
+                        {adminModelSyncing ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Download className="w-3 h-3" />
+                        )}
+                        联网拉取权重
+                      </button>
+                    </div>
+
+                    {adminSyncMsg && (
+                      <p className="text-[11px] px-2 py-1 rounded bg-slate-900/80 border border-slate-700 text-amber-200 break-all">
+                        {adminSyncMsg}
+                      </p>
+                    )}
+
+                    {adminOmrDiag.omr_service_error && (
+                      <p className="text-[11px] text-rose-300 break-all">
+                        {adminOmrDiag.omr_service_error}
+                      </p>
+                    )}
+
+                    <div className="flex gap-1 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setAdminLogSource('omr')}
+                        className={`flex-1 py-1 rounded text-[11px] ${
+                          adminLogSource === 'omr'
+                            ? 'bg-amber-500 text-slate-950 font-medium'
+                            : 'bg-slate-900/70 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        OMR 容器日志 ({adminOmrDiag.omr_service_logs.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAdminLogSource('backend')}
+                        className={`flex-1 py-1 rounded text-[11px] ${
+                          adminLogSource === 'backend'
+                            ? 'bg-amber-500 text-slate-950 font-medium'
+                            : 'bg-slate-900/70 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        后端调度日志 ({adminOmrDiag.backend_logs.length})
+                      </button>
+                    </div>
+
+                    <pre className="max-h-52 overflow-y-auto p-2 rounded bg-slate-950/90 border border-slate-800 text-[10px] font-mono text-slate-300 whitespace-pre-wrap break-all">
+                      {(() => {
+                        const lines =
+                          adminLogSource === 'omr'
+                            ? adminOmrDiag.omr_service_logs
+                            : adminOmrDiag.backend_logs;
+                        return lines.length > 0 ? lines.join('\n') : '暂无日志输出';
+                      })()}
+                    </pre>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-400">
+                    {adminDiagLoading ? '正在获取 OMR 监控信息...' : '点击「刷新日志」查看服务与权重状态'}
+                  </p>
+                )}
               </div>
 
               <div>

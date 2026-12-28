@@ -13,6 +13,7 @@ Phase 3 (P2): When no alignment track is bound (or retry is requested with OMR
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from .omr_engine import (
     call_omr_recognize_pdf_page,
     has_pdftoppm,
     merge_musicxml_pages,
+    record_omr_log,
     render_pdf_to_pngs,
 )
 from .omr_preprocess import preprocess_teaching_score_image
@@ -36,6 +38,7 @@ from .omr_preprocess import preprocess_teaching_score_image
 
 def run_omr_pipeline(job_id: int) -> None:
     db = SessionLocal()
+    job_started = time.monotonic()
     try:
         job = db.query(OMRJob).filter(OMRJob.id == job_id).first()
         if not job:
@@ -57,6 +60,9 @@ def run_omr_pipeline(job_id: int) -> None:
 
         # 1. If an alignment track is already bound, compile it directly (Phase 2 fast path)
         if score.align_filename:
+            record_omr_log(
+                f"Job #{job.id} (score #{score.id}《{score.title}》) 编译已绑定对齐轨 {score.align_filename}"
+            )
             source_path = settings.align_dir / score.align_filename
             if not source_path.exists():
                 raise FileNotFoundError(f"对齐轨文件缺失: {score.align_filename}")
@@ -75,6 +81,9 @@ def run_omr_pipeline(job_id: int) -> None:
             score.omr_status = "ready"
             score.omr_message = f"对齐特征包已就绪（共 {pack['total_measures']} 小节）"
             db.commit()
+            record_omr_log(
+                f"Job #{job.id} 对齐轨编译完成: {pack['total_measures']} 小节 ({time.monotonic() - job_started:.1f}s)"
+            )
             return
 
         # 2. If no alignment track is bound, run Phase 3 OMR when service URL is configured
@@ -83,6 +92,13 @@ def run_omr_pipeline(job_id: int) -> None:
             pdf_path = settings.pdf_dir / score.pdf_filename
             if not pdf_path.exists():
                 raise FileNotFoundError(f"PDF 文件缺失: {score.pdf_filename}")
+
+            max_pages = max(1, min(20, score.page_count or 1))
+            record_omr_log(
+                f"Job #{job.id} 启动 OMR: score #{score.id}《{score.title}》, "
+                f"pages={score.page_count or 1} (处理前 {max_pages} 页), "
+                f"url={service_url}, timeout={settings.omr_timeout_sec}s"
+            )
 
             work_dir = settings.omr_work_dir / f"score_{score.id}"
             raw_dir = work_dir / "raw"
@@ -95,7 +111,7 @@ def run_omr_pipeline(job_id: int) -> None:
                     pdf_path,
                     raw_dir,
                     dpi=220,
-                    max_pages=max(1, min(20, score.page_count or 1)),
+                    max_pages=max_pages,
                 )
                 for idx, raw_png in enumerate(raw_pngs, start=1):
                     out_png = clean_dir / f"page-{idx:03d}.png"
@@ -113,7 +129,6 @@ def run_omr_pipeline(job_id: int) -> None:
                     timeout_sec=settings.omr_timeout_sec,
                 )
             else:
-                max_pages = max(1, min(20, score.page_count or 1))
                 page_xmls: list[bytes] = []
                 engine_name = "homr-v1"
                 fell_back_to_whole_pdf = False
@@ -121,6 +136,7 @@ def run_omr_pipeline(job_id: int) -> None:
                     job.progress = 20 + int((page_num - 1) * 70 / max_pages)
                     score.omr_message = f"正在识别第 {page_num}/{max_pages} 页（Homr）..."
                     db.commit()
+                    t_page = time.monotonic()
                     try:
                         xml_bytes, engine_name = call_omr_recognize_pdf_page(
                             service_url,
@@ -130,6 +146,10 @@ def run_omr_pipeline(job_id: int) -> None:
                         )
                     except OMRNotFoundError:
                         if page_num == 1:
+                            record_omr_log(
+                                f"Job #{job.id} OMR 容器不支持单页接口，回退整份 PDF 接口",
+                                level="warning",
+                            )
                             score.omr_message = "正在提交 PDF 至 OMR 容器进行渲染与识别..."
                             db.commit()
                             musicxml_bytes, engine_name = call_omr_recognize_pdf(
@@ -140,13 +160,24 @@ def run_omr_pipeline(job_id: int) -> None:
                             fell_back_to_whole_pdf = True
                             break
                         raise
+                    dt_page = time.monotonic() - t_page
                     if xml_bytes is not None:
                         page_xmls.append(xml_bytes)
+                        record_omr_log(
+                            f"Job #{job.id} 第 {page_num}/{max_pages} 页完成 ({len(xml_bytes)} B, {dt_page:.1f}s)"
+                        )
+                    else:
+                        record_omr_log(
+                            f"Job #{job.id} 第 {page_num}/{max_pages} 页为空页已跳过 ({dt_page:.1f}s)"
+                        )
 
                 if not fell_back_to_whole_pdf:
                     if not page_xmls:
                         raise OMREngineError("所有页面均未检测到有效五线谱，无法生成 MusicXML")
                     musicxml_bytes = merge_musicxml_pages(page_xmls)
+                    record_omr_log(
+                        f"Job #{job.id} 已合并 {len(page_xmls)} 页 MusicXML ({len(musicxml_bytes)} B)"
+                    )
 
             settings.align_dir.mkdir(parents=True, exist_ok=True)
             align_filename = f"{uuid.uuid4().hex}.musicxml"
@@ -168,6 +199,10 @@ def run_omr_pipeline(job_id: int) -> None:
             score.omr_status = "ready"
             score.omr_message = f"OMR 自动识别完成（{engine_name}，共 {pack['total_measures']} 小节）"
             db.commit()
+            record_omr_log(
+                f"Job #{job.id} 成功: {engine_name}, {pack['total_measures']} 小节, "
+                f"总耗时 {time.monotonic() - job_started:.1f}s"
+            )
             return
 
         # 3. Graceful fallback when no alignment track and no OMR service configured
@@ -179,6 +214,10 @@ def run_omr_pipeline(job_id: int) -> None:
         db.commit()
     except Exception as exc:  # pragma: no cover
         db.rollback()
+        record_omr_log(
+            f"Job #{job_id} 失败 (耗时 {time.monotonic() - job_started:.1f}s): {exc}",
+            level="error",
+        )
         job = db.query(OMRJob).filter(OMRJob.id == job_id).first()
         if job:
             job.status = "failed"

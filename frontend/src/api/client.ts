@@ -14,6 +14,7 @@ import {
   ExternalImportResponse,
   ExternalSearchResponse,
   ExternalSourceType,
+  OMRDiagnosticsResponse,
   OMRJob,
   PageLayout,
   Score,
@@ -386,6 +387,20 @@ export const api = {
     }),
 
   adminListOmrJobs: () => request<OMRJob[]>('/api/admin/omr-jobs'),
+
+  adminGetOmrDiagnostics: (tail = 80) =>
+    request<OMRDiagnosticsResponse>(
+      `/api/admin/omr-diagnostics?tail=${encodeURIComponent(String(tail))}`,
+      { cache: 'no-store' },
+      { timeoutMs: 10000 }
+    ),
+
+  adminSyncOmrModels: (download = false) =>
+    request<Record<string, unknown>>(
+      `/api/admin/omr-models/sync?download=${download ? 'true' : 'false'}`,
+      { method: 'POST' },
+      { timeoutMs: download ? 130000 : 15000 }
+    ),
 
   searchExternalScores: (q: string, source: ExternalSourceType = 'mutopia', limit = 15) => {
     const qs = new URLSearchParams({ source, q, limit: String(limit) });

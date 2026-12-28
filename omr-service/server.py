@@ -8,7 +8,9 @@ Set in `.env`:
   PIANO_OMR_SERVICE_URL=http://omr:8090
 
 Endpoints:
-  GET  /health                    -> service & engine availability
+  GET  /health                    -> service, persistent model store & live runtime state
+  GET  /logs?tail=80              -> recent streaming log lines & runtime snapshot
+  POST /models/sync?download=false -> scan/extract/symlink persistent /models store (optional download)
   POST /recognize                 -> accepts cleaned PNG image(s), returns MusicXML
   POST /render-and-recognize      -> accepts PDF, renders pages, strips colored notes & watermarks, runs Homr
   POST /render-and-recognize-page -> accepts PDF + ?page=N, renders and recognizes a single page
@@ -17,19 +19,104 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import logging
+import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
+import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
+from collections import deque
+from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse
 
-app = FastAPI(title="Piano Studio OMR Service", version="0.1.0")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] [omr-service] %(message)s",
+)
+logger = logging.getLogger("piano.omr_service")
+
+_LOG_BUFFER: deque[str] = deque(maxlen=250)
+_STATE_LOCK = threading.Lock()
+_MODEL_SYNC_LOCK = threading.Lock()
+_RUNTIME_STATE: dict[str, Any] = {
+    "busy": False,
+    "stage": "idle",
+    "current_task": "",
+    "last_detail": "",
+    "started_at": None,
+}
+_LAST_MODEL_STATUS: dict[str, Any] | None = None
 
 _EMPTY_PAGE_MARKERS = ("No staffs found", "No noteheads or clefs found", "NoStaffDetectedError")
+_HOMR_RELEASE_BASE = "https://github.com/liebharc/homr/releases/download/onnx_checkpoints/"
+_HOMR_SINGLE_PAGE_TIMEOUT_SEC = 600
+
+
+def _log(msg: str, level: str = "info") -> None:
+    clean = str(msg).rstrip()
+    if not clean:
+        return
+    stamp = datetime.now().strftime("%H:%M:%S")
+    with _STATE_LOCK:
+        _LOG_BUFFER.append(f"[{stamp}] {clean}")
+    log_fn = getattr(logger, level, logger.info)
+    log_fn("%s", clean)
+
+
+def _get_logs(tail: int = 80) -> list[str]:
+    limit = max(1, min(250, int(tail)))
+    with _STATE_LOCK:
+        return list(_LOG_BUFFER)[-limit:]
+
+
+def _set_runtime_state(
+    *,
+    busy: bool | None = None,
+    stage: str | None = None,
+    current_task: str | None = None,
+    last_detail: str | None = None,
+    reset_timer: bool = False,
+) -> None:
+    with _STATE_LOCK:
+        if busy is not None:
+            _RUNTIME_STATE["busy"] = busy
+        if stage is not None:
+            _RUNTIME_STATE["stage"] = stage
+        if current_task is not None:
+            _RUNTIME_STATE["current_task"] = current_task
+        if last_detail is not None:
+            _RUNTIME_STATE["last_detail"] = last_detail
+        if reset_timer:
+            _RUNTIME_STATE["started_at"] = time.monotonic()
+        elif busy is False:
+            _RUNTIME_STATE["started_at"] = None
+
+
+def _get_runtime_snapshot() -> dict[str, Any]:
+    with _STATE_LOCK:
+        started_at = _RUNTIME_STATE["started_at"]
+        elapsed = round(time.monotonic() - started_at, 1) if started_at is not None else 0.0
+        return {
+            "busy": bool(_RUNTIME_STATE["busy"]),
+            "stage": str(_RUNTIME_STATE["stage"]),
+            "current_task": str(_RUNTIME_STATE["current_task"]),
+            "last_detail": str(_RUNTIME_STATE["last_detail"]),
+            "elapsed_sec": elapsed,
+        }
+
+
+def _models_dir() -> Path:
+    return Path(os.getenv("OMR_MODELS_DIR", "/models"))
 
 
 def _has_onnxruntime() -> bool:
@@ -41,12 +128,286 @@ def _page_sort_key(path: Path) -> tuple[int, str]:
     return (int(match.group(1)) if match else 0, path.name)
 
 
+def _discover_homr_model_targets() -> list[tuple[str, Path, str]]:
+    """Discover the 6 CPU ONNX model paths expected by the installed homr version."""
+    try:
+        from homr import number_recognition, staff_relations  # type: ignore
+        from homr.segmentation.config import segnet_path_onnx  # type: ignore
+        from homr.transformer.configs import default_config  # type: ignore
+    except Exception:
+        return []
+
+    raw_items = [
+        ("segnet", segnet_path_onnx),
+        ("encoder", default_config.filepaths.encoder_path),
+        ("decoder", default_config.filepaths.decoder_path),
+        ("staff_relations", staff_relations.model_path),
+        ("staff_relations_horizontal", staff_relations.horizontal_model_path),
+        ("number_recognition", number_recognition.model_path),
+    ]
+    targets: list[tuple[str, Path, str]] = []
+    for key, path_str in raw_items:
+        p = Path(path_str)
+        stem = p.name.split(".")[0]
+        targets.append((key, p, f"{_HOMR_RELEASE_BASE}{stem}.zip"))
+    return targets
+
+
+def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> list[str]:
+    extracted: list[str] = []
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = [n for n in zf.namelist() if n and not n.endswith("/")]
+        common_prefix = os.path.commonprefix(names) if names else ""
+        if common_prefix and not common_prefix.endswith("/"):
+            common_prefix = ""
+        for original in names:
+            rel = os.path.relpath(original, common_prefix) if common_prefix else original
+            if os.path.isabs(rel) or ".." in Path(rel).parts:
+                _log(f"跳过不安全的压缩包路径: {original}", level="warning")
+                continue
+            target = (dest_dir / Path(rel).name).resolve()
+            if dest_resolved not in target.parents and target != dest_resolved:
+                _log(f"跳过越界压缩包路径: {original}", level="warning")
+                continue
+            tmp_target = target.with_suffix(target.suffix + ".tmp")
+            with zf.open(original) as src, open(tmp_target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            os.replace(tmp_target, target)
+            extracted.append(target.name)
+    return extracted
+
+
+def _ensure_symlink(target_path: Path, persist_path: Path) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    if target_path.is_symlink():
+        try:
+            if target_path.resolve() == persist_path.resolve():
+                return
+        except OSError:
+            pass
+        target_path.unlink(missing_ok=True)
+    elif target_path.exists():
+        target_path.unlink(missing_ok=True)
+    target_path.symlink_to(persist_path)
+
+
+def sync_models_from_store(
+    models_dir: Path | None = None,
+    download_missing: bool = False,
+    download_timeout: int = 45,
+) -> dict[str, Any]:
+    """
+    Reconcile Homr ONNX weights between container site-packages and persistent /models store.
+    - Extracts any uploaded `<stem>.zip` found inside `models_dir`.
+    - Copies existing non-symlink container weights out into `models_dir`.
+    - Optionally downloads missing zips from GitHub Releases with timeout & progress logs.
+    - Symlinks every available persistent weight into Homr's expected target path.
+    """
+    global _LAST_MODEL_STATUS
+    store = models_dir if models_dir is not None else _models_dir()
+    with _MODEL_SYNC_LOCK:
+        try:
+            store.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            _log(f"创建持久化模型目录失败 ({store}): {exc}", level="warning")
+
+        targets = _discover_homr_model_targets()
+        present_models: list[str] = []
+        missing_models: list[dict[str, str]] = []
+        errors: list[str] = []
+
+        for key, target_path, download_url in targets:
+            persist_path = store / target_path.name
+            zip_stem = target_path.name.split(".")[0]
+            zip_path = store / f"{zip_stem}.zip"
+
+            if not persist_path.exists() and zip_path.exists():
+                try:
+                    t0 = time.monotonic()
+                    files = _safe_extract_zip(zip_path, store)
+                    _log(
+                        f"已从持久化目录解压 {zip_path.name} -> {files} ({time.monotonic() - t0:.1f}s)"
+                    )
+                except Exception as exc:
+                    msg = f"解压 {zip_path.name} 失败: {exc}"
+                    errors.append(msg)
+                    _log(msg, level="error")
+
+            if not persist_path.exists() and target_path.exists() and not target_path.is_symlink():
+                try:
+                    tmp_copy = persist_path.with_suffix(persist_path.suffix + ".tmp")
+                    shutil.copy2(target_path, tmp_copy)
+                    os.replace(tmp_copy, persist_path)
+                    _log(f"已将容器内现有权重持久化至 {persist_path}")
+                except Exception as exc:
+                    msg = f"复制现有权重 {target_path.name} 失败: {exc}"
+                    errors.append(msg)
+                    _log(msg, level="error")
+
+            if not persist_path.exists() and download_missing:
+                part_path = zip_path.with_suffix(".zip.part")
+                try:
+                    _set_runtime_state(
+                        busy=True,
+                        stage="downloading_model",
+                        current_task=key,
+                        last_detail=f"正在下载 {zip_path.name}...",
+                        reset_timer=True,
+                    )
+                    t0 = time.monotonic()
+                    _log(f"开始下载模型权重: {download_url} (timeout={download_timeout}s)")
+                    req = urllib.request.Request(download_url, method="GET")
+                    with urllib.request.urlopen(req, timeout=download_timeout) as resp:
+                        with open(part_path, "wb") as out:
+                            shutil.copyfileobj(resp, out)
+                    os.replace(part_path, zip_path)
+                    size_mb = zip_path.stat().st_size / (1024 * 1024)
+                    files = _safe_extract_zip(zip_path, store)
+                    _log(
+                        f"模型下载并解压成功: {zip_path.name} ({size_mb:.1f} MB -> {files}, {time.monotonic() - t0:.1f}s)"
+                    )
+                except Exception as exc:
+                    part_path.unlink(missing_ok=True)
+                    msg = f"下载 {zip_path.name} 失败: {exc}"
+                    errors.append(msg)
+                    _log(msg, level="error")
+                finally:
+                    _set_runtime_state(busy=False, stage="idle", current_task="")
+
+            if persist_path.exists():
+                try:
+                    _ensure_symlink(target_path, persist_path)
+                    companion_persist = store / f"{target_path.name}.data"
+                    if companion_persist.exists():
+                        _ensure_symlink(Path(f"{target_path}.data"), companion_persist)
+                    present_models.append(target_path.name)
+                except Exception as exc:
+                    msg = f"链接权重 {target_path.name} 失败: {exc}"
+                    errors.append(msg)
+                    _log(msg, level="error")
+                    missing_models.append(
+                        {"key": key, "filename": target_path.name, "zip_name": zip_path.name, "url": download_url}
+                    )
+            else:
+                missing_models.append(
+                    {"key": key, "filename": target_path.name, "zip_name": zip_path.name, "url": download_url}
+                )
+
+        total = len(targets)
+        present_count = len(present_models)
+        ready = total > 0 and present_count == total
+        status: dict[str, Any] = {
+            "models_dir": str(store),
+            "models_total": total,
+            "models_present": present_count,
+            "models_ready": ready,
+            "present_models": present_models,
+            "missing_models": missing_models,
+            "errors": errors,
+        }
+        _LAST_MODEL_STATUS = status
+        return status
+
+
+def _get_model_status_fast() -> dict[str, Any]:
+    store = _models_dir()
+    targets = _discover_homr_model_targets()
+    if not targets:
+        return {
+            "models_dir": str(store),
+            "models_total": 0,
+            "models_present": 0,
+            "models_ready": False,
+            "present_models": [],
+            "missing_models": [],
+            "errors": [],
+        }
+    present: list[str] = []
+    missing: list[dict[str, str]] = []
+    for key, target_path, download_url in targets:
+        persist_path = store / target_path.name
+        zip_stem = target_path.name.split(".")[0]
+        if persist_path.exists() or target_path.exists():
+            present.append(target_path.name)
+        else:
+            missing.append(
+                {
+                    "key": key,
+                    "filename": target_path.name,
+                    "zip_name": f"{zip_stem}.zip",
+                    "url": download_url,
+                }
+            )
+    return {
+        "models_dir": str(store),
+        "models_total": len(targets),
+        "models_present": len(present),
+        "models_ready": len(present) == len(targets),
+        "present_models": present,
+        "missing_models": missing,
+        "errors": list(_LAST_MODEL_STATUS.get("errors", [])) if _LAST_MODEL_STATUS else [],
+    }
+
+
+def _ensure_models_ready_or_raise() -> None:
+    status = sync_models_from_store(download_missing=False)
+    if status["models_total"] == 0 or status["models_ready"]:
+        return
+
+    _log(
+        f"检测到缺失 {len(status['missing_models'])} 个模型权重，尝试快速自动拉取（timeout=30s）...",
+        level="warning",
+    )
+    status = sync_models_from_store(download_missing=True, download_timeout=30)
+    if status["models_ready"]:
+        return
+
+    missing_names = ", ".join(m["zip_name"] for m in status["missing_models"])
+    err_summary = "; ".join(status["errors"][:2]) if status["errors"] else "未联网下载"
+    detail = (
+        f"缺少 {len(status['missing_models'])}/{status['models_total']} 个 Homr 模型权重 "
+        f"({missing_names})。请将压缩包放入宿主机 "
+        f"/vol1/1000/Docker/piano/data/homr_models/ 后点击「扫描权重目录」"
+        f"（自动拉取错误: {err_summary}）"
+    )
+    _log(detail, level="error")
+    raise HTTPException(status_code=503, detail=detail)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _log("OMR 服务启动，正在校验持久化模型目录...")
+    try:
+        st = await asyncio.to_thread(sync_models_from_store, None, False)
+        if st["models_total"] == 0:
+            _log("未导入 homr 包或未能解析权重清单", level="warning")
+        elif st["models_ready"]:
+            _log(f"模型权重已就绪: {st['models_present']}/{st['models_total']} ({st['models_dir']})")
+        else:
+            missing = ", ".join(m["zip_name"] for m in st["missing_models"])
+            _log(
+                f"模型权重缺失 {len(st['missing_models'])}/{st['models_total']}: {missing}。"
+                f"可将压缩包放入宿主机 /vol1/1000/Docker/piano/data/homr_models/ 后点击「扫描权重目录」",
+                level="warning",
+            )
+    except Exception as exc:
+        _log(f"启动检查模型目录异常: {exc}", level="warning")
+    yield
+
+
+app = FastAPI(title="Piano Studio OMR Service", version="0.2.0", lifespan=lifespan)
+
+
 def _clean_score_image(src_png: Path, dst_png: Path, max_chroma: int = 42, max_lum: int = 185) -> None:
     """Strip colored teaching annotations, light-gray watermarks, and dark screenshot borders."""
     from PIL import Image
 
+    t0 = time.monotonic()
     with Image.open(src_png) as img:
         rgb = img.convert("RGB")
+        w, h = rgb.size
         try:
             import numpy as np  # type: ignore
 
@@ -57,11 +418,11 @@ def _clean_score_image(src_png: Path, dst_png: Path, max_chroma: int = 42, max_l
             ink = ((hi - lo) <= max_chroma) & (lum <= max_lum)
             mask = np.where(ink, 0, 255).astype(np.uint8)
             Image.fromarray(mask, mode="L").save(dst_png, format="PNG")
+            _log(f"[clean] {src_png.name} {w}x{h} numpy 完成 ({time.monotonic() - t0:.2f}s)")
             return
         except ImportError:
             pass
 
-        w, h = rgb.size
         raw = rgb.tobytes()
 
     total = w * h
@@ -77,6 +438,7 @@ def _clean_score_image(src_png: Path, dst_png: Path, max_chroma: int = 42, max_l
 
     out = Image.frombytes("L", (w, h), bytes(mask_bytes))
     out.save(dst_png, format="PNG")
+    _log(f"[clean] {src_png.name} {w}x{h} python 完成 ({time.monotonic() - t0:.2f}s)")
 
 
 def _merge_musicxml_pages(xml_paths: list[Path]) -> str:
@@ -118,22 +480,70 @@ def _merge_musicxml_pages(xml_paths: list[Path]) -> str:
 def _run_homr_single_image(img: Path, work_dir: Path, homr_bin: str) -> Path | None:
     expected_xml = img.with_suffix(".musicxml")
     expected_xml.unlink(missing_ok=True)
-    proc = subprocess.run(
-        [homr_bin, "--no-title", str(img)],
-        cwd=str(work_dir),
-        capture_output=True,
-        text=True,
-        timeout=600,
+    cmd = [homr_bin, "--no-title", str(img)]
+    _log(f"[homr] 启动推理: {' '.join(cmd)}")
+    _set_runtime_state(
+        stage="homr_inference",
+        current_task=img.name,
+        last_detail=f"启动 Homr 推理 {img.name}",
     )
+
+    t0 = time.monotonic()
+    lines: list[str] = []
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(work_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+    def _drain_stdout() -> None:
+        if proc.stdout is None:
+            return
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            lines.append(line)
+            if len(lines) > 200:
+                del lines[:-150]
+            _log(f"[homr:{img.name}] {line}")
+            _set_runtime_state(last_detail=line[:160])
+
+    reader = threading.Thread(target=_drain_stdout, daemon=True)
+    reader.start()
+
+    try:
+        rc = proc.wait(timeout=_HOMR_SINGLE_PAGE_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        reader.join(timeout=2)
+        elapsed = time.monotonic() - t0
+        tail = "\n".join(lines)[-400:]
+        _log(
+            f"[homr] {img.name} 推理超时 ({elapsed:.1f}s > {_HOMR_SINGLE_PAGE_TIMEOUT_SEC}s)",
+            level="error",
+        )
+        raise RuntimeError(
+            f"Homr 单页推理超时（{img.name}, >{_HOMR_SINGLE_PAGE_TIMEOUT_SEC}s），最后输出: {tail}"
+        ) from exc
+
+    reader.join(timeout=2)
+    elapsed = time.monotonic() - t0
+    _log(f"[homr] {img.name} 结束: exit={rc}, 耗时 {elapsed:.1f}s")
+
     if expected_xml.exists() and expected_xml.stat().st_size > 0:
         return expected_xml
 
-    combined = f"{proc.stderr or ''}\n{proc.stdout or ''}"
-    if proc.returncode == 2 and any(marker in combined for marker in _EMPTY_PAGE_MARKERS):
+    combined = "\n".join(lines)
+    if rc == 2 and any(marker in combined for marker in _EMPTY_PAGE_MARKERS):
+        _log(f"[homr] {img.name} 未检测到五线谱，按空页/封面跳过")
         return None
 
     err_tail = combined.strip()[-400:]
-    raise RuntimeError(f"Homr 识别失败（{img.name}, exit={proc.returncode}）: {err_tail}")
+    raise RuntimeError(f"Homr 识别失败（{img.name}, exit={rc}）: {err_tail}")
 
 
 def _run_homr_on_images(images: list[Path], work_dir: Path) -> str:
@@ -142,6 +552,7 @@ def _run_homr_on_images(images: list[Path], work_dir: Path) -> str:
         raise HTTPException(status_code=503, detail="homr CLI 未安装")
     if not _has_onnxruntime():
         raise HTTPException(status_code=503, detail="onnxruntime 未安装，请安装 homr[cpu]")
+    _ensure_models_ready_or_raise()
 
     xml_outputs: list[Path] = []
     for img in images:
@@ -156,52 +567,81 @@ def _run_homr_on_images(images: list[Path], work_dir: Path) -> str:
 
 
 def _recognize_bytes_sync(payloads: list[tuple[str, bytes]]) -> tuple[int, str]:
-    with tempfile.TemporaryDirectory(prefix="piano_omr_") as tmp:
-        work = Path(tmp)
-        saved: list[Path] = []
-        for name, data in payloads:
-            p = work / name
-            p.write_bytes(data)
-            saved.append(p)
-        musicxml = _run_homr_on_images(saved, work)
-        return len(saved), musicxml
+    _set_runtime_state(
+        busy=True,
+        stage="recognize_images",
+        current_task=f"{len(payloads)} 张图片",
+        last_detail="准备写入临时图片...",
+        reset_timer=True,
+    )
+    t0 = time.monotonic()
+    try:
+        with tempfile.TemporaryDirectory(prefix="piano_omr_") as tmp:
+            work = Path(tmp)
+            saved: list[Path] = []
+            for name, data in payloads:
+                p = work / name
+                p.write_bytes(data)
+                saved.append(p)
+            musicxml = _run_homr_on_images(saved, work)
+            _log(f"[task] /recognize 完成: {len(saved)} 张, 总耗时 {time.monotonic() - t0:.1f}s")
+            return len(saved), musicxml
+    finally:
+        _set_runtime_state(busy=False, stage="idle", current_task="")
 
 
 def _render_and_recognize_pdf_sync(pdf_bytes: bytes) -> tuple[int, str]:
     if not shutil.which("pdftoppm"):
         raise HTTPException(status_code=503, detail="pdftoppm 未安装")
 
-    with tempfile.TemporaryDirectory(prefix="piano_omr_pdf_") as tmp:
-        work = Path(tmp)
-        pdf_path = work / "input.pdf"
-        pdf_path.write_bytes(pdf_bytes)
+    _set_runtime_state(
+        busy=True,
+        stage="pdftoppm",
+        current_task="整份 PDF",
+        last_detail=f"PDF 大小 {len(pdf_bytes) / 1024:.1f} KB",
+        reset_timer=True,
+    )
+    t0 = time.monotonic()
+    try:
+        with tempfile.TemporaryDirectory(prefix="piano_omr_pdf_") as tmp:
+            work = Path(tmp)
+            pdf_path = work / "input.pdf"
+            pdf_path.write_bytes(pdf_bytes)
 
-        raw_dir = work / "raw"
-        clean_dir = work / "clean"
-        raw_dir.mkdir(parents=True, exist_ok=True)
-        clean_dir.mkdir(parents=True, exist_ok=True)
+            raw_dir = work / "raw"
+            clean_dir = work / "clean"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            clean_dir.mkdir(parents=True, exist_ok=True)
 
-        proc = subprocess.run(
-            ["pdftoppm", "-png", "-r", "220", "-f", "1", "-l", "20", str(pdf_path), str(raw_dir / "page")],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if proc.returncode != 0:
-            raise HTTPException(status_code=400, detail=f"pdftoppm 失败: {(proc.stderr or proc.stdout)[:300]}")
+            t_pdf = time.monotonic()
+            proc = subprocess.run(
+                ["pdftoppm", "-png", "-r", "220", "-f", "1", "-l", "20", str(pdf_path), str(raw_dir / "page")],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode != 0:
+                raise HTTPException(
+                    status_code=400, detail=f"pdftoppm 失败: {(proc.stderr or proc.stdout)[:300]}"
+                )
 
-        raw_pngs = sorted(raw_dir.glob("page-*.png"), key=_page_sort_key)
-        if not raw_pngs:
-            raise HTTPException(status_code=400, detail="PDF 未渲染出有效页面")
+            raw_pngs = sorted(raw_dir.glob("page-*.png"), key=_page_sort_key)
+            _log(f"[pdftoppm] 整份 PDF 渲染 {len(raw_pngs)} 页 ({time.monotonic() - t_pdf:.2f}s)")
+            if not raw_pngs:
+                raise HTTPException(status_code=400, detail="PDF 未渲染出有效页面")
 
-        cleaned: list[Path] = []
-        for raw_png in raw_pngs:
-            dst = clean_dir / raw_png.name
-            _clean_score_image(raw_png, dst)
-            cleaned.append(dst)
+            _set_runtime_state(stage="preprocess", last_detail=f"正在去色预处理 {len(raw_pngs)} 页...")
+            cleaned: list[Path] = []
+            for raw_png in raw_pngs:
+                dst = clean_dir / raw_png.name
+                _clean_score_image(raw_png, dst)
+                cleaned.append(dst)
 
-        musicxml = _run_homr_on_images(cleaned, work)
-        return len(cleaned), musicxml
+            musicxml = _run_homr_on_images(cleaned, work)
+            _log(f"[task] /render-and-recognize 完成: {len(cleaned)} 页, 总耗时 {time.monotonic() - t0:.1f}s")
+            return len(cleaned), musicxml
+    finally:
+        _set_runtime_state(busy=False, stage="idle", current_task="")
 
 
 def _render_and_recognize_pdf_page_sync(pdf_bytes: bytes, page: int) -> dict[str, object]:
@@ -213,64 +653,115 @@ def _render_and_recognize_pdf_page_sync(pdf_bytes: bytes, page: int) -> dict[str
     if not _has_onnxruntime():
         raise HTTPException(status_code=503, detail="onnxruntime 未安装，请安装 homr[cpu]")
 
-    with tempfile.TemporaryDirectory(prefix="piano_omr_p_") as tmp:
-        work = Path(tmp)
-        pdf_path = work / "input.pdf"
-        pdf_path.write_bytes(pdf_bytes)
+    _set_runtime_state(
+        busy=True,
+        stage="model_check",
+        current_task=f"第 {page} 页",
+        last_detail=f"收到 PDF ({len(pdf_bytes) / 1024:.1f} KB)，正在检查模型权重...",
+        reset_timer=True,
+    )
+    t0 = time.monotonic()
+    try:
+        _ensure_models_ready_or_raise()
 
-        raw_dir = work / "raw"
-        clean_dir = work / "clean"
-        raw_dir.mkdir(parents=True, exist_ok=True)
-        clean_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="piano_omr_p_") as tmp:
+            work = Path(tmp)
+            pdf_path = work / "input.pdf"
+            pdf_path.write_bytes(pdf_bytes)
 
-        proc = subprocess.run(
-            [
-                "pdftoppm",
-                "-png",
-                "-r",
-                "220",
-                "-f",
-                str(page),
-                "-l",
-                str(page),
-                str(pdf_path),
-                str(raw_dir / "page"),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if proc.returncode != 0:
-            raise HTTPException(status_code=400, detail=f"pdftoppm 失败: {(proc.stderr or proc.stdout)[:300]}")
+            raw_dir = work / "raw"
+            clean_dir = work / "clean"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            clean_dir.mkdir(parents=True, exist_ok=True)
 
-        raw_pngs = sorted(raw_dir.glob("page-*.png"), key=_page_sort_key)
-        if not raw_pngs:
-            return {"engine": "homr-v1", "page": page, "empty": True, "musicxml": ""}
+            _set_runtime_state(stage="pdftoppm", last_detail=f"正在渲染第 {page} 页...")
+            t_pdf = time.monotonic()
+            proc = subprocess.run(
+                [
+                    "pdftoppm",
+                    "-png",
+                    "-r",
+                    "220",
+                    "-f",
+                    str(page),
+                    "-l",
+                    str(page),
+                    str(pdf_path),
+                    str(raw_dir / "page"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode != 0:
+                raise HTTPException(
+                    status_code=400, detail=f"pdftoppm 失败: {(proc.stderr or proc.stdout)[:300]}"
+                )
 
-        dst = clean_dir / f"page-{page}.png"
-        _clean_score_image(raw_pngs[0], dst)
-        xml_path = _run_homr_single_image(dst, work, homr_bin)
-        if xml_path is None:
-            return {"engine": "homr-v1", "page": page, "empty": True, "musicxml": ""}
-        return {
-            "engine": "homr-v1",
-            "page": page,
-            "empty": False,
-            "musicxml": xml_path.read_text(encoding="utf-8", errors="replace"),
-        }
+            raw_pngs = sorted(raw_dir.glob("page-*.png"), key=_page_sort_key)
+            _log(f"[pdftoppm] 第 {page} 页渲染出 {len(raw_pngs)} 张图片 ({time.monotonic() - t_pdf:.2f}s)")
+            if not raw_pngs:
+                return {"engine": "homr-v1", "page": page, "empty": True, "musicxml": ""}
+
+            _set_runtime_state(stage="preprocess", last_detail=f"正在去色预处理第 {page} 页...")
+            dst = clean_dir / f"page-{page}.png"
+            _clean_score_image(raw_pngs[0], dst)
+            xml_path = _run_homr_single_image(dst, work, homr_bin)
+            total_dt = time.monotonic() - t0
+            if xml_path is None:
+                _log(f"[task] 第 {page} 页为空页/跳过 (总耗时 {total_dt:.1f}s)")
+                return {"engine": "homr-v1", "page": page, "empty": True, "musicxml": ""}
+
+            xml_text = xml_path.read_text(encoding="utf-8", errors="replace")
+            _log(f"[task] 第 {page} 页识别完成 ({len(xml_text)} 字符, 总耗时 {total_dt:.1f}s)")
+            return {
+                "engine": "homr-v1",
+                "page": page,
+                "empty": False,
+                "musicxml": xml_text,
+            }
+    finally:
+        _set_runtime_state(busy=False, stage="idle", current_task="")
 
 
 @app.get("/health")
 def health():
     has_homr = shutil.which("homr") is not None
     has_ort = _has_onnxruntime()
+    model_status = _get_model_status_fast()
+    runtime = _get_runtime_snapshot()
+    is_ok = has_homr and has_ort and (model_status["models_total"] == 0 or model_status["models_ready"])
     return {
-        "status": "ok" if (has_homr and has_ort) else "degraded",
+        "status": "ok" if is_ok else "degraded",
         "engine": "homr-v1",
         "homr_installed": has_homr,
         "onnxruntime_installed": has_ort,
         "pdftoppm_installed": shutil.which("pdftoppm") is not None,
+        "models_dir": model_status["models_dir"],
+        "models_ready": model_status["models_ready"],
+        "models_present": model_status["models_present"],
+        "models_total": model_status["models_total"],
+        "missing_models": model_status["missing_models"],
+        **runtime,
     }
+
+
+@app.get("/logs")
+def get_logs(tail: int = Query(default=80, ge=1, le=250)):
+    runtime = _get_runtime_snapshot()
+    model_status = _get_model_status_fast()
+    return {
+        **runtime,
+        **model_status,
+        "logs": _get_logs(tail),
+    }
+
+
+@app.post("/models/sync")
+async def sync_models(download: bool = Query(default=False)):
+    _log(f"收到模型同步请求 (download={download})")
+    result = await asyncio.to_thread(sync_models_from_store, None, download)
+    return JSONResponse(result)
 
 
 @app.post("/recognize")
@@ -287,6 +778,7 @@ async def recognize(files: list[UploadFile] = File(...)):
     except HTTPException:
         raise
     except Exception as exc:
+        _log(f"/recognize 异常: {exc}", level="error")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     return JSONResponse({"engine": "homr-v1", "pages": page_count, "musicxml": musicxml})
@@ -300,6 +792,7 @@ async def render_and_recognize(pdf_file: UploadFile = File(...)):
     except HTTPException:
         raise
     except Exception as exc:
+        _log(f"/render-and-recognize 异常: {exc}", level="error")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     return JSONResponse({"engine": "homr-v1", "pages": page_count, "musicxml": musicxml})
@@ -316,6 +809,7 @@ async def render_and_recognize_page(
     except HTTPException:
         raise
     except Exception as exc:
+        _log(f"/render-and-recognize-page (p={page}) 异常: {exc}", level="error")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     return JSONResponse(result)

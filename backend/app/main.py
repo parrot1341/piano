@@ -73,7 +73,14 @@ from .importers import (
     validate_external_url,
 )
 from .models import OMRJob, PracticeSession, Score, User, UserLibrary
-from .omr_engine import check_omr_service_health, has_pdftoppm
+from .omr_engine import (
+    OMREngineError,
+    check_omr_service_health,
+    fetch_omr_service_logs,
+    get_backend_omr_logs,
+    has_pdftoppm,
+    trigger_omr_models_sync,
+)
 from .omr_worker import enqueue_omr_job, enqueue_omr_jobs
 from .schemas import (
     AlignAnchorsUpdate,
@@ -2479,3 +2486,44 @@ def admin_list_omr_jobs(
 ):
     jobs = db.query(OMRJob).order_by(OMRJob.created_at.desc()).limit(100).all()
     return [OMRJobOut.model_validate(j) for j in jobs]
+
+
+@app.get("/api/admin/omr-diagnostics", tags=["admin"])
+def admin_get_omr_diagnostics(
+    tail: int = Query(default=80, ge=10, le=200),
+    _admin: User = Depends(require_admin),
+):
+    service_url = (settings.omr_service_url or "").strip()
+    health = check_omr_service_health(service_url)
+    omr_logs: list[str] = []
+    omr_error = ""
+    if service_url:
+        try:
+            payload = fetch_omr_service_logs(service_url, tail=tail)
+            omr_logs = list(payload.get("logs") or [])
+        except OMREngineError as exc:
+            omr_error = str(exc)
+
+    return {
+        "omr_service_url": service_url,
+        "omr_timeout_sec": settings.omr_timeout_sec,
+        "pdftoppm_available": has_pdftoppm(),
+        "health": health,
+        "backend_logs": get_backend_omr_logs(tail=tail),
+        "omr_service_logs": omr_logs,
+        "omr_service_error": omr_error,
+    }
+
+
+@app.post("/api/admin/omr-models/sync", tags=["admin"])
+def admin_sync_omr_models(
+    download: bool = Query(default=False),
+    _admin: User = Depends(require_admin),
+):
+    service_url = (settings.omr_service_url or "").strip()
+    if not service_url:
+        raise HTTPException(status_code=400, detail="未配置 PIANO_OMR_SERVICE_URL")
+    try:
+        return trigger_omr_models_sync(service_url, download=download)
+    except OMREngineError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc

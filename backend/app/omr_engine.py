@@ -5,17 +5,49 @@ Pure-stdlib HTTP adapter for an optional containerized OMR service
 from __future__ import annotations
 
 import json
+import logging
 import queue
 import shutil
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
+
+_omr_logger = logging.getLogger("piano.omr")
+if not _omr_logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] [piano-omr] %(message)s"))
+    _omr_logger.addHandler(_handler)
+_omr_logger.setLevel(logging.INFO)
+_omr_logger.propagate = False
+
+_BACKEND_LOG_LOCK = threading.Lock()
+_BACKEND_OMR_LOGS: deque[str] = deque(maxlen=250)
+
+
+def record_omr_log(msg: str, level: str = "info") -> None:
+    clean = str(msg).rstrip()
+    if not clean:
+        return
+    stamp = datetime.now().strftime("%H:%M:%S")
+    with _BACKEND_LOG_LOCK:
+        _BACKEND_OMR_LOGS.append(f"[{stamp}] {clean}")
+    log_fn = getattr(_omr_logger, level, _omr_logger.info)
+    log_fn("%s", clean)
+
+
+def get_backend_omr_logs(tail: int = 80) -> list[str]:
+    limit = max(1, min(250, int(tail)))
+    with _BACKEND_LOG_LOCK:
+        return list(_BACKEND_OMR_LOGS)[-limit:]
 
 
 class OMREngineError(RuntimeError):
@@ -90,13 +122,14 @@ def render_pdf_to_pngs(
     return sorted(out_dir.glob("page-*.png"))
 
 
-def check_omr_service_health(service_url: str | None, timeout_sec: float = 3.0) -> dict[str, Any]:
-    """Check whether the optional OMR microservice is reachable."""
+def check_omr_service_health(service_url: str | None, timeout_sec: float = 5.0) -> dict[str, Any]:
+    """Check whether the optional OMR microservice is reachable and inspect model/runtime state."""
     base = (service_url or "").strip().rstrip("/")
     if not base:
         return {
             "configured": False,
             "available": False,
+            "service_status": "unconfigured",
             "engine": "",
             "detail": "未配置 PIANO_OMR_SERVICE_URL",
         }
@@ -105,19 +138,81 @@ def check_omr_service_health(service_url: str | None, timeout_sec: float = 3.0) 
         with _open_omr_request(req, timeout_sec=timeout_sec) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             data = json.loads(raw) if raw.strip().startswith("{") else {}
+            svc_status = str(data.get("status") or "ok")
             return {
                 "configured": True,
                 "available": resp.status == 200,
+                "service_status": svc_status,
                 "engine": str(data.get("engine") or "omr-http"),
-                "detail": "OMR 服务在线",
+                "detail": "OMR 服务在线" if svc_status == "ok" else "OMR 服务降级（缺少依赖或模型权重）",
+                "onnxruntime_installed": bool(data.get("onnxruntime_installed", False)),
+                "models_dir": str(data.get("models_dir") or "/models"),
+                "models_ready": bool(data.get("models_ready", False)),
+                "models_present": int(data.get("models_present", 0)),
+                "models_total": int(data.get("models_total", 0)),
+                "missing_models": list(data.get("missing_models") or []),
+                "busy": bool(data.get("busy", False)),
+                "stage": str(data.get("stage") or "idle"),
+                "current_task": str(data.get("current_task") or ""),
+                "last_detail": str(data.get("last_detail") or ""),
+                "elapsed_sec": float(data.get("elapsed_sec") or 0.0),
             }
     except Exception as exc:
         return {
             "configured": True,
             "available": False,
+            "service_status": "offline",
             "engine": "",
             "detail": f"OMR 服务不可达: {exc}",
         }
+
+
+def fetch_omr_service_logs(
+    service_url: str | None,
+    tail: int = 80,
+    timeout_sec: float = 5.0,
+) -> dict[str, Any]:
+    """Fetch streaming log lines and live runtime snapshot from the OMR container."""
+    base = (service_url or "").strip().rstrip("/")
+    if not base:
+        raise OMREngineError("未配置 PIANO_OMR_SERVICE_URL")
+    req = urllib.request.Request(f"{base}/logs?tail={max(1, min(250, int(tail)))}", method="GET")
+    try:
+        with _open_omr_request(req, timeout_sec=timeout_sec) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        raise OMREngineError(f"获取 OMR 服务日志失败: {exc}") from exc
+
+
+def trigger_omr_models_sync(
+    service_url: str | None,
+    download: bool = False,
+    timeout_sec: int = 120,
+) -> dict[str, Any]:
+    """Ask the OMR container to scan/extract/symlink persistent /models weights (optionally downloading)."""
+    base = (service_url or "").strip().rstrip("/")
+    if not base:
+        raise OMREngineError("未配置 PIANO_OMR_SERVICE_URL")
+    flag = "true" if download else "false"
+    req = urllib.request.Request(
+        f"{base}/models/sync?download={flag}",
+        data=b"",
+        method="POST",
+    )
+    record_omr_log(f"请求 OMR 同步模型目录 (download={flag}, timeout={timeout_sec}s)")
+    t0 = time.monotonic()
+    try:
+        with _open_omr_request(req, timeout_sec=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            record_omr_log(
+                f"模型同步返回: {data.get('models_present', 0)}/{data.get('models_total', 0)} "
+                f"(ready={data.get('models_ready')}, {time.monotonic() - t0:.1f}s)"
+            )
+            return data
+    except Exception as exc:
+        elapsed = time.monotonic() - t0
+        record_omr_log(f"模型同步失败 ({elapsed:.1f}s): {exc}", level="error")
+        raise OMREngineError(f"同步 OMR 模型权重失败: {exc}") from exc
 
 
 def call_omr_recognize_images(
@@ -177,37 +272,55 @@ def call_omr_recognize_pdf_page(
     base = service_url.strip().rstrip("/")
     if not base:
         raise OMREngineError("未配置 PIANO_OMR_SERVICE_URL")
+    pdf_bytes = pdf_path.read_bytes()
     payload, content_type = _encode_multipart(
-        [("pdf_file", pdf_path.name, pdf_path.read_bytes(), "application/pdf")]
+        [("pdf_file", pdf_path.name, pdf_bytes, "application/pdf")]
     )
+    url = f"{base}/render-and-recognize-page?page={int(page_num)}"
     req = urllib.request.Request(
-        f"{base}/render-and-recognize-page?page={int(page_num)}",
+        url,
         data=payload,
         method="POST",
         headers={"Content-Type": content_type},
     )
+    record_omr_log(
+        f"-> POST {url} (pdf={len(pdf_bytes) / 1024:.1f} KB, timeout={timeout_sec}s)"
+    )
+    t0 = time.monotonic()
     try:
         with _open_omr_request(req, timeout_sec=timeout_sec) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
+        elapsed = time.monotonic() - t0
         err_body = exc.read().decode("utf-8", errors="replace")[:300]
+        record_omr_log(
+            f"<- HTTP {exc.code} (p={page_num}, {elapsed:.1f}s): {err_body}",
+            level="error",
+        )
         if exc.code == 404:
             raise OMRNotFoundError(f"OMR 服务未提供单页接口: HTTP 404 {err_body}") from exc
         raise OMREngineError(f"OMR 服务返回 HTTP {exc.code}: {err_body}") from exc
     except Exception as exc:
-        raise OMREngineError(f"调用 OMR 服务失败: {exc}") from exc
+        elapsed = time.monotonic() - t0
+        msg = f"调用 OMR 服务失败: {exc} (超时 {timeout_sec}s，已耗时 {elapsed:.1f}s)"
+        record_omr_log(f"<- 异常 (p={page_num}): {msg}", level="error")
+        raise OMREngineError(msg) from exc
 
+    elapsed = time.monotonic() - t0
     try:
         data = json.loads(raw.decode("utf-8"))
         engine = str(data.get("engine") or "homr-v1")
         if data.get("empty"):
+            record_omr_log(f"<- OK (p={page_num}, empty=true, {elapsed:.1f}s)")
             return None, engine
         xml_text = str(data.get("musicxml") or "")
     except Exception as exc:
+        record_omr_log(f"<- 解析 JSON 失败 (p={page_num}, {elapsed:.1f}s): {exc}", level="error")
         raise OMREngineError(f"解析 OMR JSON 响应失败: {exc}") from exc
 
     if not xml_text.strip():
         raise OMREngineError(f"第 {page_num} 页未返回有效 MusicXML 内容")
+    record_omr_log(f"<- OK (p={page_num}, xml={len(xml_text)} chars, {elapsed:.1f}s)")
     return xml_text.encode("utf-8"), engine
 
 
@@ -247,31 +360,42 @@ def merge_musicxml_pages(xml_chunks: list[bytes]) -> bytes:
 
 
 def _read_omr_response(req: urllib.request.Request, timeout_sec: int) -> tuple[bytes, str]:
+    record_omr_log(f"-> {req.get_method()} {req.full_url} (timeout={timeout_sec}s)")
+    t0 = time.monotonic()
     try:
         with _open_omr_request(req, timeout_sec=timeout_sec) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             raw = resp.read()
     except urllib.error.HTTPError as exc:
+        elapsed = time.monotonic() - t0
         err_body = exc.read().decode("utf-8", errors="replace")[:300]
+        record_omr_log(f"<- HTTP {exc.code} ({elapsed:.1f}s): {err_body}", level="error")
         if exc.code == 404:
             raise OMRNotFoundError(f"OMR 服务返回 HTTP 404: {err_body}") from exc
         raise OMREngineError(f"OMR 服务返回 HTTP {exc.code}: {err_body}") from exc
     except Exception as exc:
-        raise OMREngineError(f"调用 OMR 服务失败: {exc}") from exc
+        elapsed = time.monotonic() - t0
+        msg = f"调用 OMR 服务失败: {exc} (超时 {timeout_sec}s，已耗时 {elapsed:.1f}s)"
+        record_omr_log(f"<- 异常: {msg}", level="error")
+        raise OMREngineError(msg) from exc
 
+    elapsed = time.monotonic() - t0
     if "application/json" in ctype:
         try:
             data = json.loads(raw.decode("utf-8"))
             xml_text = str(data.get("musicxml") or "")
             engine = str(data.get("engine") or "homr-v1")
         except Exception as exc:
+            record_omr_log(f"<- 解析 JSON 失败 ({elapsed:.1f}s): {exc}", level="error")
             raise OMREngineError(f"解析 OMR JSON 响应失败: {exc}") from exc
         if not xml_text.strip():
             raise OMREngineError("OMR 服务未返回有效 MusicXML 内容")
+        record_omr_log(f"<- OK ({len(xml_text)} chars, {elapsed:.1f}s)")
         return xml_text.encode("utf-8"), engine
 
     if not raw.strip():
         raise OMREngineError("OMR 服务返回空响应")
+    record_omr_log(f"<- OK (raw={len(raw)} B, {elapsed:.1f}s)")
     return raw, "homr-v1"
 
 

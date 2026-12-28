@@ -325,3 +325,39 @@ export interface BatchScoreActionResponse {
   skipped: BatchScoreSkippedItem[];
   message: string;
 }
+
+export interface OMRMissingModel {
+  key: string;
+  filename: string;
+  zip_name: string;
+  url: string;
+}
+
+export interface OMRHealthInfo {
+  configured: boolean;
+  available: boolean;
+  service_status?: string;
+  engine: string;
+  detail: string;
+  onnxruntime_installed?: boolean;
+  models_dir?: string;
+  models_ready?: boolean;
+  models_present?: number;
+  models_total?: number;
+  missing_models?: OMRMissingModel[];
+  busy?: boolean;
+  stage?: string;
+  current_task?: string;
+  last_detail?: string;
+  elapsed_sec?: number;
+}
+
+export interface OMRDiagnosticsResponse {
+  omr_service_url: string;
+  omr_timeout_sec: number;
+  pdftoppm_available: boolean;
+  health: OMRHealthInfo;
+  backend_logs: string[];
+  omr_service_logs: string[];
+  omr_service_error: string;
+}

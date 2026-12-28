@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -6,6 +7,7 @@ import threading
 import time
 import unittest
 import urllib.request
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -19,7 +21,9 @@ from app.omr_engine import (
     call_omr_recognize_images,
     call_omr_recognize_pdf_page,
     check_omr_service_health,
+    get_backend_omr_logs,
     merge_musicxml_pages,
+    record_omr_log,
 )
 from app.omr_preprocess import (
     PreprocessConfig,
@@ -205,22 +209,22 @@ class TestOMREngineAdapter(unittest.TestCase):
 
         recorded_cmds: list[list[str]] = []
 
-        def fake_run(cmd, **_kwargs):
+        def fake_popen(cmd, **_kwargs):
             recorded_cmds.append(list(cmd))
             img_path = Path(cmd[-1])
             proc = mock.MagicMock()
             if img_path.name == "page-1.png":
+                proc.stdout = io.StringIO("No staffs found on any page\n")
+                proc.wait.return_value = 2
                 proc.returncode = 2
-                proc.stdout = ""
-                proc.stderr = "No staffs found on any page"
                 return proc
             img_path.with_suffix(".musicxml").write_text(
                 '<score-partwise><part id="P1"><measure number="1"/></part></score-partwise>',
                 encoding="utf-8",
             )
+            proc.stdout = io.StringIO("Finished page-2.png\n")
+            proc.wait.return_value = 0
             proc.returncode = 0
-            proc.stdout = ""
-            proc.stderr = ""
             return proc
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -233,7 +237,8 @@ class TestOMREngineAdapter(unittest.TestCase):
             with (
                 mock.patch.object(server_mod.shutil, "which", return_value="/usr/local/bin/homr"),
                 mock.patch.object(server_mod, "_has_onnxruntime", return_value=True),
-                mock.patch.object(server_mod.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(server_mod, "_ensure_models_ready_or_raise", return_value=None),
+                mock.patch.object(server_mod.subprocess, "Popen", side_effect=fake_popen),
             ):
                 xml_text = server_mod._run_homr_on_images([p1, p2], work)
 
@@ -243,6 +248,8 @@ class TestOMREngineAdapter(unittest.TestCase):
             self.assertIn("--no-title", cmd)
         self.assertIn("<score-partwise>", xml_text)
         self.assertIn('<measure number="1"', xml_text)
+        logs_joined = "\n".join(server_mod._get_logs(50))
+        self.assertIn("Finished page-2.png", logs_joined)
 
     def test_omr_server_render_and_recognize_page_sync(self):
         server_path = Path(__file__).resolve().parents[2] / "omr-service" / "server.py"
@@ -260,12 +267,18 @@ class TestOMREngineAdapter(unittest.TestCase):
             if cmd[0] == "pdftoppm":
                 prefix = Path(cmd[-1])
                 (prefix.parent / "page-2.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-                return proc
+            return proc
+
+        def fake_popen(cmd, **_kwargs):
             img_path = Path(cmd[-1])
             img_path.with_suffix(".musicxml").write_text(
                 '<score-partwise><part id="P1"><measure number="1"/></part></score-partwise>',
                 encoding="utf-8",
             )
+            proc = mock.MagicMock()
+            proc.stdout = io.StringIO("homr page-2 done\n")
+            proc.wait.return_value = 0
+            proc.returncode = 0
             return proc
 
         def fake_clean(_src: Path, dst: Path) -> None:
@@ -277,8 +290,10 @@ class TestOMREngineAdapter(unittest.TestCase):
         with (
             mock.patch.object(server_mod.shutil, "which", side_effect=fake_which),
             mock.patch.object(server_mod, "_has_onnxruntime", return_value=True),
+            mock.patch.object(server_mod, "_ensure_models_ready_or_raise", return_value=None),
             mock.patch.object(server_mod, "_clean_score_image", side_effect=fake_clean),
             mock.patch.object(server_mod.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(server_mod.subprocess, "Popen", side_effect=fake_popen),
         ):
             res = server_mod._render_and_recognize_pdf_page_sync(b"%PDF-1.4\n%%EOF\n", 2)
 
@@ -286,6 +301,43 @@ class TestOMREngineAdapter(unittest.TestCase):
         self.assertEqual(res["page"], 2)
         self.assertFalse(res["empty"])
         self.assertIn("<score-partwise>", str(res["musicxml"]))
+
+    def test_omr_server_model_store_auto_extracts_zip_and_symlinks(self):
+        server_path = Path(__file__).resolve().parents[2] / "omr-service" / "server.py"
+        spec = importlib.util.spec_from_file_location("piano_omr_server_models_test", server_path)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        server_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(server_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models_dir = root / "models"
+            site_dir = root / "site" / "homr" / "seg"
+            models_dir.mkdir(parents=True)
+            target_path = site_dir / "fake_model.onnx"
+            zip_path = models_dir / "fake_model.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("nested/fake_model.onnx", b"ONNX-FAKE-WEIGHTS")
+
+            fake_targets = [("fake", target_path, "https://example.com/fake_model.zip")]
+            with mock.patch.object(server_mod, "_discover_homr_model_targets", return_value=fake_targets):
+                st = server_mod.sync_models_from_store(models_dir=models_dir, download_missing=False)
+
+            persist_path = models_dir / "fake_model.onnx"
+            self.assertTrue(st["models_ready"])
+            self.assertEqual(st["models_present"], 1)
+            self.assertEqual(st["models_total"], 1)
+            self.assertTrue(persist_path.exists())
+            self.assertEqual(persist_path.read_bytes(), b"ONNX-FAKE-WEIGHTS")
+            self.assertTrue(target_path.is_symlink())
+            self.assertEqual(target_path.resolve(), persist_path.resolve())
+
+    def test_backend_omr_log_ring_buffer(self):
+        marker = f"unit-test-omr-log-{time.time_ns()}"
+        record_omr_log(marker)
+        logs = get_backend_omr_logs(tail=50)
+        self.assertTrue(any(marker in line for line in logs))
 
 
 if __name__ == "__main__":

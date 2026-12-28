@@ -139,20 +139,21 @@ class TestOMREngineAdapter(unittest.TestCase):
             resp.__exit__.return_value = False
             return resp
 
+        empty_details: list[str] = []
         with tempfile.TemporaryDirectory() as tmp:
             pdf = Path(tmp) / "score.pdf"
             pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
             with mock.patch(
                 "app.omr_engine._open_omr_request",
                 side_effect=[
-                    make_resp({"engine": "homr-v1", "page": 1, "empty": False, "musicxml": p1_xml}),
-                    make_resp({"engine": "homr-v1", "page": 2, "empty": True, "musicxml": ""}),
+                    make_resp({"engine": "homr-v1", "page": 1, "empty": False, "musicxml": p1_xml, "used_fallback": True}),
+                    make_resp({"engine": "homr-v1", "page": 2, "empty": True, "musicxml": "", "detail": "Found 0 staffs | No staffs found"}),
                     make_resp({"engine": "homr-v1", "page": 3, "empty": False, "musicxml": p2_xml}),
                 ],
             ) as mocked_open:
-                xml1, eng1 = call_omr_recognize_pdf_page("http://omr:8090", pdf, 1)
-                xml2, eng2 = call_omr_recognize_pdf_page("http://omr:8090", pdf, 2)
-                xml3, eng3 = call_omr_recognize_pdf_page("http://omr:8090", pdf, 3)
+                xml1, eng1 = call_omr_recognize_pdf_page("http://omr:8090", pdf, 1, empty_details=empty_details)
+                xml2, eng2 = call_omr_recognize_pdf_page("http://omr:8090", pdf, 2, empty_details=empty_details)
+                xml3, eng3 = call_omr_recognize_pdf_page("http://omr:8090", pdf, 3, empty_details=empty_details)
 
         self.assertEqual(eng1, "homr-v1")
         self.assertEqual(eng2, "homr-v1")
@@ -160,6 +161,10 @@ class TestOMREngineAdapter(unittest.TestCase):
         self.assertIsNotNone(xml1)
         self.assertIsNone(xml2)
         self.assertIsNotNone(xml3)
+        self.assertEqual(empty_details, ["第 2 页: Found 0 staffs | No staffs found"])
+        recent_logs = "\n".join(get_backend_omr_logs(tail=30))
+        self.assertIn("Found 0 staffs | No staffs found", recent_logs)
+        self.assertIn("[原图回退]", recent_logs)
         self.assertIn("page=1", mocked_open.call_args_list[0].args[0].full_url)
         self.assertIn("page=3", mocked_open.call_args_list[2].args[0].full_url)
 
@@ -199,14 +204,17 @@ class TestOMREngineAdapter(unittest.TestCase):
         self.assertEqual(max_active, 1)
         self.assertEqual(executed, [10, 20, 30])
 
-    def test_omr_server_invokes_homr_without_output_dir_and_skips_empty_page(self):
+    def _load_omr_server_module(self, mod_name: str):
         server_path = Path(__file__).resolve().parents[2] / "omr-service" / "server.py"
-        spec = importlib.util.spec_from_file_location("piano_omr_server_test", server_path)
+        spec = importlib.util.spec_from_file_location(mod_name, server_path)
         self.assertIsNotNone(spec)
         self.assertIsNotNone(spec.loader)
         server_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(server_mod)
+        return server_mod
 
+    def test_omr_server_invokes_homr_without_output_dir_and_skips_empty_page(self):
+        server_mod = self._load_omr_server_module("piano_omr_server_test")
         recorded_cmds: list[list[str]] = []
 
         def fake_popen(cmd, **_kwargs):
@@ -252,12 +260,8 @@ class TestOMREngineAdapter(unittest.TestCase):
         self.assertIn("Finished page-2.png", logs_joined)
 
     def test_omr_server_render_and_recognize_page_sync(self):
-        server_path = Path(__file__).resolve().parents[2] / "omr-service" / "server.py"
-        spec = importlib.util.spec_from_file_location("piano_omr_server_page_test", server_path)
-        self.assertIsNotNone(spec)
-        self.assertIsNotNone(spec.loader)
-        server_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(server_mod)
+        server_mod = self._load_omr_server_module("piano_omr_server_page_test")
+        pdftoppm_cmds: list[list[str]] = []
 
         def fake_run(cmd, **_kwargs):
             proc = mock.MagicMock()
@@ -265,6 +269,7 @@ class TestOMREngineAdapter(unittest.TestCase):
             proc.stdout = ""
             proc.stderr = ""
             if cmd[0] == "pdftoppm":
+                pdftoppm_cmds.append(list(cmd))
                 prefix = Path(cmd[-1])
                 (prefix.parent / "page-2.png").write_bytes(b"\x89PNG\r\n\x1a\n")
             return proc
@@ -284,11 +289,8 @@ class TestOMREngineAdapter(unittest.TestCase):
         def fake_clean(_src: Path, dst: Path) -> None:
             dst.write_bytes(b"\x89PNG\r\n\x1a\n")
 
-        def fake_which(name: str):
-            return f"/usr/local/bin/{name}"
-
         with (
-            mock.patch.object(server_mod.shutil, "which", side_effect=fake_which),
+            mock.patch.object(server_mod.shutil, "which", side_effect=lambda name: f"/usr/local/bin/{name}"),
             mock.patch.object(server_mod, "_has_onnxruntime", return_value=True),
             mock.patch.object(server_mod, "_ensure_models_ready_or_raise", return_value=None),
             mock.patch.object(server_mod, "_clean_score_image", side_effect=fake_clean),
@@ -297,18 +299,149 @@ class TestOMREngineAdapter(unittest.TestCase):
         ):
             res = server_mod._render_and_recognize_pdf_page_sync(b"%PDF-1.4\n%%EOF\n", 2)
 
+        self.assertEqual(pdftoppm_cmds[0][pdftoppm_cmds[0].index("-r") + 1], "300")
         self.assertEqual(res["engine"], "homr-v1")
         self.assertEqual(res["page"], 2)
         self.assertFalse(res["empty"])
         self.assertIn("<score-partwise>", str(res["musicxml"]))
 
+    def test_omr_server_soft_gray_clean_isolates_staves_and_guards_tinted_scans(self):
+        from PIL import Image
+
+        server_mod = self._load_omr_server_module("piano_omr_server_clean_test")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Dual-notation page: anti-aliased gray 5-line grand staff, orange text, and Jianpu block
+            w, h = 120, 240
+            src1 = root / "dual.png"
+            dst1 = root / "dual_clean.png"
+            img1 = Image.new("RGB", (w, h), (255, 255, 255))
+            px1 = img1.load()
+            # Anti-aliased neutral gray grand staff (lum=195 should be preserved softly, not erased/binarized)
+            for y in (40, 44, 48, 52, 56, 66, 70, 74, 78, 82):
+                for x in range(10, 110):
+                    px1[x, y] = (195, 195, 195)
+            # Orange annotation near top (should be stripped to white)
+            for x in range(20, 50):
+                px1[x, 15] = (240, 120, 20)
+            # Dense black Jianpu digits below staff (should be masked out outside 5-line bands)
+            for y in (150, 154, 158):
+                for x in range(30, 60):
+                    px1[x, y] = (20, 20, 20)
+            img1.save(src1, format="PNG")
+
+            stats1 = server_mod._clean_score_image(src1, dst1)
+            self.assertEqual(stats1["mode"], "soft-gray")
+            self.assertFalse(stats1["chroma_bypassed"])
+            self.assertTrue(stats1["isolated_staves"])
+            self.assertEqual(len(stats1["staff_bands"]), 1)
+
+            with Image.open(dst1) as cleaned1:
+                self.assertEqual(cleaned1.mode, "L")
+                # Soft anti-aliased gray preserved (not hard 0)
+                self.assertEqual(cleaned1.getpixel((50, 40)), 195)
+                # Orange text stripped
+                self.assertEqual(cleaned1.getpixel((30, 15)), 255)
+                # Jianpu masked out
+                self.assertEqual(cleaned1.getpixel((40, 150)), 255)
+
+            # 2) Tinted/sepia scan: chroma safety guard should preserve dark sepia strokes
+            src2 = root / "sepia.png"
+            dst2 = root / "sepia_clean.png"
+            img2 = Image.new("RGB", (60, 60), (245, 235, 210))
+            px2 = img2.load()
+            for y in range(20, 40):
+                for x in range(10, 50):
+                    px2[x, y] = (120, 80, 30)  # chroma = 90 > 42, lum < 120
+            img2.save(src2, format="PNG")
+
+            stats2 = server_mod._clean_score_image(src2, dst2)
+            self.assertTrue(stats2["chroma_bypassed"])
+            with Image.open(dst2) as cleaned2:
+                self.assertLess(cleaned2.getpixel((30, 30)), 150)
+
+    def test_omr_server_page_raw_fallback_and_detail_reporting(self):
+        server_mod = self._load_omr_server_module("piano_omr_server_fallback_test")
+
+        def fake_run(cmd, **_kwargs):
+            proc = mock.MagicMock()
+            proc.returncode = 0
+            proc.stdout = ""
+            proc.stderr = ""
+            if cmd[0] == "pdftoppm":
+                prefix = Path(cmd[-1])
+                (prefix.parent / "page-1.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            return proc
+
+        def fake_clean(_src: Path, dst: Path):
+            dst.write_bytes(b"\x89PNG\r\n\x1a\n")
+            return {"staff_bands": [[10, 80]], "raw_dark_ratio": 0.08, "isolated_staves": True}
+
+        # Case A: Pass 1 empty -> Pass 2 raw succeeds
+        calls_a: list[str] = []
+
+        def fake_popen_succeeds_on_raw(cmd, **_kwargs):
+            img_path = Path(cmd[-1])
+            calls_a.append(img_path.name)
+            proc = mock.MagicMock()
+            if img_path.name.startswith("raw-"):
+                img_path.with_suffix(".musicxml").write_text(
+                    '<score-partwise><part id="P1"><measure number="1"/></part></score-partwise>',
+                    encoding="utf-8",
+                )
+                proc.stdout = io.StringIO("Found 2 staffs\nFinished raw\n")
+                proc.wait.return_value = 0
+                proc.returncode = 0
+            else:
+                proc.stdout = io.StringIO("Found 0 noteheads\nNo staffs found\n")
+                proc.wait.return_value = 2
+                proc.returncode = 2
+            return proc
+
+        with (
+            mock.patch.object(server_mod.shutil, "which", side_effect=lambda name: f"/usr/local/bin/{name}"),
+            mock.patch.object(server_mod, "_has_onnxruntime", return_value=True),
+            mock.patch.object(server_mod, "_ensure_models_ready_or_raise", return_value=None),
+            mock.patch.object(server_mod, "_clean_score_image", side_effect=fake_clean),
+            mock.patch.object(server_mod.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(server_mod.subprocess, "Popen", side_effect=fake_popen_succeeds_on_raw),
+        ):
+            res_a = server_mod._render_and_recognize_pdf_page_sync(b"%PDF-1.4\n%%EOF\n", 1)
+
+        self.assertEqual(calls_a, ["page-1.png", "raw-page-1.png"])
+        self.assertFalse(res_a["empty"])
+        self.assertTrue(res_a.get("used_fallback"))
+        self.assertIn("<score-partwise>", str(res_a["musicxml"]))
+
+        # Case B: Both passes empty -> returns detail with both summaries
+        def fake_popen_both_empty(cmd, **_kwargs):
+            proc = mock.MagicMock()
+            if Path(cmd[-1]).name.startswith("raw-"):
+                proc.stdout = io.StringIO("Segnet Inference time: 1.2s\nNo staffs found\n")
+            else:
+                proc.stdout = io.StringIO("Found 12 staff line fragments\nNo staffs found\n")
+            proc.wait.return_value = 2
+            proc.returncode = 2
+            return proc
+
+        with (
+            mock.patch.object(server_mod.shutil, "which", side_effect=lambda name: f"/usr/local/bin/{name}"),
+            mock.patch.object(server_mod, "_has_onnxruntime", return_value=True),
+            mock.patch.object(server_mod, "_ensure_models_ready_or_raise", return_value=None),
+            mock.patch.object(server_mod, "_clean_score_image", side_effect=fake_clean),
+            mock.patch.object(server_mod.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(server_mod.subprocess, "Popen", side_effect=fake_popen_both_empty),
+        ):
+            res_b = server_mod._render_and_recognize_pdf_page_sync(b"%PDF-1.4\n%%EOF\n", 1)
+
+        self.assertTrue(res_b["empty"])
+        self.assertIn("预处理图:", str(res_b["detail"]))
+        self.assertIn("原图回退:", str(res_b["detail"]))
+        self.assertIn("Found 12 staff line fragments", str(res_b["detail"]))
+        self.assertIn("Segnet Inference time: 1.2s", str(res_b["detail"]))
+
     def test_omr_server_model_store_auto_extracts_zip_and_symlinks(self):
-        server_path = Path(__file__).resolve().parents[2] / "omr-service" / "server.py"
-        spec = importlib.util.spec_from_file_location("piano_omr_server_models_test", server_path)
-        self.assertIsNotNone(spec)
-        self.assertIsNotNone(spec.loader)
-        server_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(server_mod)
+        server_mod = self._load_omr_server_module("piano_omr_server_models_test")
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

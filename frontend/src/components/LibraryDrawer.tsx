@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Search,
   Upload,
@@ -26,6 +26,8 @@ import {
   CheckSquare,
   ListChecks,
   Square,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { api } from '../api/client';
 import {
@@ -185,6 +187,68 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const [adminModelSyncing, setAdminModelSyncing] = useState(false);
   const [adminLogSource, setAdminLogSource] = useState<'omr' | 'backend'>('omr');
   const [adminSyncMsg, setAdminSyncMsg] = useState<string | null>(null);
+  const [adminLogCopied, setAdminLogCopied] = useState(false);
+  const adminLogTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const handleCopyAdminLogs = async () => {
+    const lines =
+      adminLogSource === 'omr'
+        ? adminOmrDiag?.omr_service_logs ?? []
+        : adminOmrDiag?.backend_logs ?? [];
+    const text = lines.join('\n');
+    if (!text) return;
+
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (!copied) {
+      const el = adminLogTextareaRef.current;
+      if (el) {
+        const prevStart = el.selectionStart;
+        const prevEnd = el.selectionEnd;
+        el.focus();
+        el.select();
+        el.setSelectionRange(0, text.length);
+        try {
+          copied = document.execCommand('copy');
+        } catch {
+          copied = false;
+        }
+        try {
+          el.setSelectionRange(prevStart, prevEnd);
+        } catch {
+          // ignore
+        }
+      } else {
+        const tmp = document.createElement('textarea');
+        tmp.value = text;
+        tmp.setAttribute('readonly', '');
+        tmp.style.position = 'fixed';
+        tmp.style.left = '-9999px';
+        document.body.appendChild(tmp);
+        tmp.select();
+        tmp.setSelectionRange(0, text.length);
+        try {
+          copied = document.execCommand('copy');
+        } catch {
+          copied = false;
+        }
+        document.body.removeChild(tmp);
+      }
+    }
+
+    if (copied) {
+      setAdminLogCopied(true);
+      window.setTimeout(() => setAdminLogCopied(false), 2000);
+    }
+  };
 
   const loadBookInbox = async () => {
     setInboxLoading(true);
@@ -2104,22 +2168,42 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                   <h3 className="text-xs font-semibold text-slate-200 uppercase">
                     OMR 服务与模型监控
                   </h3>
-                  <button
-                    type="button"
-                    disabled={adminDiagLoading}
-                    onClick={() => {
-                      api.adminListOmrJobs().then(setAdminJobs).catch(() => {});
-                      void loadAdminOmrDiagnostics();
-                    }}
-                    className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-slate-700/80 text-slate-200 hover:bg-slate-600 disabled:opacity-50"
-                  >
-                    {adminDiagLoading ? (
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                    ) : (
-                      <RefreshCw className="w-3 h-3" />
-                    )}
-                    刷新日志
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={
+                        !adminOmrDiag ||
+                        (adminLogSource === 'omr'
+                          ? adminOmrDiag.omr_service_logs.length === 0
+                          : adminOmrDiag.backend_logs.length === 0)
+                      }
+                      onClick={() => void handleCopyAdminLogs()}
+                      className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-slate-700/80 text-slate-200 hover:bg-slate-600 disabled:opacity-40"
+                    >
+                      {adminLogCopied ? (
+                        <Check className="w-3 h-3 text-emerald-300" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      {adminLogCopied ? '已复制' : '复制日志'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={adminDiagLoading}
+                      onClick={() => {
+                        api.adminListOmrJobs().then(setAdminJobs).catch(() => {});
+                        void loadAdminOmrDiagnostics();
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-slate-700/80 text-slate-200 hover:bg-slate-600 disabled:opacity-50"
+                    >
+                      {adminDiagLoading ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3 h-3" />
+                      )}
+                      刷新日志
+                    </button>
+                  </div>
                 </div>
 
                 {adminOmrDiag ? (
@@ -2180,7 +2264,10 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                     )}
 
                     {adminOmrDiag.health.missing_models && adminOmrDiag.health.missing_models.length > 0 && (
-                      <div className="p-2 rounded bg-rose-500/10 border border-rose-500/30 text-rose-200/95 space-y-1">
+                      <div
+                        className="p-2 rounded bg-rose-500/10 border border-rose-500/30 text-rose-200/95 space-y-1 selectable-text"
+                        style={{ userSelect: 'text', WebkitUserSelect: 'text', WebkitTouchCallout: 'default' } as React.CSSProperties}
+                      >
                         <p>
                           请将缺失的 `.zip` / `.onnx` 放入宿主机{' '}
                           <code className="text-[10px] text-rose-100">/vol1/1000/Docker/piano/data/homr_models/</code>{' '}
@@ -2222,13 +2309,19 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                     </div>
 
                     {adminSyncMsg && (
-                      <p className="text-[11px] px-2 py-1 rounded bg-slate-900/80 border border-slate-700 text-amber-200 break-all">
+                      <p
+                        className="text-[11px] px-2 py-1 rounded bg-slate-900/80 border border-slate-700 text-amber-200 break-all selectable-text"
+                        style={{ userSelect: 'text', WebkitUserSelect: 'text', WebkitTouchCallout: 'default' } as React.CSSProperties}
+                      >
                         {adminSyncMsg}
                       </p>
                     )}
 
                     {adminOmrDiag.omr_service_error && (
-                      <p className="text-[11px] text-rose-300 break-all">
+                      <p
+                        className="text-[11px] text-rose-300 break-all selectable-text"
+                        style={{ userSelect: 'text', WebkitUserSelect: 'text', WebkitTouchCallout: 'default' } as React.CSSProperties}
+                      >
                         {adminOmrDiag.omr_service_error}
                       </p>
                     )}
@@ -2258,15 +2351,20 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                       </button>
                     </div>
 
-                    <pre className="max-h-52 overflow-y-auto p-2 rounded bg-slate-950/90 border border-slate-800 text-[10px] font-mono text-slate-300 whitespace-pre-wrap break-all">
-                      {(() => {
+                    <textarea
+                      ref={adminLogTextareaRef}
+                      readOnly
+                      aria-label="OMR 日志输出"
+                      value={(() => {
                         const lines =
                           adminLogSource === 'omr'
                             ? adminOmrDiag.omr_service_logs
                             : adminOmrDiag.backend_logs;
                         return lines.length > 0 ? lines.join('\n') : '暂无日志输出';
                       })()}
-                    </pre>
+                      className="w-full h-52 resize-y overflow-y-auto p-2 rounded bg-slate-950/90 border border-slate-800 text-[10px] leading-relaxed font-mono text-slate-300 selectable-text focus:outline-none focus:border-amber-500/50"
+                      style={{ userSelect: 'text', WebkitUserSelect: 'text', WebkitTouchCallout: 'default' } as React.CSSProperties}
+                    />
                   </div>
                 ) : (
                   <p className="text-[11px] text-slate-400">
@@ -2304,7 +2402,8 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                       {job.error_message && (
                         <p
                           title={job.error_message}
-                          className="text-[11px] text-rose-300/90 mt-1 break-all line-clamp-3 leading-snug"
+                          className="text-[11px] text-rose-300/90 mt-1 break-all leading-snug selectable-text"
+                          style={{ userSelect: 'text', WebkitUserSelect: 'text', WebkitTouchCallout: 'default' } as React.CSSProperties}
                         >
                           {job.error_message}
                         </p>

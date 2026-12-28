@@ -400,45 +400,305 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="Piano Studio OMR Service", version="0.2.0", lifespan=lifespan)
 
 
-def _clean_score_image(src_png: Path, dst_png: Path, max_chroma: int = 42, max_lum: int = 185) -> None:
-    """Strip colored teaching annotations, light-gray watermarks, and dark screenshot borders."""
+_HOMR_SUMMARY_RE = re.compile(
+    r"Segnet Inference|Filtered |Found |No staffs|No noteheads|Skipping empty",
+    flags=re.IGNORECASE,
+)
+
+
+def _detect_five_line_staff_bands(
+    row_dark_counts: list[int],
+    width: int,
+    height: int,
+    staff_line_row_ratio: float = 0.35,
+) -> list[tuple[int, int]]:
+    """
+    Detect vertical pixel bands [y_top, y_bottom] belonging to 5-line staves
+    using regular 5-line spacing checks to exclude dense Jianpu/text/header rows.
+    """
+    if width <= 0 or height <= 0 or not row_dark_counts:
+        return []
+
+    min_row_dark = max(8, int(width * staff_line_row_ratio))
+    staff_rows = [y for y, count in enumerate(row_dark_counts) if count >= min_row_dark]
+    if not staff_rows:
+        return []
+
+    segments: list[tuple[int, int]] = []
+    cur_start = staff_rows[0]
+    cur_end = staff_rows[0]
+    for y in staff_rows[1:]:
+        if y <= cur_end + 1:
+            cur_end = y
+        else:
+            segments.append((cur_start, cur_end))
+            cur_start = y
+            cur_end = y
+    segments.append((cur_start, cur_end))
+
+    max_thick = max(6, int(height * 0.006))
+    thin_segs = [(a, b) for a, b in segments if (b - a + 1) <= max_thick]
+    if len(thin_segs) < 5:
+        return []
+
+    merge_gap = max(6, int(height * 0.058))
+    groups: list[list[tuple[int, int]]] = []
+    cur_group: list[tuple[int, int]] = [thin_segs[0]]
+    for seg in thin_segs[1:]:
+        if seg[0] - cur_group[-1][1] <= merge_gap:
+            cur_group.append(seg)
+        else:
+            groups.append(cur_group)
+            cur_group = [seg]
+    groups.append(cur_group)
+
+    min_gap = max(2.5, height * 0.0022)
+    max_gap = height * 0.025
+
+    def _has_regular_five_lines(segs: list[tuple[int, int]]) -> bool:
+        if len(segs) < 5:
+            return False
+        centers = [(a + b) * 0.5 for a, b in segs]
+        for i in range(len(centers) - 4):
+            gaps = [centers[i + k + 1] - centers[i + k] for k in range(4)]
+            lo_g = min(gaps)
+            hi_g = max(gaps)
+            if lo_g >= min_gap and hi_g <= max_gap and hi_g <= lo_g * 1.65:
+                return True
+        return False
+
+    pad_top = int(height * 0.032)
+    pad_bottom = int(height * 0.028)
+    valid_bands: list[tuple[int, int]] = []
+    for segs in groups:
+        if not _has_regular_five_lines(segs):
+            continue
+        y0 = max(0, segs[0][0] - pad_top)
+        y1 = min(height, segs[-1][1] + pad_bottom)
+        if valid_bands and y0 <= valid_bands[-1][1]:
+            valid_bands[-1] = (valid_bands[-1][0], max(valid_bands[-1][1], y1))
+        else:
+            valid_bands.append((y0, y1))
+
+    return valid_bands
+
+
+def _summarize_homr_output(lines: list[str]) -> str:
+    """Extract up to 4 concise Homr diagnostic lines for backend/UI reporting."""
+    matched: list[str] = []
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        if _HOMR_SUMMARY_RE.search(line):
+            matched.append(line)
+    if matched:
+        return " | ".join(matched[-4:])[:240]
+    for raw in reversed(lines):
+        line = raw.strip()
+        if line:
+            return line[:240]
+    return "无额外输出"
+
+
+def _clean_score_image(
+    src_png: Path,
+    dst_png: Path,
+    max_chroma: int = 42,
+    max_lum: int = 235,
+    isolate_staves: bool = True,
+) -> dict[str, Any]:
+    """
+    Soft-grayscale score cleaner for dual-notation teaching PDFs.
+    - Preserves anti-aliased thin staff lines (no hard 0/255 binarization).
+    - Strips colored teaching annotations unless a scan is predominantly tinted (chroma safety guard).
+    - Strips outer dark screenshot borders and masks out Jianpu/text outside 5-line staff bands.
+    """
     from PIL import Image
 
     t0 = time.monotonic()
     with Image.open(src_png) as img:
         rgb = img.convert("RGB")
         w, h = rgb.size
+        total = max(1, w * h)
         try:
             import numpy as np  # type: ignore
 
             arr = np.asarray(rgb, dtype=np.int16)
             hi = arr.max(axis=2)
             lo = arr.min(axis=2)
+            chroma = hi - lo
             lum = (arr[:, :, 0] * 77 + arr[:, :, 1] * 150 + arr[:, :, 2] * 29) >> 8
-            ink = ((hi - lo) <= max_chroma) & (lum <= max_lum)
-            mask = np.where(ink, 0, 255).astype(np.uint8)
-            Image.fromarray(mask, mode="L").save(dst_png, format="PNG")
-            _log(f"[clean] {src_png.name} {w}x{h} numpy 完成 ({time.monotonic() - t0:.2f}s)")
-            return
+
+            raw_dark_mask = lum <= 215
+            raw_dark_count = int(raw_dark_mask.sum())
+            neutral_dark_count = int((raw_dark_mask & (chroma <= max_chroma)).sum())
+            chroma_bypassed = raw_dark_count > 0 and neutral_dark_count < (raw_dark_count * 0.25)
+
+            if chroma_bypassed:
+                color_stripped_count = 0
+                gray = np.where(lum <= max_lum, lum, 255).astype(np.uint8)
+            else:
+                color_mask = (chroma > max_chroma) & (lum <= max_lum)
+                color_stripped_count = int(color_mask.sum())
+                keep_mask = (chroma <= max_chroma) & (lum <= max_lum)
+                gray = np.where(keep_mask, lum, 255).astype(np.uint8)
+
+            # Strip solid dark screenshot letterbox borders along left/right edges
+            max_cols = max(1, int(w * 0.08))
+            min_col_dark = int(h * 0.85)
+            col_dark = (gray <= 185).sum(axis=0)
+            left_end = 0
+            while left_end < max_cols and int(col_dark[left_end]) >= min_col_dark:
+                left_end += 1
+            right_start = w
+            while (
+                w - right_start < max_cols
+                and right_start > left_end
+                and int(col_dark[right_start - 1]) >= min_col_dark
+            ):
+                right_start -= 1
+            if left_end > 0:
+                gray[:, :left_end] = 255
+            if right_start < w:
+                gray[:, right_start:] = 255
+
+            row_dark_counts = (gray <= 215).sum(axis=1).tolist()
+            bands = _detect_five_line_staff_bands(row_dark_counts, w, h)
+            isolated = False
+            if isolate_staves and bands:
+                keep_rows = np.zeros(h, dtype=bool)
+                for y0, y1 in bands:
+                    keep_rows[max(0, y0) : min(h, y1)] = True
+                gray[~keep_rows, :] = 255
+                isolated = True
+
+            clean_dark_count = int((gray <= 215).sum())
+            Image.fromarray(gray, mode="L").save(dst_png, format="PNG")
+            raw_dark_ratio = raw_dark_count / total
+            clean_dark_ratio = clean_dark_count / total
+            color_stripped_ratio = color_stripped_count / total
+            _log(
+                f"[clean] {src_png.name} {w}x{h} numpy soft-gray "
+                f"bands={len(bands)} raw_dark={raw_dark_ratio:.4f} clean_dark={clean_dark_ratio:.4f} "
+                f"color_stripped={color_stripped_ratio:.4f} chroma_bypassed={chroma_bypassed} "
+                f"({time.monotonic() - t0:.2f}s)"
+            )
+            return {
+                "width": w,
+                "height": h,
+                "mode": "soft-gray",
+                "raw_dark_ratio": round(raw_dark_ratio, 4),
+                "clean_dark_ratio": round(clean_dark_ratio, 4),
+                "color_stripped_ratio": round(color_stripped_ratio, 4),
+                "staff_bands": [[y0, y1] for y0, y1 in bands],
+                "isolated_staves": isolated,
+                "chroma_bypassed": chroma_bypassed,
+            }
         except ImportError:
             pass
 
         raw = rgb.tobytes()
 
-    total = w * h
-    mask_bytes = bytearray([255]) * total
+    # Pure-Python fallback (used when numpy is unavailable, e.g. lightweight unit tests)
+    raw_dark_count = 0
+    neutral_dark_count = 0
     for i in range(total):
         b0 = i * 3
         r, g, b = raw[b0], raw[b0 + 1], raw[b0 + 2]
         hi = max(r, g, b)
         lo = min(r, g, b)
         lum = (r * 77 + g * 150 + b * 29) >> 8
-        if (hi - lo) <= max_chroma and lum <= max_lum:
-            mask_bytes[i] = 0
+        if lum <= 215:
+            raw_dark_count += 1
+            if (hi - lo) <= max_chroma:
+                neutral_dark_count += 1
 
-    out = Image.frombytes("L", (w, h), bytes(mask_bytes))
+    chroma_bypassed = raw_dark_count > 0 and neutral_dark_count < (raw_dark_count * 0.25)
+    color_stripped_count = 0
+    gray_bytes = bytearray([255]) * total
+    for i in range(total):
+        b0 = i * 3
+        r, g, b = raw[b0], raw[b0 + 1], raw[b0 + 2]
+        hi = max(r, g, b)
+        lo = min(r, g, b)
+        lum = (r * 77 + g * 150 + b * 29) >> 8
+        if chroma_bypassed:
+            if lum <= max_lum:
+                gray_bytes[i] = lum
+        elif (hi - lo) > max_chroma and lum <= max_lum:
+            color_stripped_count += 1
+        elif lum <= max_lum:
+            gray_bytes[i] = lum
+
+    # Strip outer dark letterbox borders along left/right edges
+    max_cols = max(1, int(w * 0.08))
+    min_col_dark = int(h * 0.85)
+
+    def _is_dark_col(x: int) -> bool:
+        dark = 0
+        for y in range(h):
+            if gray_bytes[y * w + x] <= 185:
+                dark += 1
+        return dark >= min_col_dark
+
+    left_end = 0
+    while left_end < max_cols and _is_dark_col(left_end):
+        left_end += 1
+    right_start = w
+    while w - right_start < max_cols and right_start > left_end and _is_dark_col(right_start - 1):
+        right_start -= 1
+    if left_end > 0 or right_start < w:
+        for y in range(h):
+            row = y * w
+            for x in range(left_end):
+                gray_bytes[row + x] = 255
+            for x in range(right_start, w):
+                gray_bytes[row + x] = 255
+
+    row_dark_counts = []
+    for y in range(h):
+        start = y * w
+        end = start + w
+        row_dark_counts.append(sum(1 for v in gray_bytes[start:end] if v <= 215))
+
+    bands = _detect_five_line_staff_bands(row_dark_counts, w, h)
+    isolated = False
+    if isolate_staves and bands:
+        keep_rows = bytearray([0]) * h
+        for y0, y1 in bands:
+            for y in range(max(0, y0), min(h, y1)):
+                keep_rows[y] = 1
+        white_row = bytes([255]) * w
+        for y in range(h):
+            if not keep_rows[y]:
+                start = y * w
+                gray_bytes[start : start + w] = white_row
+        isolated = True
+
+    clean_dark_count = sum(1 for v in gray_bytes if v <= 215)
+    out = Image.frombytes("L", (w, h), bytes(gray_bytes))
     out.save(dst_png, format="PNG")
-    _log(f"[clean] {src_png.name} {w}x{h} python 完成 ({time.monotonic() - t0:.2f}s)")
+    raw_dark_ratio = raw_dark_count / total
+    clean_dark_ratio = clean_dark_count / total
+    color_stripped_ratio = color_stripped_count / total
+    _log(
+        f"[clean] {src_png.name} {w}x{h} python soft-gray "
+        f"bands={len(bands)} raw_dark={raw_dark_ratio:.4f} clean_dark={clean_dark_ratio:.4f} "
+        f"color_stripped={color_stripped_ratio:.4f} chroma_bypassed={chroma_bypassed} "
+        f"({time.monotonic() - t0:.2f}s)"
+    )
+    return {
+        "width": w,
+        "height": h,
+        "mode": "soft-gray",
+        "raw_dark_ratio": round(raw_dark_ratio, 4),
+        "clean_dark_ratio": round(clean_dark_ratio, 4),
+        "color_stripped_ratio": round(color_stripped_ratio, 4),
+        "staff_bands": [[y0, y1] for y0, y1 in bands],
+        "isolated_staves": isolated,
+        "chroma_bypassed": chroma_bypassed,
+    }
 
 
 def _merge_musicxml_pages(xml_paths: list[Path]) -> str:
@@ -477,7 +737,14 @@ def _merge_musicxml_pages(xml_paths: list[Path]) -> str:
     return ET.tostring(base_root, encoding="unicode", xml_declaration=True)
 
 
-def _run_homr_single_image(img: Path, work_dir: Path, homr_bin: str) -> Path | None:
+def _should_retry_with_raw(clean_stats: dict[str, Any]) -> bool:
+    return (
+        len(clean_stats.get("staff_bands") or []) > 0
+        or float(clean_stats.get("raw_dark_ratio") or 0.0) >= 0.015
+    )
+
+
+def _run_homr_single_image(img: Path, work_dir: Path, homr_bin: str) -> tuple[Path | None, str]:
     expected_xml = img.with_suffix(".musicxml")
     expected_xml.unlink(missing_ok=True)
     cmd = [homr_bin, "--no-title", str(img)]
@@ -532,21 +799,27 @@ def _run_homr_single_image(img: Path, work_dir: Path, homr_bin: str) -> Path | N
 
     reader.join(timeout=2)
     elapsed = time.monotonic() - t0
+    summary = _summarize_homr_output(lines)
     _log(f"[homr] {img.name} 结束: exit={rc}, 耗时 {elapsed:.1f}s")
 
     if expected_xml.exists() and expected_xml.stat().st_size > 0:
-        return expected_xml
+        return expected_xml, summary
 
     combined = "\n".join(lines)
     if rc == 2 and any(marker in combined for marker in _EMPTY_PAGE_MARKERS):
-        _log(f"[homr] {img.name} 未检测到五线谱，按空页/封面跳过")
-        return None
+        _log(f"[homr] {img.name} 未检测到五线谱，按空页/封面跳过 ({summary})")
+        return None, summary
 
     err_tail = combined.strip()[-400:]
     raise RuntimeError(f"Homr 识别失败（{img.name}, exit={rc}）: {err_tail}")
 
 
-def _run_homr_on_images(images: list[Path], work_dir: Path) -> str:
+def _run_homr_on_images(
+    images: list[Path],
+    work_dir: Path,
+    raw_fallbacks: list[Path] | None = None,
+    clean_stats_list: list[dict[str, Any]] | None = None,
+) -> str:
     homr_bin = shutil.which("homr")
     if not homr_bin:
         raise HTTPException(status_code=503, detail="homr CLI 未安装")
@@ -555,13 +828,41 @@ def _run_homr_on_images(images: list[Path], work_dir: Path) -> str:
     _ensure_models_ready_or_raise()
 
     xml_outputs: list[Path] = []
-    for img in images:
-        xml_path = _run_homr_single_image(img, work_dir, homr_bin)
+    skip_summaries: list[str] = []
+    for idx, img in enumerate(images):
+        xml_path, summary_1 = _run_homr_single_image(img, work_dir, homr_bin)
+        if xml_path is None and raw_fallbacks and idx < len(raw_fallbacks):
+            raw_stats = clean_stats_list[idx] if (clean_stats_list and idx < len(clean_stats_list)) else None
+            clean_stats = (
+                raw_stats
+                if isinstance(raw_stats, dict)
+                else {"staff_bands": [], "raw_dark_ratio": 0.0, "isolated_staves": False}
+            )
+            if _should_retry_with_raw(clean_stats):
+                fallback_img = work_dir / f"raw-{img.name}"
+                shutil.copy2(raw_fallbacks[idx], fallback_img)
+                _log(
+                    f"[homr] {img.name} 预处理图未检出五线谱 ({summary_1})，检测到有效谱表/墨迹，自动回退原图重试...",
+                    level="warning",
+                )
+                _set_runtime_state(
+                    stage="homr_fallback",
+                    current_task=f"{img.name} (原图重试)",
+                    last_detail=f"预处理未检出，回退原图重试 {img.name}...",
+                )
+                xml_path, summary_2 = _run_homr_single_image(fallback_img, work_dir, homr_bin)
+                if xml_path is None:
+                    skip_summaries.append(f"{img.name}: 预处理图: {summary_1}; 原图回退: {summary_2}")
+            else:
+                skip_summaries.append(f"{img.name}: {summary_1}")
+        elif xml_path is None:
+            skip_summaries.append(f"{img.name}: {summary_1}")
         if xml_path is not None:
             xml_outputs.append(xml_path)
 
     if not xml_outputs:
-        raise RuntimeError("所有页面均未检测到有效五线谱，无法生成 MusicXML")
+        detail_suffix = f"（{'; '.join(skip_summaries[:2])[:320]}）" if skip_summaries else ""
+        raise RuntimeError(f"所有页面均未检测到有效五线谱，无法生成 MusicXML{detail_suffix}")
 
     return _merge_musicxml_pages(xml_outputs)
 
@@ -615,7 +916,7 @@ def _render_and_recognize_pdf_sync(pdf_bytes: bytes) -> tuple[int, str]:
 
             t_pdf = time.monotonic()
             proc = subprocess.run(
-                ["pdftoppm", "-png", "-r", "220", "-f", "1", "-l", "20", str(pdf_path), str(raw_dir / "page")],
+                ["pdftoppm", "-png", "-r", "300", "-f", "1", "-l", "20", str(pdf_path), str(raw_dir / "page")],
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -630,14 +931,25 @@ def _render_and_recognize_pdf_sync(pdf_bytes: bytes) -> tuple[int, str]:
             if not raw_pngs:
                 raise HTTPException(status_code=400, detail="PDF 未渲染出有效页面")
 
-            _set_runtime_state(stage="preprocess", last_detail=f"正在去色预处理 {len(raw_pngs)} 页...")
+            _set_runtime_state(stage="preprocess", last_detail=f"正在柔化灰度预处理 {len(raw_pngs)} 页...")
             cleaned: list[Path] = []
+            clean_stats_list: list[dict[str, Any]] = []
             for raw_png in raw_pngs:
                 dst = clean_dir / raw_png.name
-                _clean_score_image(raw_png, dst)
+                raw_stats = _clean_score_image(raw_png, dst)
                 cleaned.append(dst)
+                clean_stats_list.append(
+                    raw_stats
+                    if isinstance(raw_stats, dict)
+                    else {"staff_bands": [], "raw_dark_ratio": 0.0, "isolated_staves": False}
+                )
 
-            musicxml = _run_homr_on_images(cleaned, work)
+            musicxml = _run_homr_on_images(
+                cleaned,
+                work,
+                raw_fallbacks=raw_pngs,
+                clean_stats_list=clean_stats_list,
+            )
             _log(f"[task] /render-and-recognize 完成: {len(cleaned)} 页, 总耗时 {time.monotonic() - t0:.1f}s")
             return len(cleaned), musicxml
     finally:
@@ -674,14 +986,14 @@ def _render_and_recognize_pdf_page_sync(pdf_bytes: bytes, page: int) -> dict[str
             raw_dir.mkdir(parents=True, exist_ok=True)
             clean_dir.mkdir(parents=True, exist_ok=True)
 
-            _set_runtime_state(stage="pdftoppm", last_detail=f"正在渲染第 {page} 页...")
+            _set_runtime_state(stage="pdftoppm", last_detail=f"正在渲染第 {page} 页 (300 DPI)...")
             t_pdf = time.monotonic()
             proc = subprocess.run(
                 [
                     "pdftoppm",
                     "-png",
                     "-r",
-                    "220",
+                    "300",
                     "-f",
                     str(page),
                     "-l",
@@ -701,25 +1013,68 @@ def _render_and_recognize_pdf_page_sync(pdf_bytes: bytes, page: int) -> dict[str
             raw_pngs = sorted(raw_dir.glob("page-*.png"), key=_page_sort_key)
             _log(f"[pdftoppm] 第 {page} 页渲染出 {len(raw_pngs)} 张图片 ({time.monotonic() - t_pdf:.2f}s)")
             if not raw_pngs:
-                return {"engine": "homr-v1", "page": page, "empty": True, "musicxml": ""}
+                return {"engine": "homr-v1", "page": page, "empty": True, "musicxml": "", "detail": "PDF 未渲染出页面"}
 
-            _set_runtime_state(stage="preprocess", last_detail=f"正在去色预处理第 {page} 页...")
+            _set_runtime_state(stage="preprocess", last_detail=f"正在柔化灰度预处理第 {page} 页...")
             dst = clean_dir / f"page-{page}.png"
-            _clean_score_image(raw_pngs[0], dst)
-            xml_path = _run_homr_single_image(dst, work, homr_bin)
+            raw_stats = _clean_score_image(raw_pngs[0], dst)
+            clean_stats = (
+                raw_stats
+                if isinstance(raw_stats, dict)
+                else {"staff_bands": [], "raw_dark_ratio": 0.0, "isolated_staves": False}
+            )
+            xml_path, summary_1 = _run_homr_single_image(dst, work, homr_bin)
+            used_fallback = False
+
+            if xml_path is None and _should_retry_with_raw(clean_stats):
+                fallback_img = work / f"raw-page-{page}.png"
+                shutil.copy2(raw_pngs[0], fallback_img)
+                _log(
+                    f"[homr] 第 {page} 页预处理图未检出五线谱 ({summary_1})，检测到有效谱表/墨迹，自动回退原图重试...",
+                    level="warning",
+                )
+                _set_runtime_state(
+                    stage="homr_fallback",
+                    current_task=f"第 {page} 页 (原图重试)",
+                    last_detail=f"预处理未检出，回退原图重试第 {page} 页...",
+                )
+                xml_path, summary_2 = _run_homr_single_image(fallback_img, work, homr_bin)
+                total_dt = time.monotonic() - t0
+                if xml_path is None:
+                    detail = f"预处理图: {summary_1}; 原图回退: {summary_2}"
+                    _log(f"[task] 第 {page} 页回退原图后仍未检出五线谱 (总耗时 {total_dt:.1f}s): {detail}")
+                    return {
+                        "engine": "homr-v1",
+                        "page": page,
+                        "empty": True,
+                        "musicxml": "",
+                        "detail": detail,
+                    }
+                used_fallback = True
+
             total_dt = time.monotonic() - t0
             if xml_path is None:
-                _log(f"[task] 第 {page} 页为空页/跳过 (总耗时 {total_dt:.1f}s)")
-                return {"engine": "homr-v1", "page": page, "empty": True, "musicxml": ""}
+                _log(f"[task] 第 {page} 页为空页/跳过 (总耗时 {total_dt:.1f}s): {summary_1}")
+                return {
+                    "engine": "homr-v1",
+                    "page": page,
+                    "empty": True,
+                    "musicxml": "",
+                    "detail": summary_1,
+                }
 
             xml_text = xml_path.read_text(encoding="utf-8", errors="replace")
-            _log(f"[task] 第 {page} 页识别完成 ({len(xml_text)} 字符, 总耗时 {total_dt:.1f}s)")
-            return {
+            tag = " [原图回退]" if used_fallback else ""
+            _log(f"[task] 第 {page} 页识别完成{tag} ({len(xml_text)} 字符, 总耗时 {total_dt:.1f}s)")
+            result: dict[str, object] = {
                 "engine": "homr-v1",
                 "page": page,
                 "empty": False,
                 "musicxml": xml_text,
             }
+            if used_fallback:
+                result["used_fallback"] = True
+            return result
     finally:
         _set_runtime_state(busy=False, stage="idle", current_task="")
 

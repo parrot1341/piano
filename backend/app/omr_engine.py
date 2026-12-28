@@ -267,6 +267,7 @@ def call_omr_recognize_pdf_page(
     pdf_path: Path,
     page_num: int,
     timeout_sec: int = 600,
+    empty_details: list[str] | None = None,
 ) -> tuple[bytes | None, str]:
     """POST raw PDF to {service_url}/render-and-recognize-page?page=N and return (xml_bytes|None, engine)."""
     base = service_url.strip().rstrip("/")
@@ -311,8 +312,13 @@ def call_omr_recognize_pdf_page(
         data = json.loads(raw.decode("utf-8"))
         engine = str(data.get("engine") or "homr-v1")
         if data.get("empty"):
-            record_omr_log(f"<- OK (p={page_num}, empty=true, {elapsed:.1f}s)")
+            detail = str(data.get("detail") or "").strip()
+            if empty_details is not None and detail:
+                empty_details.append(f"第 {page_num} 页: {detail}")
+            suffix = f" | {detail}" if detail else ""
+            record_omr_log(f"<- OK (p={page_num}, empty=true, {elapsed:.1f}s){suffix}")
             return None, engine
+        used_fallback = bool(data.get("used_fallback"))
         xml_text = str(data.get("musicxml") or "")
     except Exception as exc:
         record_omr_log(f"<- 解析 JSON 失败 (p={page_num}, {elapsed:.1f}s): {exc}", level="error")
@@ -320,7 +326,8 @@ def call_omr_recognize_pdf_page(
 
     if not xml_text.strip():
         raise OMREngineError(f"第 {page_num} 页未返回有效 MusicXML 内容")
-    record_omr_log(f"<- OK (p={page_num}, xml={len(xml_text)} chars, {elapsed:.1f}s)")
+    fallback_tag = " [原图回退]" if used_fallback else ""
+    record_omr_log(f"<- OK (p={page_num}, xml={len(xml_text)} chars, {elapsed:.1f}s){fallback_tag}")
     return xml_text.encode("utf-8"), engine
 
 

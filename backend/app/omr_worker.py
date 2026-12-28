@@ -130,6 +130,7 @@ def run_omr_pipeline(job_id: int) -> None:
                 )
             else:
                 page_xmls: list[bytes] = []
+                empty_details: list[str] = []
                 engine_name = "homr-v1"
                 fell_back_to_whole_pdf = False
                 for page_num in range(1, max_pages + 1):
@@ -143,6 +144,7 @@ def run_omr_pipeline(job_id: int) -> None:
                             pdf_path,
                             page_num,
                             timeout_sec=settings.omr_timeout_sec,
+                            empty_details=empty_details,
                         )
                     except OMRNotFoundError:
                         if page_num == 1:
@@ -173,7 +175,13 @@ def run_omr_pipeline(job_id: int) -> None:
 
                 if not fell_back_to_whole_pdf:
                     if not page_xmls:
-                        raise OMREngineError("所有页面均未检测到有效五线谱，无法生成 MusicXML")
+                        summary = "; ".join(empty_details[:2])[:320]
+                        hint = (
+                            f"可在管理面板切换「OMR 容器日志」查看详情；{summary}"
+                            if summary
+                            else "可在管理面板切换「OMR 容器日志」查看详情"
+                        )
+                        raise OMREngineError(f"所有页面均未检测到有效五线谱，无法生成 MusicXML（{hint}）")
                     musicxml_bytes = merge_musicxml_pages(page_xmls)
                     record_omr_log(
                         f"Job #{job.id} 已合并 {len(page_xmls)} 页 MusicXML ({len(musicxml_bytes)} B)"

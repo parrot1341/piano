@@ -22,3 +22,10 @@ body,
   background: rgba(148, 163, 184, 0.35);
   border-radius: 999px;
 }
+
+/* Override root -webkit-touch-callout: none for copyable logs and errors */
+.selectable-text {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+}

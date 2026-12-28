@@ -21,10 +21,14 @@ from .config import settings
 from .database import SessionLocal
 from .models import OMRJob, Score
 from .omr_engine import (
+    OMREngineError,
+    OMRNotFoundError,
     SerialJobQueue,
     call_omr_recognize_images,
     call_omr_recognize_pdf,
+    call_omr_recognize_pdf_page,
     has_pdftoppm,
+    merge_musicxml_pages,
     render_pdf_to_pngs,
 )
 from .omr_preprocess import preprocess_teaching_score_image
@@ -109,14 +113,40 @@ def run_omr_pipeline(job_id: int) -> None:
                     timeout_sec=settings.omr_timeout_sec,
                 )
             else:
-                job.progress = 40
-                score.omr_message = "正在提交 PDF 至 OMR 容器进行渲染与识别..."
-                db.commit()
-                musicxml_bytes, engine_name = call_omr_recognize_pdf(
-                    service_url,
-                    pdf_path,
-                    timeout_sec=settings.omr_timeout_sec,
-                )
+                max_pages = max(1, min(20, score.page_count or 1))
+                page_xmls: list[bytes] = []
+                engine_name = "homr-v1"
+                fell_back_to_whole_pdf = False
+                for page_num in range(1, max_pages + 1):
+                    job.progress = 20 + int((page_num - 1) * 70 / max_pages)
+                    score.omr_message = f"正在识别第 {page_num}/{max_pages} 页（Homr）..."
+                    db.commit()
+                    try:
+                        xml_bytes, engine_name = call_omr_recognize_pdf_page(
+                            service_url,
+                            pdf_path,
+                            page_num,
+                            timeout_sec=settings.omr_timeout_sec,
+                        )
+                    except OMRNotFoundError:
+                        if page_num == 1:
+                            score.omr_message = "正在提交 PDF 至 OMR 容器进行渲染与识别..."
+                            db.commit()
+                            musicxml_bytes, engine_name = call_omr_recognize_pdf(
+                                service_url,
+                                pdf_path,
+                                timeout_sec=settings.omr_timeout_sec,
+                            )
+                            fell_back_to_whole_pdf = True
+                            break
+                        raise
+                    if xml_bytes is not None:
+                        page_xmls.append(xml_bytes)
+
+                if not fell_back_to_whole_pdf:
+                    if not page_xmls:
+                        raise OMREngineError("所有页面均未检测到有效五线谱，无法生成 MusicXML")
+                    musicxml_bytes = merge_musicxml_pages(page_xmls)
 
             settings.align_dir.mkdir(parents=True, exist_ok=True)
             align_filename = f"{uuid.uuid4().hex}.musicxml"

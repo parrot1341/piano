@@ -145,7 +145,7 @@ export const api = {
     request<{ status: string; service: string; version: string }>(
       '/api/health',
       { cache: 'no-store' },
-      { timeoutMs: 3500 }
+      { timeoutMs: 8000 }
     ),
 
   login: (username: string, password: string) =>
@@ -160,7 +160,7 @@ export const api = {
       body: JSON.stringify({ username, password, display_name }),
     }),
 
-  me: () => request<User>('/api/auth/me', { cache: 'no-store' }, { timeoutMs: 4000 }),
+  me: () => request<User>('/api/auth/me', { cache: 'no-store' }, { timeoutMs: 10000 }),
 
   listScores: (params: { scope?: 'all' | 'mine' | 'public'; q?: string; tag?: string } = {}) => {
     const qs = new URLSearchParams();
@@ -170,7 +170,7 @@ export const api = {
     return request<Score[]>(
       `/api/scores?${qs.toString()}`,
       { cache: 'no-store' },
-      { timeoutMs: 4500 }
+      { timeoutMs: 12000 }
     );
   },
 
@@ -182,7 +182,7 @@ export const api = {
     return request<ScoreCounts>(
       `/api/scores/counts${suffix ? `?${suffix}` : ''}`,
       { cache: 'no-store' },
-      { timeoutMs: 4500 }
+      { timeoutMs: 12000 }
     );
   },
 
@@ -262,14 +262,18 @@ export const api = {
         const cached = await readCachedPdfBytes(scoreId);
         if (cached) return cached;
       }
-      throw new ApiError('无法加载乐谱 PDF', res.status, false);
+      throw new ApiError(`无法加载乐谱 PDF (${res.status})`, res.status, false);
     } catch (err) {
       if (err instanceof ApiError && err.status > 0 && err.status < 500) {
         throw err;
       }
       const cached = await readCachedPdfBytes(scoreId);
       if (cached) return cached;
-      throw new ApiError('无法连接服务器，且该乐谱尚未缓存到本地', 0, true);
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      const detail = err instanceof Error && err.message ? `（${err.message}）` : '';
+      throw new ApiError(`无法连接服务器，且该乐谱尚未缓存到本地${detail}`, 0, true);
     }
   },
 

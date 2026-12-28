@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -13,9 +14,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.omr_engine import (
     OMREngineError,
     SerialJobQueue,
+    _NO_PROXY_OPENER,
     _encode_multipart,
     call_omr_recognize_images,
+    call_omr_recognize_pdf_page,
     check_omr_service_health,
+    merge_musicxml_pages,
 )
 from app.omr_preprocess import (
     PreprocessConfig,
@@ -104,7 +108,7 @@ class TestOMREngineAdapter(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "clean-001.png"
             p.write_bytes(b"\x89PNG\r\n\x1a\n")
-            with mock.patch("urllib.request.urlopen", return_value=fake_resp):
+            with mock.patch("app.omr_engine._open_omr_request", return_value=fake_resp):
                 xml_bytes, engine = call_omr_recognize_images("http://omr:8090", [p])
         self.assertEqual(engine, "homr-v1")
         self.assertIn(b"<score-partwise>", xml_bytes)
@@ -112,6 +116,54 @@ class TestOMREngineAdapter(unittest.TestCase):
     def test_recognize_requires_service_url_and_images(self):
         with self.assertRaises(OMREngineError):
             call_omr_recognize_images("", [])
+
+    def test_no_proxy_opener_has_empty_proxies(self):
+        # Python's build_opener(ProxyHandler({})) drops the default env-proxy handler completely
+        proxy_handlers = [
+            h for h in _NO_PROXY_OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)
+        ]
+        self.assertEqual(proxy_handlers, [])
+
+    def test_call_omr_recognize_pdf_page_and_merge_musicxml(self):
+        p1_xml = '<score-partwise><part id="P1"><measure number="1"/><measure number="2"/></part></score-partwise>'
+        p2_xml = '<score-partwise><part id="P1"><measure number="1"/></part></score-partwise>'
+
+        def make_resp(payload: dict):
+            resp = mock.MagicMock()
+            resp.read.return_value = json.dumps(payload).encode("utf-8")
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "score.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+            with mock.patch(
+                "app.omr_engine._open_omr_request",
+                side_effect=[
+                    make_resp({"engine": "homr-v1", "page": 1, "empty": False, "musicxml": p1_xml}),
+                    make_resp({"engine": "homr-v1", "page": 2, "empty": True, "musicxml": ""}),
+                    make_resp({"engine": "homr-v1", "page": 3, "empty": False, "musicxml": p2_xml}),
+                ],
+            ) as mocked_open:
+                xml1, eng1 = call_omr_recognize_pdf_page("http://omr:8090", pdf, 1)
+                xml2, eng2 = call_omr_recognize_pdf_page("http://omr:8090", pdf, 2)
+                xml3, eng3 = call_omr_recognize_pdf_page("http://omr:8090", pdf, 3)
+
+        self.assertEqual(eng1, "homr-v1")
+        self.assertEqual(eng2, "homr-v1")
+        self.assertEqual(eng3, "homr-v1")
+        self.assertIsNotNone(xml1)
+        self.assertIsNone(xml2)
+        self.assertIsNotNone(xml3)
+        self.assertIn("page=1", mocked_open.call_args_list[0].args[0].full_url)
+        self.assertIn("page=3", mocked_open.call_args_list[2].args[0].full_url)
+
+        merged = merge_musicxml_pages([xml1, xml3]).decode("utf-8")
+        self.assertIn('number="1"', merged)
+        self.assertIn('number="2"', merged)
+        self.assertIn('number="3"', merged)
+        self.assertIn('new-page="yes"', merged)
 
     def test_serial_job_queue_runs_strictly_sequentially_and_deduplicates(self):
         lock = threading.Lock()
@@ -192,6 +244,48 @@ class TestOMREngineAdapter(unittest.TestCase):
         self.assertIn("<score-partwise>", xml_text)
         self.assertIn('<measure number="1"', xml_text)
 
+    def test_omr_server_render_and_recognize_page_sync(self):
+        server_path = Path(__file__).resolve().parents[2] / "omr-service" / "server.py"
+        spec = importlib.util.spec_from_file_location("piano_omr_server_page_test", server_path)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        server_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(server_mod)
+
+        def fake_run(cmd, **_kwargs):
+            proc = mock.MagicMock()
+            proc.returncode = 0
+            proc.stdout = ""
+            proc.stderr = ""
+            if cmd[0] == "pdftoppm":
+                prefix = Path(cmd[-1])
+                (prefix.parent / "page-2.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+                return proc
+            img_path = Path(cmd[-1])
+            img_path.with_suffix(".musicxml").write_text(
+                '<score-partwise><part id="P1"><measure number="1"/></part></score-partwise>',
+                encoding="utf-8",
+            )
+            return proc
+
+        def fake_clean(_src: Path, dst: Path) -> None:
+            dst.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        def fake_which(name: str):
+            return f"/usr/local/bin/{name}"
+
+        with (
+            mock.patch.object(server_mod.shutil, "which", side_effect=fake_which),
+            mock.patch.object(server_mod, "_has_onnxruntime", return_value=True),
+            mock.patch.object(server_mod, "_clean_score_image", side_effect=fake_clean),
+            mock.patch.object(server_mod.subprocess, "run", side_effect=fake_run),
+        ):
+            res = server_mod._render_and_recognize_pdf_page_sync(b"%PDF-1.4\n%%EOF\n", 2)
+
+        self.assertEqual(res["engine"], "homr-v1")
+        self.assertEqual(res["page"], 2)
+        self.assertFalse(res["empty"])
+        self.assertIn("<score-partwise>", str(res["musicxml"]))
 
 
 if __name__ == "__main__":

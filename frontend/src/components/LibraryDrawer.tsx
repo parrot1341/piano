@@ -228,6 +228,27 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
     }
   }, [open, tab, importMode, user, isOffline]);
 
+  useEffect(() => {
+    if (tab !== 'library') {
+      setSelectMode(false);
+      setSelectedIds([]);
+    }
+  }, [tab]);
+
+  const hasActiveOmrJobs =
+    open &&
+    tab === 'library' &&
+    !isOffline &&
+    scores.some((s) => s.omr_status === 'pending' || s.omr_status === 'processing');
+
+  useEffect(() => {
+    if (!hasActiveOmrJobs) return;
+    const timer = window.setInterval(() => {
+      void onRefreshScores();
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveOmrJobs, onRefreshScores]);
+
   const handleAnalyzeBatchFiles = async (e: React.FormEvent) => {
     e.preventDefault();
     if (batchFiles.length === 0) {
@@ -490,27 +511,6 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
     }
     await onRefreshScores();
   };
-
-  useEffect(() => {
-    if (tab !== 'library') {
-      setSelectMode(false);
-      setSelectedIds([]);
-    }
-  }, [tab]);
-
-  const hasActiveOmrJobs =
-    open &&
-    tab === 'library' &&
-    !isOffline &&
-    scores.some((s) => s.omr_status === 'pending' || s.omr_status === 'processing');
-
-  useEffect(() => {
-    if (!hasActiveOmrJobs) return;
-    const timer = window.setInterval(() => {
-      void onRefreshScores();
-    }, 4000);
-    return () => window.clearInterval(timer);
-  }, [hasActiveOmrJobs, onRefreshScores]);
 
   const visibleSelectedIds = pruneSelectedScoreIds(selectedIds, scores);
   const visibleSelectedSet = new Set(visibleSelectedIds);
@@ -1147,6 +1147,14 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                                 <p className="text-xs text-slate-400 mt-0.5">
                                   {score.composer || '未知作曲家'} · {score.page_count || 1} 页
                                 </p>
+                                {(score.omr_status === 'processing' || score.omr_status === 'pending') && score.omr_message && (
+                                  <p
+                                    title={score.omr_message}
+                                    className="text-[11px] text-amber-300/85 mt-1 truncate leading-snug"
+                                  >
+                                    {score.omr_message}
+                                  </p>
+                                )}
                                 {score.omr_status === 'failed' && score.omr_message && (
                                   <p
                                     title={score.omr_message}

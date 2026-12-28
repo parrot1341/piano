@@ -36,7 +36,7 @@ export default defineConfig({
             handler: 'NetworkFirst',
             options: {
               cacheName: 'piano-pdfs',
-              networkTimeoutSeconds: 3,
+              networkTimeoutSeconds: 12,
               matchOptions: { ignoreSearch: true },
               cacheableResponse: { statuses: [200] },
               expiration: { maxEntries: 80, maxAgeSeconds: 60 * 60 * 24 * 90 },
@@ -47,7 +47,7 @@ export default defineConfig({
             handler: 'NetworkFirst',
             options: {
               cacheName: 'piano-align-packs',
-              networkTimeoutSeconds: 3,
+              networkTimeoutSeconds: 6,
               matchOptions: { ignoreSearch: true },
               cacheableResponse: { statuses: [200] },
               expiration: { maxEntries: 80, maxAgeSeconds: 60 * 60 * 24 * 90 },
@@ -58,7 +58,7 @@ export default defineConfig({
             handler: 'NetworkFirst',
             options: {
               cacheName: 'piano-layouts',
-              networkTimeoutSeconds: 3,
+              networkTimeoutSeconds: 6,
               matchOptions: { ignoreSearch: true },
               cacheableResponse: { statuses: [200] },
               expiration: { maxEntries: 80, maxAgeSeconds: 60 * 60 * 24 * 90 },

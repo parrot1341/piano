@@ -12,6 +12,7 @@ import threading
 import urllib.error
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -19,6 +20,18 @@ from typing import Any, Callable
 
 class OMREngineError(RuntimeError):
     """Raised when rendering or calling the external OMR service fails."""
+
+
+class OMRNotFoundError(OMREngineError):
+    """Raised when an OMR endpoint returns HTTP 404 (e.g. older container version)."""
+
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _open_omr_request(req: urllib.request.Request, timeout_sec: float):
+    """Send internal OMR HTTP requests directly, bypassing HTTP_PROXY/HTTPS_PROXY."""
+    return _NO_PROXY_OPENER.open(req, timeout=timeout_sec)
 
 
 @dataclass
@@ -89,7 +102,7 @@ def check_omr_service_health(service_url: str | None, timeout_sec: float = 3.0) 
         }
     req = urllib.request.Request(f"{base}/health", method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with _open_omr_request(req, timeout_sec=timeout_sec) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             data = json.loads(raw) if raw.strip().startswith("{") else {}
             return {
@@ -136,7 +149,7 @@ def call_omr_recognize_images(
 def call_omr_recognize_pdf(
     service_url: str,
     pdf_path: Path,
-    timeout_sec: int = 300,
+    timeout_sec: int = 600,
 ) -> tuple[bytes, str]:
     """Fallback: POST raw PDF to {service_url}/render-and-recognize when backend lacks pdftoppm."""
     base = service_url.strip().rstrip("/")
@@ -154,13 +167,94 @@ def call_omr_recognize_pdf(
     return _read_omr_response(req, timeout_sec=timeout_sec)
 
 
+def call_omr_recognize_pdf_page(
+    service_url: str,
+    pdf_path: Path,
+    page_num: int,
+    timeout_sec: int = 600,
+) -> tuple[bytes | None, str]:
+    """POST raw PDF to {service_url}/render-and-recognize-page?page=N and return (xml_bytes|None, engine)."""
+    base = service_url.strip().rstrip("/")
+    if not base:
+        raise OMREngineError("未配置 PIANO_OMR_SERVICE_URL")
+    payload, content_type = _encode_multipart(
+        [("pdf_file", pdf_path.name, pdf_path.read_bytes(), "application/pdf")]
+    )
+    req = urllib.request.Request(
+        f"{base}/render-and-recognize-page?page={int(page_num)}",
+        data=payload,
+        method="POST",
+        headers={"Content-Type": content_type},
+    )
+    try:
+        with _open_omr_request(req, timeout_sec=timeout_sec) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:300]
+        if exc.code == 404:
+            raise OMRNotFoundError(f"OMR 服务未提供单页接口: HTTP 404 {err_body}") from exc
+        raise OMREngineError(f"OMR 服务返回 HTTP {exc.code}: {err_body}") from exc
+    except Exception as exc:
+        raise OMREngineError(f"调用 OMR 服务失败: {exc}") from exc
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        engine = str(data.get("engine") or "homr-v1")
+        if data.get("empty"):
+            return None, engine
+        xml_text = str(data.get("musicxml") or "")
+    except Exception as exc:
+        raise OMREngineError(f"解析 OMR JSON 响应失败: {exc}") from exc
+
+    if not xml_text.strip():
+        raise OMREngineError(f"第 {page_num} 页未返回有效 MusicXML 内容")
+    return xml_text.encode("utf-8"), engine
+
+
+def merge_musicxml_pages(xml_chunks: list[bytes]) -> bytes:
+    """Merge single-page MusicXML documents into one part with sequential measures and page breaks."""
+    if not xml_chunks:
+        raise OMREngineError("没有可合并的 MusicXML 页面")
+    if len(xml_chunks) == 1:
+        return xml_chunks[0]
+
+    base_root = ET.fromstring(xml_chunks[0].decode("utf-8", errors="replace"))
+    base_part = base_root.find(".//part")
+    if base_part is None:
+        return xml_chunks[0]
+
+    measure_num = len(base_part.findall("measure"))
+    for chunk in xml_chunks[1:]:
+        try:
+            root = ET.fromstring(chunk.decode("utf-8", errors="replace"))
+            part = root.find(".//part")
+            if part is None:
+                continue
+            for idx, m in enumerate(part.findall("measure")):
+                measure_num += 1
+                m.set("number", str(measure_num))
+                if idx == 0:
+                    pr = m.find("print")
+                    if pr is None:
+                        pr = ET.Element("print")
+                        m.insert(0, pr)
+                    pr.set("new-page", "yes")
+                base_part.append(m)
+        except Exception:
+            continue
+
+    return ET.tostring(base_root, encoding="utf-8", xml_declaration=True)
+
+
 def _read_omr_response(req: urllib.request.Request, timeout_sec: int) -> tuple[bytes, str]:
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with _open_omr_request(req, timeout_sec=timeout_sec) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             raw = resp.read()
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")[:300]
+        if exc.code == 404:
+            raise OMRNotFoundError(f"OMR 服务返回 HTTP 404: {err_body}") from exc
         raise OMREngineError(f"OMR 服务返回 HTTP {exc.code}: {err_body}") from exc
     except Exception as exc:
         raise OMREngineError(f"调用 OMR 服务失败: {exc}") from exc

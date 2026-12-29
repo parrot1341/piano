@@ -1,6 +1,7 @@
 import json
 import re
 import shutil
+import tempfile
 import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
@@ -32,6 +33,16 @@ from .auth import (
     hash_password,
     require_admin,
     verify_password,
+)
+from .backup_manager import (
+    BackupError,
+    build_personal_account_backup,
+    create_full_backup_zip,
+    get_backup_overview,
+    resolve_sqlite_path,
+    restore_from_backup_zip,
+    restore_personal_account_backup,
+    validate_backup_filename,
 )
 from .batch_importer import (
     ALIGN_EXTENSIONS,
@@ -95,6 +106,10 @@ from .practice_stats import compute_practice_summary
 from .schemas import (
     AlignAnchorsUpdate,
     AlignmentPackOut,
+    BackupCreateRequest,
+    BackupFileItemOut,
+    BackupOverviewOut,
+    BackupRestoreResponse,
     BatchAnalyzeDirectoryRequest,
     BatchAnalyzeResponse,
     BatchCandidateItemOut,
@@ -123,6 +138,7 @@ from .schemas import (
     LoginRequest,
     OMRJobOut,
     OmrEngineChoice,
+    PersonalRestoreResponse,
     PracticeSessionCreate,
     PracticeSessionOut,
     PracticeSummaryOut,
@@ -163,6 +179,7 @@ async def lifespan(_app: FastAPI):
     settings.book_sessions_dir.mkdir(parents=True, exist_ok=True)
     settings.batch_import_dir.mkdir(parents=True, exist_ok=True)
     settings.batch_sessions_dir.mkdir(parents=True, exist_ok=True)
+    settings.backups_dir.mkdir(parents=True, exist_ok=True)
     Base.metadata.create_all(bind=engine)
     _bootstrap_admin()
     try:
@@ -2663,3 +2680,211 @@ def admin_sync_omr_models(
         return trigger_omr_models_sync(service_url, download=download)
     except OMREngineError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+# ---------- Backup & Restore ----------
+
+def _sqlite_db_path() -> Path:
+    return resolve_sqlite_path(settings.resolved_database_url, settings.data_dir)
+
+
+def _resolve_backup_zip_path(filename: str) -> tuple[str, Path]:
+    try:
+        safe_name = validate_backup_filename(filename)
+    except BackupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    backups_root = settings.backups_dir.resolve()
+    target = (backups_root / safe_name).resolve()
+    if target.parent != backups_root:
+        raise HTTPException(status_code=400, detail="非法备份文件路径")
+    return safe_name, target
+
+
+def _prepare_restore_runtime(db: Session) -> None:
+    """Stop active OMR workers and release pooled SQLite connections before restoring."""
+    try:
+        cancel_all_omr_jobs(db)
+    except Exception:
+        pass
+    db.close()
+    engine.dispose()
+
+
+@app.get("/api/account/backup", tags=["account"])
+def download_personal_account_backup(
+    tz_offset_minutes: int = Query(default=480, ge=-720, le=840),
+    daily_goal_minutes: int = Query(default=15, ge=5, le=180),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        payload = build_personal_account_backup(
+            _sqlite_db_path(),
+            current_user.id,
+            tz_offset_minutes=tz_offset_minutes,
+            daily_goal_minutes=daily_goal_minutes,
+        )
+    except BackupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", current_user.username or "").strip("._-") or "user"
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    dl_name = f"piano-account-{slug}-{ts}.json"
+    body = json.dumps(payload, ensure_ascii=False, indent=2)
+    return Response(
+        content=body,
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{dl_name}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.post("/api/account/restore", response_model=PersonalRestoreResponse, tags=["account"])
+async def restore_my_account_backup(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+):
+    max_bytes = 20 * 1024 * 1024
+    raw = await file.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise HTTPException(status_code=413, detail="个人备份文件超过 20 MB 上限")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"备份文件不是有效的 UTF-8 JSON：{exc}") from exc
+
+    try:
+        result = restore_personal_account_backup(_sqlite_db_path(), current_user.id, payload)
+    except BackupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return PersonalRestoreResponse.model_validate(result)
+
+
+@app.get("/api/admin/backups", response_model=BackupOverviewOut, tags=["admin"])
+def admin_get_backups(_admin: User = Depends(require_admin)):
+    overview = get_backup_overview(
+        db_path=_sqlite_db_path(),
+        pdf_dir=settings.pdf_dir,
+        align_dir=settings.align_dir,
+        backups_dir=settings.backups_dir,
+    )
+    return BackupOverviewOut.model_validate(overview)
+
+
+@app.post("/api/admin/backups", response_model=BackupFileItemOut, tags=["admin"])
+def admin_create_backup(
+    payload: BackupCreateRequest,
+    _admin: User = Depends(require_admin),
+):
+    try:
+        meta = create_full_backup_zip(
+            db_path=_sqlite_db_path(),
+            pdf_dir=settings.pdf_dir,
+            align_dir=settings.align_dir,
+            external_sources_path=settings.external_sources_path,
+            backups_dir=settings.backups_dir,
+            include_pdfs=payload.include_pdfs,
+            include_align_files=True,
+            tz_offset_minutes=payload.tz_offset_minutes,
+        )
+    except BackupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"创建备份失败：{exc}") from exc
+    return BackupFileItemOut.model_validate(meta)
+
+
+@app.get("/api/admin/backups/{filename}/download", tags=["admin"])
+def admin_download_backup(
+    filename: str,
+    _admin: User = Depends(require_admin),
+):
+    safe_name, target = _resolve_backup_zip_path(filename)
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="备份文件不存在")
+    return FileResponse(
+        path=target,
+        media_type="application/zip",
+        filename=safe_name,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.delete("/api/admin/backups/{filename}", tags=["admin"])
+def admin_delete_backup(
+    filename: str,
+    _admin: User = Depends(require_admin),
+):
+    safe_name, target = _resolve_backup_zip_path(filename)
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="备份文件不存在")
+    target.unlink(missing_ok=True)
+    return {"ok": True, "deleted": safe_name}
+
+
+@app.post("/api/admin/backups/restore-upload", response_model=BackupRestoreResponse, tags=["admin"])
+async def admin_restore_backup_upload(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_admin),
+):
+    settings.backups_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix="upload-restore-", suffix=".zip", dir=str(settings.backups_dir))
+    tmp_path = Path(tmp_name)
+    max_bytes = settings.max_backup_upload_bytes
+    total = 0
+    try:
+        with open(fd, "wb") as dst:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"上传的备份包超过 {max_bytes // (1024 * 1024)} MB 上限；超大备份请放入 NAS data/backups/ 后在列表中恢复",
+                    )
+                dst.write(chunk)
+
+        _prepare_restore_runtime(db)
+        result = restore_from_backup_zip(
+            zip_path=tmp_path,
+            db_path=_sqlite_db_path(),
+            pdf_dir=settings.pdf_dir,
+            align_dir=settings.align_dir,
+            external_sources_path=settings.external_sources_path,
+            backups_dir=settings.backups_dir,
+            create_safety_backup=True,
+        )
+        return BackupRestoreResponse.model_validate(result)
+    except BackupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+@app.post("/api/admin/backups/{filename}/restore", response_model=BackupRestoreResponse, tags=["admin"])
+def admin_restore_backup(
+    filename: str,
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_admin),
+):
+    _safe_name, target = _resolve_backup_zip_path(filename)
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="备份文件不存在")
+    _prepare_restore_runtime(db)
+    try:
+        result = restore_from_backup_zip(
+            zip_path=target,
+            db_path=_sqlite_db_path(),
+            pdf_dir=settings.pdf_dir,
+            align_dir=settings.align_dir,
+            external_sources_path=settings.external_sources_path,
+            backups_dir=settings.backups_dir,
+            create_safety_backup=True,
+        )
+    except BackupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return BackupRestoreResponse.model_validate(result)

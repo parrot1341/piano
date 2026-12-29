@@ -482,3 +482,60 @@ export interface PracticeSummary {
   top_scores: PracticeTopScore[];
   recent_sessions: PracticeRecentSession[];
 }
+
+export interface BackupLiveStats {
+  users: number;
+  scores: number;
+  user_library: number;
+  omr_jobs: number;
+  practice_sessions: number;
+  pdf_files: number;
+  pdf_bytes: number;
+  musicxml_files: number;
+  midi_and_other_align_files: number;
+  align_packs: number;
+  layouts: number;
+  align_bytes: number;
+}
+
+export interface BackupFileItem {
+  filename: string;
+  size_bytes: number;
+  created_at: string;
+  backup_type: 'full' | 'data_only' | 'pre_restore' | 'unknown' | string;
+  include_pdfs: boolean;
+  valid: boolean;
+  counts: Record<string, number>;
+}
+
+export interface BackupOverview {
+  live_stats: BackupLiveStats;
+  backups: BackupFileItem[];
+  backups_dir_display: string;
+}
+
+export interface BackupRestoreResponse {
+  ok: boolean;
+  safety_backup_filename: string | null;
+  restored_users: number;
+  restored_scores: number;
+  restored_user_library: number;
+  restored_omr_jobs: number;
+  restored_practice_sessions: number;
+  restored_pdf_files: number;
+  restored_align_files: number;
+  restored_external_sources: boolean;
+  message: string;
+}
+
+export interface PersonalRestoreResponse {
+  ok: boolean;
+  library_added: number;
+  library_updated: number;
+  library_skipped_missing_score: number;
+  sessions_added: number;
+  sessions_skipped_duplicate: number;
+  sessions_skipped_missing_score: number;
+  daily_goal_minutes: number | null;
+  message: string;
+}

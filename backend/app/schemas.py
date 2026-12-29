@@ -489,4 +489,66 @@ class PracticeSummaryOut(BaseModel):
     recent_sessions: list[PracticeRecentSessionOut] = Field(default_factory=list)
 
 
+class BackupCreateRequest(BaseModel):
+    include_pdfs: bool = True
+    tz_offset_minutes: int = Field(default=480, ge=-720, le=840)
+
+
+class BackupLiveStatsOut(BaseModel):
+    users: int = 0
+    scores: int = 0
+    user_library: int = 0
+    omr_jobs: int = 0
+    practice_sessions: int = 0
+    pdf_files: int = 0
+    pdf_bytes: int = 0
+    musicxml_files: int = 0
+    midi_and_other_align_files: int = 0
+    align_packs: int = 0
+    layouts: int = 0
+    align_bytes: int = 0
+
+
+class BackupFileItemOut(BaseModel):
+    filename: str
+    size_bytes: int = 0
+    created_at: str = ""
+    backup_type: str = "unknown"
+    include_pdfs: bool = True
+    valid: bool = True
+    counts: dict = Field(default_factory=dict)
+
+
+class BackupOverviewOut(BaseModel):
+    live_stats: BackupLiveStatsOut = Field(default_factory=BackupLiveStatsOut)
+    backups: list[BackupFileItemOut] = Field(default_factory=list)
+    backups_dir_display: str = "/data/backups"
+
+
+class BackupRestoreResponse(BaseModel):
+    ok: bool = True
+    safety_backup_filename: str | None = None
+    restored_users: int = 0
+    restored_scores: int = 0
+    restored_user_library: int = 0
+    restored_omr_jobs: int = 0
+    restored_practice_sessions: int = 0
+    restored_pdf_files: int = 0
+    restored_align_files: int = 0
+    restored_external_sources: bool = False
+    message: str = ""
+
+
+class PersonalRestoreResponse(BaseModel):
+    ok: bool = True
+    library_added: int = 0
+    library_updated: int = 0
+    library_skipped_missing_score: int = 0
+    sessions_added: int = 0
+    sessions_skipped_duplicate: int = 0
+    sessions_skipped_missing_score: int = 0
+    daily_goal_minutes: int | None = None
+    message: str = ""
+
+
 TokenResponse.model_rebuild()

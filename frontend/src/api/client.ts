@@ -1,6 +1,9 @@
 import {
   AlignmentEvent,
   AlignmentPack,
+  BackupFileItem,
+  BackupOverview,
+  BackupRestoreResponse,
   BatchAnalyzeResponse,
   BatchCommitItemPayload,
   BatchCommitResponse,
@@ -19,6 +22,7 @@ import {
   OMRJob,
   OmrEngineChoice,
   PageLayout,
+  PersonalRestoreResponse,
   PracticeSummary,
   Score,
   ScoreCounts,
@@ -98,6 +102,51 @@ function buildAuthHeaders(extra: HeadersInit = {}): Headers {
     headers.set('Authorization', `Bearer ${token}`);
   }
   return headers;
+}
+
+async function downloadBlobWithAuth(url: string, fallbackFilename: string): Promise<string> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      headers: buildAuthHeaders(),
+      cache: 'no-store',
+    });
+  } catch {
+    throw new ApiError('无法连接到服务器，请确认网络或 NAS 在线', 0, true);
+  }
+  if (!res.ok) {
+    let msg = `下载失败 (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.detail) msg = String(data.detail);
+    } catch {
+      // ignore non-json error body
+    }
+    throw new ApiError(msg, res.status, false);
+  }
+  const cd = res.headers.get('Content-Disposition') || '';
+  const utf8Match = cd.match(/filename\*=UTF-8''([^;]+)/i);
+  const plainMatch = cd.match(/filename="?([^";]+)"?/i);
+  let resolvedName = fallbackFilename;
+  if (utf8Match?.[1]) {
+    try {
+      resolvedName = decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      resolvedName = utf8Match[1].trim();
+    }
+  } else if (plainMatch?.[1]) {
+    resolvedName = plainMatch[1].trim();
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = resolvedName;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  return resolvedName;
 }
 
 async function request<T>(
@@ -625,4 +674,70 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ score_ids: scoreIds }),
     }),
+
+  adminGetBackups: () =>
+    request<BackupOverview>('/api/admin/backups', { cache: 'no-store' }),
+
+  adminCreateBackup: (includePdfs: boolean) =>
+    request<BackupFileItem>(
+      '/api/admin/backups',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          include_pdfs: includePdfs,
+          tz_offset_minutes: -new Date().getTimezoneOffset(),
+        }),
+      },
+      { timeoutMs: 300000 }
+    ),
+
+  adminDownloadBackup: (filename: string) =>
+    downloadBlobWithAuth(
+      `/api/admin/backups/${encodeURIComponent(filename)}/download`,
+      filename
+    ),
+
+  adminDeleteBackup: (filename: string) =>
+    request<{ ok: boolean; deleted: string }>(
+      `/api/admin/backups/${encodeURIComponent(filename)}`,
+      { method: 'DELETE' }
+    ),
+
+  adminRestoreBackup: (filename: string) =>
+    request<BackupRestoreResponse>(
+      `/api/admin/backups/${encodeURIComponent(filename)}/restore`,
+      { method: 'POST' },
+      { timeoutMs: 300000 }
+    ),
+
+  adminRestoreBackupUpload: (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return request<BackupRestoreResponse>(
+      '/api/admin/backups/restore-upload',
+      { method: 'POST', body: fd },
+      { timeoutMs: 300000 }
+    );
+  },
+
+  downloadPersonalBackup: (dailyGoalMinutes = 15) => {
+    const qs = new URLSearchParams({
+      tz_offset_minutes: String(-new Date().getTimezoneOffset()),
+      daily_goal_minutes: String(dailyGoalMinutes),
+    });
+    return downloadBlobWithAuth(
+      `/api/account/backup?${qs.toString()}`,
+      'piano-account-backup.json'
+    );
+  },
+
+  restorePersonalBackup: (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return request<PersonalRestoreResponse>(
+      '/api/account/restore',
+      { method: 'POST', body: fd },
+      { timeoutMs: 60000 }
+    );
+  },
 };

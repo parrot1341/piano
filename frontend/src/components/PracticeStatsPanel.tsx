@@ -1,9 +1,11 @@
-import React from 'react';
+import React, { useRef, useState } from 'react';
 import {
+  Archive,
   Award,
   Calendar,
   CheckCircle2,
   Clock,
+  Download,
   Flame,
   Loader2,
   Music,
@@ -11,8 +13,10 @@ import {
   Target,
   TrendingUp,
   Trophy,
+  Upload,
   Zap,
 } from 'lucide-react';
+import { api } from '../api/client';
 import { formatDurationHuman } from '../core/offlineLogic';
 import { PracticeSummary, Score } from '../core/types';
 
@@ -24,6 +28,8 @@ interface PracticeStatsPanelProps {
   pendingSyncCount: number;
   dailyGoalMinutes: number;
   scores: Score[];
+  username?: string;
+  onAfterPersonalRestore?: (restoredGoalMinutes?: number | null) => Promise<void>;
   onChangeDailyGoal: (minutes: number) => void;
   onRefresh: () => void;
   onSelectScore: (score: Score) => void;
@@ -74,11 +80,62 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
   pendingSyncCount,
   dailyGoalMinutes,
   scores,
+  username,
+  onAfterPersonalRestore,
   onChangeDailyGoal,
   onRefresh,
   onSelectScore,
   onClose,
 }) => {
+  const [backupBusy, setBackupBusy] = useState<'export' | 'import' | null>(null);
+  const [backupMsg, setBackupMsg] = useState<{ text: string; isError?: boolean } | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleExportPersonalBackup = async () => {
+    setBackupBusy('export');
+    setBackupMsg(null);
+    try {
+      const savedName = await api.downloadPersonalBackup(dailyGoalMinutes);
+      setBackupMsg({ text: `已导出个人备份：${savedName}` });
+    } catch (err) {
+      setBackupMsg({
+        text: err instanceof Error ? err.message : '导出个人备份失败',
+        isError: true,
+      });
+    } finally {
+      setBackupBusy(null);
+    }
+  };
+
+  const handleImportPersonalBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.json')) {
+      setBackupMsg({ text: '请选择 .json 格式的个人备份文件', isError: true });
+      return;
+    }
+    const ok = window.confirm(
+      `确认导入个人备份「${file.name}」吗？\n` +
+        `收藏库会按曲目合并更新，练琴记录会自动去重追加（不会删除现有数据）。`
+    );
+    if (!ok) return;
+    setBackupBusy('import');
+    setBackupMsg(null);
+    try {
+      const res = await api.restorePersonalBackup(file);
+      setBackupMsg({ text: res.message });
+      await onAfterPersonalRestore?.(res.daily_goal_minutes);
+    } catch (err) {
+      setBackupMsg({
+        text: err instanceof Error ? err.message : '导入恢复失败',
+        isError: true,
+      });
+    } finally {
+      setBackupBusy(null);
+    }
+  };
+
   const goalPct = summary?.today_goal_pct ?? 0;
   const ringSize = 84;
   const strokeWidth = 8;
@@ -609,6 +666,69 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
           </p>
         </>
       ) : null}
+
+      {!isOffline && (
+        <div className="rounded-2xl bg-slate-800/55 border border-slate-700/70 p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-[11px] font-semibold text-slate-200 inline-flex items-center gap-1.5">
+              <Archive className="w-3.5 h-3.5 text-emerald-300" />
+              个人数据备份与恢复
+            </h4>
+            {username && (
+              <span className="text-[10px] text-slate-400 truncate">@{username}</span>
+            )}
+          </div>
+          <p className="text-[10px] text-slate-400 leading-relaxed">
+            导出或合并恢复当前账号的收藏库、全部练琴记录、每日目标及连胜/XP/成就快照（不含密码）。
+          </p>
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              disabled={backupBusy !== null}
+              onClick={() => void handleExportPersonalBackup()}
+              className="inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 text-[11px] font-medium hover:bg-emerald-500/30 disabled:opacity-50"
+            >
+              {backupBusy === 'export' ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <Download className="w-3 h-3" />
+              )}
+              导出备份 (.json)
+            </button>
+            <button
+              type="button"
+              disabled={backupBusy !== null}
+              onClick={() => importInputRef.current?.click()}
+              className="inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-slate-700 border border-slate-600 text-slate-200 text-[11px] font-medium hover:bg-slate-600 disabled:opacity-50"
+            >
+              {backupBusy === 'import' ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <Upload className="w-3 h-3" />
+              )}
+              导入恢复 (.json)
+            </button>
+          </div>
+          <input
+            ref={importInputRef}
+            type="file"
+            accept=".json,application/json"
+            className="hidden"
+            onChange={handleImportPersonalBackup}
+          />
+          {backupMsg && (
+            <p
+              className={`text-[10px] px-2 py-1.5 rounded-lg border break-all leading-relaxed ${
+                backupMsg.isError
+                  ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                  : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+              }`}
+            >
+              {backupMsg.text}
+            </p>
+          )}
+        </div>
+      )}
     </div>
   );
 };

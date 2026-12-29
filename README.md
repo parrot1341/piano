@@ -25,11 +25,12 @@ piano/
 │   │   │   ├── offlineStore.ts    # localStorage 用户/曲库快照与离线补传队列
 │   │   │   └── wakeLock.ts        # Screen Wake Lock 防熄屏
 │   │   ├── api/               # REST API 客户端（含离线回退与 ApiError，对应后端 OpenAPI 契约）
-│   │   └── components/        # ScoreViewer、LibraryDrawer、AlignCalibratorModal、BookSplitterModal 与 BatchImportModal
+│   │   └── components/        # ScoreViewer、LibraryDrawer、PracticeStatsPanel、AdminBackupPanel、AlignCalibratorModal、BookSplitterModal 与 BatchImportModal
 │   └── tests/                 # 核心算法 Node 单元测试（scoreFollower / systemDetector / offlineLogic / pageTurner）
 ├── backend/                   # FastAPI + SQLite + JWT + 对齐特征包编译 & 布局持久化
 │   ├── app/
 │   │   ├── align_builder.py   # 纯 Python 标准库解析 .mid/.zip(多乐章)/.musicxml/.mxl/.json 并生成对齐包
+│   │   ├── backup_manager.py  # 纯标准库全量/轻量 ZIP 备份恢复与个人账号 JSON 导出/去重合并恢复
 │   │   ├── book_splitter.py   # 大型 PDF 曲集分析与拆书（书签/文本层版式启发式 + 懒加载 pypdf 切分）
 │   │   ├── batch_importer.py  # 批量曲谱导入与识别（多文件/ZIP 中文解压/服务端目录扫描 + 同名对齐轨配对）
 │   │   ├── omr_preprocess.py  # 教学双谱 OMR 预处理（去彩色批注/去水印/去黑边/隔离五线谱行）
@@ -37,10 +38,10 @@ piano/
 │   │   ├── importers/         # 外部曲谱导入（SSRF 防护 HTTP 客户端、Mutopia 搜索解析、JSON 去重注册表）
 │   │   ├── auth.py            # bcrypt + PyJWT 认证与管理员权限校验
 │   │   ├── models.py          # 用户、全局曲库、我的曲库、OMR 任务、演奏会话（预留打分）
-│   │   ├── schemas.py         # OpenAPI 请求/响应契约（含 layout_version、外部导入、曲集拆书、批量导入与批量管理模型）
+│   │   ├── schemas.py         # OpenAPI 请求/响应契约（含 layout_version、外部导入、曲集拆书、批量导入、批量管理与备份恢复模型）
 │   │   ├── omr_worker.py      # 后台对齐特征包编译与 P2 OMR 串行自动识别流水线
 │   │   └── main.py            # RESTful API 与文档 (/docs, /openapi.json)
-│   └── tests/                 # 后端单元测试（align / layout / external / book_splitter / batch_importer / omr_preprocess）
+│   └── tests/                 # 后端单元测试（align / layout / external / book_splitter / batch_importer / omr_preprocess / backup_manager）
 ├── omr-service/               # 可选 Homr OMR 独立识别容器（docker compose --profile omr 启用）
 ├── docs/                      # 项目盘点与开发计划 Word 文档
 ├── docker-compose.yml         # 飞牛 x64 一键部署（8088 HTTP + 9443 Caddy 局域网 HTTPS + 可选代理透传）
@@ -134,6 +135,13 @@ piano/
 - **底部悬浮控制栏放大约 2 倍**（`App.tsx` + `ScoreViewer.tsx`）：放大翻页按钮、页码、翻页模式切换、光标/灵敏度/校准按钮、跟弹主按钮与实时音量电平条（适配 iPad 谱架触控），并同步上调 L1 边缘进度轨与三种视图底部留白（`pb-24 sm:pb-28`），避免遮挡最底行谱面。
 - **多邻国风格练琴成长中心**（`backend/app/practice_stats.py` + `PracticeStatsPanel.tsx`）：按设备本地时区（`tz_offset_minutes`）统计连胜天数（区分 `今日已打卡` / `今日待打卡 · 别断签!` / `开启今日连胜` 与历史最长连胜）、SVG 环形**每日练琴目标**（支持 `10 / 15 / 30 / 60 分钟` 切换并持久化）、**7 天火焰打卡条**、**XP 经验与段位等级进度条**（含高置信 DTW 与每日达标奖励 XP）、**近 7 天练琴时长柱状图**、**近 28 天打卡热力图**、**6 项里程碑成就徽章**，以及带排名与进度条的常练曲目榜与最近练琴记录。
 
+### 14. 全量数据备份/恢复与个人账号备份（零新增依赖）
+- **管理员全量 / 轻量 ZIP 备份**（`backend/app/backup_manager.py` + `AdminBackupPanel.tsx`，纯 Python 标准库）：
+  - **全量备份**：打包全部 PDF 乐谱（`files/pdf/*`）、全部识别出的 `MusicXML`/`MXL`/对齐轨与 `score_*.align.json`/`score_*.layout.json`（`files/align/*`）、外部来源索引 `external_sources.json`、SQLite 热快照 `db/piano.db`、可移植 `db/data.json` 以及每位账号独立的收藏/练琴/成就快照 `accounts/*.summary.json`。
+  - **数据+识别轻量备份**：跳过体积较大的 PDF，快速备份数据库与全部 MusicXML/对齐/布局文件；恢复时保留磁盘上已有 PDF 不受影响。
+  - **安全恢复与持久化**：服务端备份存于飞牛宿主机 `/vol1/1000/Docker/piano/data/backups/`，支持浏览器下载、删除、列表一键恢复与上传 `.zip` 恢复（超 300 MB 建议直接拷入目录后从列表恢复）；恢复前自动停止 OMR 任务、释放连接池并生成 `pre-restore-*.zip` 安全快照，拦截路径穿越与空 `users` 异常包并在单事务内原子回滚/提交。
+- **个人账号导出与幂等合并恢复**（`PracticeStatsPanel.tsx`）：所有登录用户可在「练琴」Tab 底部一键导出 `piano-account-<username>-YYYYMMDD-HHMMSS.json`（含收藏库与偏好、全部练琴记录、每日目标与连胜/XP/成就快照，**不含密码哈希**）；导入 `.json` 时按 `score_id` 或 `(title, composer)` 自动匹配乐谱，合并更新收藏并按 `(score_id, started_at, duration_seconds)` 去重追加练琴记录。
+
 ---
 
 ## 核心 API 一览（契约见 `/docs` 与 `/openapi.json`）
@@ -150,7 +158,8 @@ piano/
 | 谱面布局 | `GET/PUT /api/scores/{id}/layout` | 读取/保存大谱表行坐标与行级小节微调（含 `layout_version=2`） |
 | 我的曲库 | `POST/DELETE/PATCH /api/library/{id}` | 收藏入库/移出、保存翻页模式与上次页码 |
 | OMR / 会话 | `GET /api/omr/status`、`GET /api/scores/{id}/omr/preview/{p}`、`POST /api/scores/{id}/omr/retry`、`POST /api/scores/{id}/omr/cancel`、`POST /api/omr/cancel-all`、`GET /api/scores/{id}/omr/jobs`、`POST/GET /api/sessions` | OMR 服务健康检测、去色预处理图预览、异步识别任务/手动停止与未来打分练习日志 |
-| 管理员 | `GET/PATCH /api/admin/users`、`GET /api/admin/omr-jobs`、`GET /api/admin/omr-diagnostics`、`POST /api/admin/omr-models/sync` | 用户启停/改角色/重置密码、任务列表、OMR 实时监测日志与持久化权重目录同步 |
+| 个人备份 | `GET /api/account/backup`、`POST /api/account/restore` | 导出/合并恢复个人收藏库、练琴记录、每日目标与成就快照（不含密码） |
+| 管理员 | `GET/PATCH /api/admin/users`、`GET /api/admin/omr-jobs`、`GET /api/admin/omr-diagnostics`、`POST /api/admin/omr-models/sync`、`GET/POST /api/admin/backups`、`GET /api/admin/backups/{f}/download`、`DELETE /api/admin/backups/{f}`、`POST /api/admin/backups/{f}/restore`、`POST /api/admin/backups/restore-upload` | 用户启停/改角色/重置密码、任务列表、OMR 监测与权重同步、全量/轻量备份与安全恢复 |
 
 ---
 
@@ -193,10 +202,10 @@ cd /vol1/1000/Docker/piano && git pull && docker compose up -d --build
 ## 本地开发与测试基线
 
 ```bash
-# 后端编译与单元测试（当前 47/47 通过）
+# 后端编译与单元测试（当前 63/63 通过）
 cd backend && python3 -m py_compile app/*.py app/importers/*.py ../omr-service/server.py && python3 -m unittest discover -s tests -v
 
-# 前端核心算法测试（当前 scoreFollower 6/6 + systemDetector 6/6 + offlineLogic 8/8 + pageTurner 4/4 通过）
+# 前端核心算法测试（当前 scoreFollower 6/6 + systemDetector 6/6 + offlineLogic 9/9 + pageTurner 3/3 通过）
 cd frontend && npm install
 ./node_modules/.bin/esbuild tests/scoreFollower.test.ts --bundle --platform=node --format=esm --outfile=/tmp/scoreFollower.test.mjs && node --test /tmp/scoreFollower.test.mjs
 ./node_modules/.bin/esbuild tests/systemDetector.test.ts --bundle --platform=node --format=esm --outfile=/tmp/systemDetector.test.mjs && node --test /tmp/systemDetector.test.mjs

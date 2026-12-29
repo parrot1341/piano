@@ -59,6 +59,7 @@ import {
 } from '../core/types';
 import { removeScoreFromOfflineCache } from '../platform/offlineCache';
 import { deleteCachedScore } from '../platform/offlineStore';
+import { AdminBackupPanel } from './AdminBackupPanel';
 import { PracticeStatsPanel } from './PracticeStatsPanel';
 
 interface LibraryDrawerProps {
@@ -1806,6 +1807,16 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
               pendingSyncCount={pendingSyncCount}
               dailyGoalMinutes={dailyGoalMinutes}
               scores={scores}
+              username={user.username}
+              onAfterPersonalRestore={async (restoredGoalMinutes) => {
+                let targetGoal = dailyGoalMinutes;
+                if (typeof restoredGoalMinutes === 'number' && restoredGoalMinutes >= 5 && restoredGoalMinutes <= 180) {
+                  targetGoal = restoredGoalMinutes;
+                  handleChangeDailyGoal(restoredGoalMinutes);
+                }
+                await onRefreshScores();
+                await loadPracticeSummary(targetGoal);
+              }}
               onChangeDailyGoal={handleChangeDailyGoal}
               onRefresh={() => void loadPracticeSummary(dailyGoalMinutes)}
               onSelectScore={onSelectScore}
@@ -2946,6 +2957,15 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                   </p>
                 )}
               </div>
+
+              <AdminBackupPanel
+                isOffline={isOffline}
+                onAfterRestore={async () => {
+                  await onRefreshScores();
+                  api.adminListUsers().then(setAdminUsers).catch(() => {});
+                  api.adminListOmrJobs().then(setAdminJobs).catch(() => {});
+                }}
+              />
 
               <div>
                 <h3 className="text-xs font-semibold text-slate-300 uppercase mb-2">

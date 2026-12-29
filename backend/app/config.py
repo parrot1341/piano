@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     max_batch_upload_bytes: int = 300 * 1024 * 1024
     max_batch_uncompressed_bytes: int = 500 * 1024 * 1024
     max_batch_files: int = 300
+    max_backup_upload_bytes: int = 300 * 1024 * 1024
 
     # Optional external OMR microservice (e.g. http://omr:8090 with --profile omr)
     omr_service_url: str | None = None
@@ -81,6 +82,10 @@ class Settings(BaseSettings):
     @property
     def omr_work_dir(self) -> Path:
         return self.data_dir / "omr_work"
+
+    @property
+    def backups_dir(self) -> Path:
+        return self.data_dir / "backups"
 
 
 settings = Settings()

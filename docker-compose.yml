@@ -82,6 +82,11 @@ services:
     build:
       context: ./audiveris-service
       dockerfile: Dockerfile
+      args:
+        HTTP_PROXY: ${HTTP_PROXY:-${PIANO_HTTP_PROXY:-}}
+        HTTPS_PROXY: ${HTTPS_PROXY:-${PIANO_HTTPS_PROXY:-}}
+        NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,omr,audiveris,backend,frontend}
+        AUDIVERIS_DEB_URL: ${AUDIVERIS_DEB_URL:-https://github.com/Audiveris/audiveris/releases/download/5.11.0/Audiveris-5.11.0-ubuntu24.04-x86_64.deb}
     container_name: piano-audiveris
     restart: unless-stopped
     environment:

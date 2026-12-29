@@ -489,10 +489,7 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
   const isTopFocused = turnMode === 'half' && showOverlay && visualProgress?.activeHalf === 'top' && !halfView.isPreTurned;
   const isBottomFocused = turnMode === 'half' && showOverlay && visualProgress?.activeHalf === 'bottom';
 
-  const isTapFullScreenMode = turnMode === 'single' || turnMode === 'spread';
-
   const handleStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!isTapFullScreenMode) return;
     // Ignore clicks on explicit interactive child elements
     if ((e.target as HTMLElement | null)?.closest('button, a, input, select, textarea')) {
       return;
@@ -534,9 +531,7 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
   return (
     <div
       onClick={handleStageClick}
-      className={`relative w-full h-full flex items-center justify-center overflow-hidden bg-slate-900 select-none ${
-        isTapFullScreenMode ? 'cursor-pointer' : ''
-      }`}
+      className="relative w-full h-full flex items-center justify-center overflow-hidden bg-slate-900 select-none cursor-pointer"
     >
       {/* Subtle tap feedback flash for portrait (top/bottom) and landscape (left/right) turns */}
       {tapFlash && (
@@ -552,24 +547,6 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
                   : 'inset-y-0 right-0 w-1/2 border-l border-white/20'
           }`}
         />
-      )}
-
-      {/* Edge tap zones reserved for half-page mode (single/spread use full-screen portrait/landscape halves) */}
-      {!isTapFullScreenMode && (
-        <>
-          <button
-            type="button"
-            aria-label="上一页"
-            onClick={onPrevPage}
-            className="absolute left-0 top-0 bottom-0 w-16 z-10 cursor-pointer focus:outline-none hover:bg-white/5 transition-colors"
-          />
-          <button
-            type="button"
-            aria-label="下一页"
-            onClick={onNextPage}
-            className="absolute right-0 top-0 bottom-0 w-16 z-10 cursor-pointer focus:outline-none hover:bg-white/5 transition-colors"
-          />
-        </>
       )}
 
       {/* L1 Edge Vertical Progress Rail with 68% Pre-Turn and 92% Auto-Turn ticks */}

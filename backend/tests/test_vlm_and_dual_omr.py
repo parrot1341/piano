@@ -154,6 +154,104 @@ class TestDualOmrRouting(unittest.TestCase):
             self.assertIsNotNone(extracted)
             self.assertIn("<score-partwise", extracted or "")
 
+    def test_resolve_engines_strict_mode(self):
+        self.assertEqual(
+            resolve_omr_engines("http://omr:8090", "http://audiveris:8091", "homr", strict=True),
+            [("homr", "http://omr:8090")],
+        )
+        self.assertEqual(
+            resolve_omr_engines("http://omr:8090", "http://audiveris:8091", "audiveris", strict=True),
+            [("audiveris", "http://audiveris:8091")],
+        )
+        self.assertEqual(
+            resolve_omr_engines("http://omr:8090", "", "audiveris", strict=True),
+            [],
+        )
+
+    def test_parse_job_engine_override(self):
+        from backend.app.omr_engine import parse_job_engine_override
+
+        self.assertEqual(parse_job_engine_override("retry:homr", "auto"), (True, "homr", True))
+        self.assertEqual(parse_job_engine_override("retry:audiveris", "homr"), (True, "audiveris", True))
+        self.assertEqual(parse_job_engine_override("retry:auto", "audiveris"), (True, "audiveris", False))
+        self.assertEqual(parse_job_engine_override("homr-v1", "auto"), (False, "auto", False))
+
+
+class TestPracticeStats(unittest.TestCase):
+    def test_compute_practice_summary(self):
+        from datetime import datetime, timezone
+        from backend.app.practice_stats import compute_practice_summary
+
+        now = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
+        rows = [
+            {
+                "id": 1,
+                "score_id": 10,
+                "score_title": "Elise",
+                "composer": "Beethoven",
+                "started_at": datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc),
+                "duration_seconds": 300,
+                "metrics_json": '{"follow_mode":"dtw","avg_confidence":0.88}',
+            },
+            {
+                "id": 2,
+                "score_id": 10,
+                "score_title": "Elise",
+                "composer": "Beethoven",
+                "started_at": datetime(2026, 12, 28, 20, 0, tzinfo=timezone.utc),
+                "duration_seconds": 240,
+                "metrics_json": "invalid-json",
+            },
+            {
+                "id": 3,
+                "score_id": 20,
+                "score_title": "Nocturne",
+                "composer": "Chopin",
+                "started_at": datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc),
+                "duration_seconds": 600,
+                "metrics_json": {},
+            },
+        ]
+        summary = compute_practice_summary(rows, now_utc=now)
+        self.assertEqual(summary["total_sessions"], 3)
+        self.assertEqual(summary["total_duration_seconds"], 1140)
+        self.assertEqual(summary["unique_scores_count"], 2)
+        self.assertEqual(summary["last_7_days_sessions"], 2)
+        self.assertEqual(summary["last_7_days_duration_seconds"], 540)
+        self.assertEqual(summary["streak_days"], 2)
+        # Top score ordered by total duration: Nocturne (600s) before Elise (540s)
+        self.assertEqual(summary["top_scores"][0]["score_id"], 20)
+        self.assertEqual(summary["top_scores"][1]["score_id"], 10)
+        # Malformed metrics_json gracefully becomes empty dict
+        self.assertEqual(summary["recent_sessions"][1]["metrics"], {})
+        self.assertEqual(summary["recent_sessions"][0]["metrics"]["avg_confidence"], 0.88)
+
+        # Streak ending yesterday still counts; broken streak returns 0
+        rows_yest = [
+            {
+                "id": 4,
+                "score_id": 10,
+                "score_title": "Elise",
+                "composer": "Beethoven",
+                "started_at": "2026-12-28T09:00:00Z",
+                "duration_seconds": 120,
+                "metrics_json": "{}",
+            }
+        ]
+        self.assertEqual(compute_practice_summary(rows_yest, now_utc=now)["streak_days"], 1)
+        rows_old = [
+            {
+                "id": 5,
+                "score_id": 10,
+                "score_title": "Elise",
+                "composer": "Beethoven",
+                "started_at": "2026-12-25T09:00:00Z",
+                "duration_seconds": 120,
+                "metrics_json": "{}",
+            }
+        ]
+        self.assertEqual(compute_practice_summary(rows_old, now_utc=now)["streak_days"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

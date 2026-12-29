@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .align_builder import build_alignment_pack
@@ -29,11 +30,14 @@ from .omr_engine import (
     call_omr_recognize_images,
     call_omr_recognize_pdf,
     call_omr_recognize_pdf_page,
+    call_omr_render_pdf_page,
     cancel_omr_service_task,
     has_pdftoppm,
     merge_musicxml_pages,
     musicxml_quality_score,
+    parse_job_engine_override,
     record_omr_log,
+    render_pdf_single_page_to_png,
     render_pdf_to_pngs,
     resolve_omr_engines,
 )
@@ -44,6 +48,49 @@ from .vlm_repair import (
     patch_alignment_pack_measures,
     request_vlm_measure_repair,
 )
+
+
+def _obtain_page_png_for_vlm(
+    pdf_path: Path,
+    page_num: int,
+    work_dir: Path,
+    raw_pngs_map: dict[int, Path],
+    engines: list[tuple[str, str]],
+) -> Path | None:
+    """Obtain an unmasked PNG render for a single PDF page (local pdftoppm or engine /render-page)."""
+    existing = raw_pngs_map.get(page_num)
+    if existing is not None and existing.exists():
+        return existing
+
+    vlm_dir = work_dir / "vlm"
+    if has_pdftoppm():
+        try:
+            rendered = render_pdf_single_page_to_png(pdf_path, vlm_dir, page_num, dpi=180)
+            raw_pngs_map[page_num] = rendered
+            return rendered
+        except Exception as exc:
+            record_omr_log(f"本地 pdftoppm 渲染第 {page_num} 页供 VLM 使用失败: {exc}", level="warning")
+
+    for eng_label, eng_url in engines:
+        try:
+            png_bytes = call_omr_render_pdf_page(
+                eng_url,
+                pdf_path,
+                page_num,
+                dpi=180,
+                timeout_sec=60,
+            )
+            vlm_dir.mkdir(parents=True, exist_ok=True)
+            out_path = vlm_dir / f"page-{page_num:03d}.png"
+            out_path.write_bytes(png_bytes)
+            raw_pngs_map[page_num] = out_path
+            return out_path
+        except Exception as exc:
+            record_omr_log(
+                f"调用 {eng_label} /render-page 渲染第 {page_num} 页失败: {exc}",
+                level="warning",
+            )
+    return None
 
 
 class _JobCancelled(Exception):
@@ -91,19 +138,30 @@ def run_omr_pipeline(job_id: int) -> None:
         if not score:
             return
 
+        force_omr, primary_mode, strict_engine = parse_job_engine_override(
+            job.engine or "",
+            settings.omr_primary_engine,
+        )
+        engines = resolve_omr_engines(
+            settings.omr_service_url,
+            settings.audiveris_service_url,
+            primary_mode,
+            strict=strict_engine,
+        )
+
         job.status = "processing"
         job.progress = 20
         score.omr_status = "processing"
-        if score.align_filename:
+        if score.align_filename and not force_omr:
             score.omr_message = "正在解析对齐轨并生成 12 维 Chroma 特征包..."
-        elif settings.omr_service_url:
-            score.omr_message = "正在执行教学双谱去色预处理并调用 OMR 识别..."
+        elif engines:
+            score.omr_message = f"正在执行教学双谱去色预处理并调用 {engines[0][0]} 识别..."
         else:
             score.omr_message = "正在检查扫描页面..."
         db.commit()
 
-        # 1. If an alignment track is already bound, compile it directly (Phase 2 fast path)
-        if score.align_filename:
+        # 1. If an alignment track is already bound and retry did not force OMR, compile it directly (Phase 2 fast path)
+        if score.align_filename and (not force_omr or (not engines and not strict_engine)):
             _ensure_not_cancelled(db, job_id)
             record_omr_log(
                 f"Job #{job.id} (score #{score.id}《{score.title}》) 编译已绑定对齐轨 {score.align_filename}"
@@ -132,12 +190,10 @@ def run_omr_pipeline(job_id: int) -> None:
             )
             return
 
-        # 2. If no alignment track is bound, run Phase 3 OMR when at least one engine URL is configured
-        engines = resolve_omr_engines(
-            settings.omr_service_url,
-            settings.audiveris_service_url,
-            settings.omr_primary_engine,
-        )
+        if force_omr and strict_engine and not engines:
+            raise OMREngineError(f"未配置所选 OMR 引擎（{primary_mode}），请检查 .env 中的服务地址")
+
+        # 2. Run Phase 3 OMR when at least one engine URL is configured
         if engines:
             pdf_path = settings.pdf_dir / score.pdf_filename
             if not pdf_path.exists():
@@ -150,7 +206,7 @@ def run_omr_pipeline(job_id: int) -> None:
             record_omr_log(
                 f"Job #{job.id} 启动 OMR: score #{score.id}《{score.title}》, "
                 f"pages={score.page_count or 1} (处理前 {max_pages} 页), "
-                f"engines=[{engine_desc}], timeout={settings.omr_timeout_sec}s"
+                f"engines=[{engine_desc}], force={force_omr}, strict={strict_engine}, timeout={settings.omr_timeout_sec}s"
             )
 
             work_dir = settings.omr_work_dir / f"score_{score.id}"
@@ -366,11 +422,13 @@ def run_omr_pipeline(job_id: int) -> None:
                             page_targets = [m for m in empty_measures if m_start <= m <= m_end]
                             if not page_targets:
                                 continue
-                            img_path = raw_pngs_map.get(p_num)
-                            if img_path is None and has_pdftoppm():
-                                tmp_pngs = render_pdf_to_pngs(pdf_path, raw_dir / f"vlm_p{p_num}", dpi=180, max_pages=p_num)
-                                if tmp_pngs:
-                                    img_path = tmp_pngs[-1]
+                            img_path = _obtain_page_png_for_vlm(
+                                pdf_path,
+                                p_num,
+                                work_dir,
+                                raw_pngs_map,
+                                engines,
+                            )
                             if img_path is None or not img_path.exists():
                                 continue
                             events = request_vlm_measure_repair(
@@ -395,6 +453,7 @@ def run_omr_pipeline(job_id: int) -> None:
             pack_path = settings.align_dir / f"score_{score.id}.align.json"
             pack_path.write_text(json.dumps(pack, ensure_ascii=False), encoding="utf-8")
 
+            old_align_filename = score.align_filename
             score.align_filename = align_filename
             job.engine = engine_name
             job.progress = 100
@@ -403,6 +462,8 @@ def run_omr_pipeline(job_id: int) -> None:
             vlm_note = f"，VLM 补全 {vlm_patched} 小节" if vlm_patched > 0 else ""
             score.omr_message = f"OMR 自动识别完成（{engine_name}，共 {pack['total_measures']} 小节{vlm_note}）"
             db.commit()
+            if old_align_filename and old_align_filename != align_filename:
+                (settings.align_dir / old_align_filename).unlink(missing_ok=True)
             record_omr_log(
                 f"Job #{job.id} 成功: {engine_name}, {pack['total_measures']} 小节{vlm_note}, "
                 f"总耗时 {time.monotonic() - job_started:.1f}s"
@@ -641,3 +702,116 @@ def cancel_all_omr_jobs(db, owner_id: int | None = None) -> dict:
         "stopped_active_process": stopped_active,
         "message": msg,
     }
+
+
+def run_vlm_repair_for_score(db, score: Score) -> dict:
+    """
+    Run on-demand VLM JSON patching ONLY for empty measures inside a score's alignment pack.
+    Does not overwrite non-empty measures or re-run OMR.
+    """
+    if not is_vlm_configured(
+        settings.vlm_enabled,
+        settings.vlm_api_url,
+        settings.vlm_api_key,
+    ):
+        raise ValueError(
+            "未启用或未配置外部 VLM API，请在 .env 中设置 PIANO_VLM_ENABLED=true、PIANO_VLM_API_URL 和 PIANO_VLM_API_KEY"
+        )
+
+    pack_path = settings.align_dir / f"score_{score.id}.align.json"
+    if pack_path.exists():
+        pack = json.loads(pack_path.read_text(encoding="utf-8"))
+    elif score.align_filename:
+        source_path = settings.align_dir / score.align_filename
+        if not source_path.exists():
+            raise ValueError(f"对齐轨文件缺失: {score.align_filename}")
+        pack = build_alignment_pack(
+            source_path=source_path,
+            score_id=score.id,
+            page_count=max(1, score.page_count or 1),
+        )
+    else:
+        raise ValueError("该乐谱暂无对齐特征包，请先执行 OMR 识别或绑定对齐轨")
+
+    empty_measures = detect_empty_measures_in_pack(pack, min_empty=1)
+    if not empty_measures:
+        return {
+            "ok": True,
+            "empty_measures": [],
+            "patched_measures": 0,
+            "remaining_empty_measures": [],
+            "message": "未检测到空小节，无需 VLM 补刀",
+        }
+
+    pdf_path = settings.pdf_dir / score.pdf_filename
+    if not pdf_path.exists():
+        raise ValueError(f"PDF 文件缺失: {score.pdf_filename}")
+
+    engines = resolve_omr_engines(
+        settings.omr_service_url,
+        settings.audiveris_service_url,
+        settings.omr_primary_engine,
+    )
+    work_dir = settings.omr_work_dir / f"score_{score.id}"
+    raw_pngs_map: dict[int, Path] = {}
+    anchors = pack.get("page_anchors") or []
+    patched_total = 0
+    rendered_pages = 0
+
+    record_omr_log(
+        f"手动 VLM 补刀启动: score #{score.id}《{score.title}》, 空小节={empty_measures[:20]}, model={settings.vlm_model}"
+    )
+
+    for anchor in anchors:
+        p_num = int(anchor.get("page", 1))
+        m_start = int(anchor.get("start_measure", 1))
+        m_end = int(anchor.get("end_measure", m_start))
+        page_targets = [m for m in empty_measures if m_start <= m <= m_end]
+        if not page_targets:
+            continue
+        img_path = _obtain_page_png_for_vlm(pdf_path, p_num, work_dir, raw_pngs_map, engines)
+        if img_path is None or not img_path.exists():
+            continue
+        rendered_pages += 1
+        events = request_vlm_measure_repair(
+            image_path=img_path,
+            target_measures=page_targets,
+            api_url=settings.vlm_api_url or "",
+            api_key=settings.vlm_api_key or "",
+            model=settings.vlm_model,
+            timeout_sec=settings.vlm_timeout_sec,
+            http_proxy=settings.http_proxy,
+            https_proxy=settings.https_proxy,
+        )
+        patched_total += patch_alignment_pack_measures(pack, events)
+
+    if rendered_pages == 0:
+        raise OMREngineError("无法渲染 PDF 页面供 VLM 分析：请确保 OMR 或 Audiveris 容器在线且已更新至最新版本")
+
+    pack_path.parent.mkdir(parents=True, exist_ok=True)
+    pack_path.write_text(json.dumps(pack, ensure_ascii=False), encoding="utf-8")
+    remaining = detect_empty_measures_in_pack(pack, min_empty=1)
+
+    if patched_total > 0:
+        score.updated_at = datetime.now(timezone.utc)
+        base_msg = score.omr_message or "OMR 对齐特征包已就绪"
+        if "VLM 补刀" in base_msg:
+            score.omr_message = f"对齐特征包已就绪（共 {pack['total_measures']} 小节，已通过 VLM 补刀修复 {patched_total} 小节）"
+        else:
+            score.omr_message = f"{base_msg}（已 VLM 补刀 {patched_total} 小节）"[:490]
+        db.commit()
+        db.refresh(score)
+
+    msg = (
+        f"VLM 补刀完成：检测到 {len(empty_measures)} 个空小节，成功修补 {patched_total} 个"
+        + (f"，剩余 {len(remaining)} 个空小节" if remaining else "")
+    )
+    record_omr_log(f"手动 VLM 补刀结束: score #{score.id} {msg}")
+    return {
+        "ok": True,
+        "empty_measures": empty_measures,
+        "patched_measures": patched_total,
+        "remaining_empty_measures": remaining,
+        "message": msg,
+    }
+

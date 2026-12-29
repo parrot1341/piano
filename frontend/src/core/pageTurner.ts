@@ -108,25 +108,17 @@ export interface TapTurnParams {
 }
 
 /**
- * Resolve manual tap-to-turn direction:
- * - single / spread mode:
- *   - portrait (height > width): top half = prev, bottom half = next
- *   - landscape (width >= height): left half = prev, right half = next
- * - half mode: keep left/right edge tap zones so central score stays uncluttered
+ * Resolve manual tap-to-turn direction across single, half, and spread modes:
+ * - portrait (height > width): top half = prev, bottom half = next
+ * - landscape (width >= height): left half = prev, right half = next
  */
 export function resolveTapTurnDirection(params: TapTurnParams): 'prev' | 'next' | null {
-  const { turnMode, x, y, width, height, edgeZonePx = 64 } = params;
+  const { x, y, width, height } = params;
   if (width <= 0 || height <= 0) return null;
 
-  if (turnMode === 'single' || turnMode === 'spread') {
-    const isPortrait = height > width;
-    if (isPortrait) {
-      return y < height / 2 ? 'prev' : 'next';
-    }
-    return x < width / 2 ? 'prev' : 'next';
+  const isPortrait = height > width;
+  if (isPortrait) {
+    return y < height / 2 ? 'prev' : 'next';
   }
-
-  if (x <= edgeZonePx) return 'prev';
-  if (x >= width - edgeZonePx) return 'next';
-  return null;
+  return x < width / 2 ? 'prev' : 'next';
 }

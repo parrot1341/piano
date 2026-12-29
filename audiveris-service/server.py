@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 logging.basicConfig(
     level=logging.INFO,
@@ -574,3 +574,65 @@ async def render_and_recognize_page(
         _log(f"/render-and-recognize-page (p={page}) 异常: {exc}", level="error")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     return JSONResponse(result)
+
+
+def _render_single_page_png_bytes(pdf_bytes: bytes, page: int, dpi: int) -> bytes:
+    """Render a single PDF page to PNG bytes without mutating busy/cancel runtime flags."""
+    if shutil.which("pdftoppm") is None:
+        raise HTTPException(status_code=503, detail="容器内未安装 pdftoppm")
+    with tempfile.TemporaryDirectory(prefix="audiveris_render_") as tmp:
+        work = Path(tmp)
+        pdf_path = work / "input.pdf"
+        pdf_path.write_bytes(pdf_bytes)
+        raw_dir = work / "raw"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            [
+                "pdftoppm",
+                "-png",
+                "-r",
+                str(int(dpi)),
+                "-f",
+                str(int(page)),
+                "-l",
+                str(int(page)),
+                str(pdf_path),
+                str(raw_dir / "page"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if proc.returncode != 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"pdftoppm 失败: {(proc.stderr or proc.stdout)[:300]}",
+            )
+        raw_pngs = sorted(
+            raw_dir.glob("page-*.png"),
+            key=lambda p: (
+                int(m.group(1)) if (m := re.search(r"-(\d+)\.png$", p.name)) else 0,
+                p.name,
+            ),
+        )
+        if not raw_pngs:
+            raise HTTPException(status_code=404, detail=f"PDF 第 {page} 页未渲染出图像")
+        return raw_pngs[0].read_bytes()
+
+
+@app.post("/render-page")
+async def render_page(
+    pdf_file: UploadFile = File(...),
+    page: int = Query(..., ge=1, le=200),
+    dpi: int = Query(default=180, ge=72, le=300),
+):
+    pdf_bytes = await pdf_file.read()
+    try:
+        png_bytes = await asyncio.to_thread(_render_single_page_png_bytes, pdf_bytes, page, dpi)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _log(f"/render-page (p={page}) 异常: {exc}", level="error")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return Response(content=png_bytes, media_type="image/png")
+

@@ -894,24 +894,43 @@ export default function App() {
     await releaseWakeLock();
 
     // Save practice session event log (or queue offline for automatic sync on reconnect)
-    if (user && activeScore && sessionStartRef.current && eventsBufferRef.current.length > 0) {
+    if (user && activeScore && sessionStartRef.current) {
       const duration = Math.round((Date.now() - sessionStartRef.current) / 1000);
-      const payload = {
-        score_id: activeScore.id,
-        duration_seconds: duration,
-        alignment_events: eventsBufferRef.current.slice(-200),
-      };
-      if (isOfflineRef.current) {
-        const nextQueue = queuePracticeSession(payload);
-        setPendingSyncCount(nextQueue.length);
-      } else {
-        api.savePracticeSession(payload).catch((err) => {
-          if (isNetworkLikeError(err)) {
-            setIsOffline(true);
-            const nextQueue = queuePracticeSession(payload);
-            setPendingSyncCount(nextQueue.length);
-          }
-        });
+      const events = eventsBufferRef.current;
+      if (events.length > 0 || duration >= 5) {
+        const avgConfidence =
+          events.length > 0
+            ? Number(
+                (
+                  events.reduce((sum, ev) => sum + (ev.confidence || 0), 0) /
+                  events.length
+                ).toFixed(3)
+              )
+            : 0;
+        const payload = {
+          score_id: activeScore.id,
+          duration_seconds: duration,
+          alignment_events: events.slice(-200),
+          metrics_json: {
+            follow_mode: alignPack ? 'dtw' : followMode,
+            max_page: pageRef.current,
+            total_pages: totalRef.current,
+            avg_confidence: avgConfidence,
+            events_count: events.length,
+          },
+        };
+        if (isOfflineRef.current) {
+          const nextQueue = queuePracticeSession(payload);
+          setPendingSyncCount(nextQueue.length);
+        } else {
+          api.savePracticeSession(payload).catch((err) => {
+            if (isNetworkLikeError(err)) {
+              setIsOffline(true);
+              const nextQueue = queuePracticeSession(payload);
+              setPendingSyncCount(nextQueue.length);
+            }
+          });
+        }
       }
     }
     sessionStartRef.current = null;

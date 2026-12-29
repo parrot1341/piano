@@ -36,6 +36,14 @@ class UserOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+OmrEngineChoice = Literal["auto", "homr", "audiveris"]
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=6, max_length=128)
+
+
 class UserAdminUpdate(BaseModel):
     role: RoleType | None = None
     is_active: bool | None = None
@@ -368,6 +376,10 @@ class BatchScoreIdsRequest(BaseModel):
     score_ids: list[int] = Field(..., min_length=1, max_length=300)
 
 
+class BatchOmrRetryRequest(BatchScoreIdsRequest):
+    engine: OmrEngineChoice = "auto"
+
+
 class BatchLibraryActionRequest(BaseModel):
     score_ids: list[int] = Field(..., min_length=1, max_length=300)
     action: Literal["add", "remove"] = "add"
@@ -387,6 +399,37 @@ class BatchScoreActionResponse(BaseModel):
 class ScoreCountsOut(BaseModel):
     mine: int = Field(default=0, ge=0)
     public: int = Field(default=0, ge=0)
+
+
+class PracticeTopScoreOut(BaseModel):
+    score_id: int
+    title: str
+    composer: str = ""
+    session_count: int = 0
+    total_duration_seconds: int = 0
+    last_practiced_at: str = ""
+
+
+class PracticeRecentSessionOut(BaseModel):
+    id: int
+    score_id: int
+    score_title: str
+    composer: str = ""
+    started_at: str = ""
+    ended_at: str | None = None
+    duration_seconds: int = 0
+    metrics: dict = Field(default_factory=dict)
+
+
+class PracticeSummaryOut(BaseModel):
+    total_sessions: int = 0
+    total_duration_seconds: int = 0
+    unique_scores_count: int = 0
+    last_7_days_duration_seconds: int = 0
+    last_7_days_sessions: int = 0
+    streak_days: int = 0
+    top_scores: list[PracticeTopScoreOut] = Field(default_factory=list)
+    recent_sessions: list[PracticeRecentSessionOut] = Field(default_factory=list)
 
 
 TokenResponse.model_rebuild()

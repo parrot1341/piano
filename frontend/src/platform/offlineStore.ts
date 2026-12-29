@@ -139,6 +139,7 @@ export function queuePracticeSession(payload: {
   score_id: number;
   duration_seconds: number;
   alignment_events: AlignmentEvent[];
+  metrics_json?: Record<string, unknown>;
 }): OfflineSyncItem[] {
   const item: OfflineSyncItem = {
     id: makeQueueId('sess'),

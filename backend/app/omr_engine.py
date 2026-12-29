@@ -122,6 +122,75 @@ def render_pdf_to_pngs(
     return sorted(out_dir.glob("page-*.png"))
 
 
+def render_pdf_single_page_to_png(
+    pdf_path: Path,
+    out_dir: Path,
+    page_num: int,
+    dpi: int = 180,
+) -> Path:
+    """Render a single PDF page to PNG using local pdftoppm."""
+    if not has_pdftoppm():
+        raise OMREngineError("pdftoppm 未安装，无法在本地渲染 PDF 页面")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target_page = max(1, int(page_num))
+    prefix = out_dir / f"single-p{target_page}"
+    cmd = [
+        "pdftoppm",
+        "-png",
+        "-r",
+        str(int(dpi)),
+        "-f",
+        str(target_page),
+        "-l",
+        str(target_page),
+        str(pdf_path),
+        str(prefix),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0:
+        raise OMREngineError(f"pdftoppm 渲染失败: {(proc.stderr or proc.stdout).strip()[:300]}")
+    matches = sorted(out_dir.glob(f"single-p{target_page}-*.png"))
+    if not matches:
+        raise OMREngineError(f"PDF 第 {target_page} 页未渲染出图像")
+    return matches[-1]
+
+
+def call_omr_render_pdf_page(
+    service_url: str,
+    pdf_path: Path,
+    page_num: int,
+    dpi: int = 180,
+    timeout_sec: int = 60,
+) -> bytes:
+    """POST raw PDF to {service_url}/render-page?page=N&dpi=D and return raw PNG bytes."""
+    base = (service_url or "").strip().rstrip("/")
+    if not base:
+        raise OMREngineError("未配置 OMR 服务地址")
+    payload, content_type = _encode_multipart(
+        [("pdf_file", pdf_path.name, pdf_path.read_bytes(), "application/pdf")]
+    )
+    url = f"{base}/render-page?page={max(1, int(page_num))}&dpi={max(72, min(300, int(dpi)))}"
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        method="POST",
+        headers={"Content-Type": content_type},
+    )
+    try:
+        with _open_omr_request(req, timeout_sec=timeout_sec) as resp:
+            data = resp.read()
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:300]
+        if exc.code == 404:
+            raise OMRNotFoundError(f"OMR 服务未提供 /render-page 接口: HTTP 404 {err_body}") from exc
+        raise OMREngineError(f"渲染第 {page_num} 页失败: HTTP {exc.code} {err_body}") from exc
+    except Exception as exc:
+        raise OMREngineError(f"调用 /render-page 失败: {exc}") from exc
+    if not data:
+        raise OMREngineError(f"第 {page_num} 页渲染返回空图像")
+    return data
+
+
 def check_omr_service_health(service_url: str | None, timeout_sec: float = 5.0) -> dict[str, Any]:
     """Check whether the optional OMR microservice is reachable and inspect model/runtime state."""
     base = (service_url or "").strip().rstrip("/")
@@ -432,11 +501,18 @@ def resolve_omr_engines(
     homr_url: str | None,
     audiveris_url: str | None,
     primary_engine: str = "auto",
+    strict: bool = False,
 ) -> list[tuple[str, str]]:
     """Return ordered (engine_label, url) pairs for configured OMR services."""
     h_url = (homr_url or "").strip().rstrip("/")
     a_url = (audiveris_url or "").strip().rstrip("/")
     mode = (primary_engine or "auto").strip().lower()
+
+    if strict:
+        if mode == "homr":
+            return [("homr", h_url)] if h_url else []
+        if mode == "audiveris":
+            return [("audiveris", a_url)] if a_url else []
 
     ordered: list[tuple[str, str]] = []
     if mode == "audiveris":
@@ -455,6 +531,21 @@ def resolve_omr_engines(
 def musicxml_quality_score(xml_bytes: bytes | str) -> tuple[int, int, int]:
     q = assess_musicxml_quality(xml_bytes)
     return (int(q["systems_with_two_staves"]), int(q["notes"]), -int(q["empty_measures"]))
+
+
+def parse_job_engine_override(job_engine: str, default_primary: str) -> tuple[bool, str, bool]:
+    """
+    Parse explicit admin retry engine override encoded in OMRJob.engine.
+    Returns (force_omr, primary_mode, strict_engine).
+    """
+    tag = (job_engine or "").strip().lower()
+    if tag == "retry:homr":
+        return (True, "homr", True)
+    if tag == "retry:audiveris":
+        return (True, "audiveris", True)
+    if tag == "retry:auto":
+        return (True, (default_primary or "auto").strip().lower(), False)
+    return (False, (default_primary or "auto").strip().lower(), False)
 
 
 def _read_omr_response(req: urllib.request.Request, timeout_sec: int) -> tuple[bytes, str]:

@@ -17,13 +17,16 @@ import {
   OMRCancelResponse,
   OMRDiagnosticsResponse,
   OMRJob,
+  OmrEngineChoice,
   PageLayout,
+  PracticeSummary,
   Score,
   ScoreCounts,
   ScoreLayout,
   TurnMode,
   User,
   Visibility,
+  VlmRepairResponse,
 } from '../core/types';
 import {
   ALIGN_CACHE_NAME,
@@ -164,6 +167,12 @@ export const api = {
 
   me: () => request<User>('/api/auth/me', { cache: 'no-store' }, { timeoutMs: 10000 }),
 
+  changePassword: (current_password: string, new_password: string) =>
+    request<{ ok: boolean; message: string }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password, new_password }),
+    }),
+
   listScores: (params: { scope?: 'all' | 'mine' | 'public'; q?: string; tag?: string } = {}) => {
     const qs = new URLSearchParams();
     if (params.scope) qs.set('scope', params.scope);
@@ -236,8 +245,21 @@ export const api = {
       { timeoutMs: 5000 }
     ),
 
-  retryOmr: (scoreId: number) =>
-    request<OMRJob>(`/api/scores/${scoreId}/omr/retry`, { method: 'POST' }),
+  retryOmr: (scoreId: number, engine: OmrEngineChoice = 'auto') =>
+    request<OMRJob>(
+      `/api/scores/${scoreId}/omr/retry?engine=${encodeURIComponent(engine)}`,
+      { method: 'POST' }
+    ),
+
+  vlmRepairScore: async (scoreId: number): Promise<VlmRepairResponse> => {
+    const res = await request<VlmRepairResponse>(
+      `/api/scores/${scoreId}/omr/vlm-repair`,
+      { method: 'POST' },
+      { timeoutMs: 120000 }
+    );
+    void invalidateScoreAlignCache(scoreId);
+    return res;
+  },
 
   fetchPdfBytes: async (scoreId: number): Promise<ArrayBuffer> => {
     const path = getPdfCachePath(scoreId);
@@ -366,6 +388,7 @@ export const api = {
     score_id: number;
     duration_seconds: number;
     alignment_events: AlignmentEvent[];
+    metrics_json?: Record<string, unknown>;
   }) =>
     request(
       '/api/sessions',
@@ -375,6 +398,9 @@ export const api = {
       },
       { timeoutMs: 6000 }
     ),
+
+  getPracticeSummary: () =>
+    request<PracticeSummary>('/api/sessions/summary', { cache: 'no-store' }, { timeoutMs: 10000 }),
 
   adminListUsers: () => request<User[]>('/api/admin/users'),
 
@@ -576,10 +602,10 @@ export const api = {
       body: JSON.stringify({ score_ids: scoreIds, action }),
     }),
 
-  batchRetryOmr: (scoreIds: number[]) =>
+  batchRetryOmr: (scoreIds: number[], engine: OmrEngineChoice = 'auto') =>
     request<BatchScoreActionResponse>('/api/scores/batch/omr-retry', {
       method: 'POST',
-      body: JSON.stringify({ score_ids: scoreIds }),
+      body: JSON.stringify({ score_ids: scoreIds, engine }),
     }),
 
   batchDeleteScores: (scoreIds: number[]) =>

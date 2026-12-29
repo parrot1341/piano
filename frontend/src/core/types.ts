@@ -193,6 +193,7 @@ export type OfflineSyncItem =
         score_id: number;
         duration_seconds: number;
         alignment_events: AlignmentEvent[];
+        metrics_json?: Record<string, unknown>;
       };
       queuedAt: number;
     };
@@ -352,14 +353,38 @@ export interface OMRHealthInfo {
   elapsed_sec?: number;
 }
 
+export type OmrEngineChoice = 'auto' | 'homr' | 'audiveris';
+
+export interface VlmStatusInfo {
+  enabled: boolean;
+  configured: boolean;
+  model: string;
+  api_url: string;
+}
+
+export interface VlmRepairResponse {
+  ok: boolean;
+  empty_measures: number[];
+  patched_measures: number;
+  remaining_empty_measures: number[];
+  message: string;
+  score: Score;
+}
+
 export interface OMRDiagnosticsResponse {
   omr_service_url: string;
+  audiveris_service_url?: string;
+  omr_primary_engine?: string;
   omr_timeout_sec: number;
   pdftoppm_available: boolean;
   health: OMRHealthInfo;
+  audiveris_health?: OMRHealthInfo | null;
+  vlm?: VlmStatusInfo;
   backend_logs: string[];
   omr_service_logs: string[];
   omr_service_error: string;
+  audiveris_service_logs?: string[];
+  audiveris_service_error?: string;
 }
 
 export interface OMRCancelResponse {
@@ -368,4 +393,35 @@ export interface OMRCancelResponse {
   cancelled_score_ids?: number[];
   stopped_active_process: boolean;
   message: string;
+}
+
+export interface PracticeTopScore {
+  score_id: number;
+  title: string;
+  composer: string;
+  session_count: number;
+  total_duration_seconds: number;
+  last_practiced_at: string;
+}
+
+export interface PracticeRecentSession {
+  id: number;
+  score_id: number;
+  score_title: string;
+  composer: string;
+  started_at: string;
+  ended_at?: string | null;
+  duration_seconds: number;
+  metrics: Record<string, unknown>;
+}
+
+export interface PracticeSummary {
+  total_sessions: number;
+  total_duration_seconds: number;
+  unique_scores_count: number;
+  last_7_days_duration_seconds: number;
+  last_7_days_sessions: number;
+  streak_days: number;
+  top_scores: PracticeTopScore[];
+  recent_sessions: PracticeRecentSession[];
 }

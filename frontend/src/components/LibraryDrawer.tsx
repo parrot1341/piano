@@ -29,10 +29,15 @@ import {
   Copy,
   Check,
   CircleStop,
+  KeyRound,
+  Sparkles,
+  BarChart3,
+  Clock,
 } from 'lucide-react';
 import { api } from '../api/client';
 import {
   formatBytesHuman,
+  formatDurationHuman,
   invertVisibleScoreSelection,
   pruneSelectedScoreIds,
   toggleSelectedScoreId,
@@ -45,8 +50,10 @@ import {
   ExternalSearchItem,
   OMRDiagnosticsResponse,
   OMRJob,
+  OmrEngineChoice,
   OfflineScoreCacheInfo,
   OfflineStorageSummary,
+  PracticeSummary,
   Score,
   ScoreCounts,
   User,
@@ -88,7 +95,7 @@ interface LibraryDrawerProps {
   onOpenBatchImport: (analysis: BatchAnalyzeResponse) => void;
 }
 
-type DrawerTab = 'library' | 'import' | 'admin';
+type DrawerTab = 'library' | 'practice' | 'import' | 'admin';
 type ImportMode = 'local' | 'batch' | 'book' | 'mutopia' | 'url';
 
 const MUTOPIA_QUICK_PICKS = ['Elise', 'BWV 846', 'Chopin', 'Moonlight'];
@@ -186,17 +193,42 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const [adminOmrDiag, setAdminOmrDiag] = useState<OMRDiagnosticsResponse | null>(null);
   const [adminDiagLoading, setAdminDiagLoading] = useState(false);
   const [adminModelSyncing, setAdminModelSyncing] = useState(false);
-  const [adminLogSource, setAdminLogSource] = useState<'omr' | 'backend'>('omr');
+  const [adminLogSource, setAdminLogSource] = useState<'omr' | 'audiveris' | 'backend'>('omr');
   const [adminSyncMsg, setAdminSyncMsg] = useState<string | null>(null);
   const [adminLogCopied, setAdminLogCopied] = useState(false);
   const [omrCancellingKey, setOmrCancellingKey] = useState<string | null>(null);
   const adminLogTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
+  // Dual-engine override & standalone VLM repair state
+  const [retryEngine, setRetryEngine] = useState<OmrEngineChoice>('auto');
+  const [vlmRepairBusyId, setVlmRepairBusyId] = useState<number | null>(null);
+
+  // Self password change state
+  const [pwFormOpen, setPwFormOpen] = useState(false);
+  const [pwCurrent, setPwCurrent] = useState('');
+  const [pwNew, setPwNew] = useState('');
+  const [pwConfirm, setPwConfirm] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwMsg, setPwMsg] = useState<{ text: string; isError?: boolean } | null>(null);
+
+  // Admin reset-user-password state
+  const [adminResetUserId, setAdminResetUserId] = useState<number | null>(null);
+  const [adminResetPassword, setAdminResetPassword] = useState('');
+  const [adminResetBusy, setAdminResetBusy] = useState(false);
+  const [adminUserMsg, setAdminUserMsg] = useState<{ text: string; isError?: boolean } | null>(null);
+
+  // Practice statistics tab state
+  const [practiceSummary, setPracticeSummary] = useState<PracticeSummary | null>(null);
+  const [practiceLoading, setPracticeLoading] = useState(false);
+  const [practiceError, setPracticeError] = useState<string | null>(null);
+
   const handleCopyAdminLogs = async () => {
     const lines =
       adminLogSource === 'omr'
         ? adminOmrDiag?.omr_service_logs ?? []
-        : adminOmrDiag?.backend_logs ?? [];
+        : adminLogSource === 'audiveris'
+          ? adminOmrDiag?.audiveris_service_logs ?? []
+          : adminOmrDiag?.backend_logs ?? [];
     const text = lines.join('\n');
     if (!text) return;
 
@@ -321,6 +353,19 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
     }
   };
 
+  const loadPracticeSummary = async () => {
+    setPracticeLoading(true);
+    setPracticeError(null);
+    try {
+      const data = await api.getPracticeSummary();
+      setPracticeSummary(data);
+    } catch (err) {
+      setPracticeError(err instanceof Error ? err.message : '读取练琴统计失败');
+    } finally {
+      setPracticeLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (open && tab === 'admin' && user?.role === 'admin' && !isOffline) {
       api.adminListUsers().then(setAdminUsers).catch(() => {});
@@ -329,12 +374,29 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
     }
   }, [open, tab, user, isOffline]);
 
+  useEffect(() => {
+    if (open && tab === 'practice' && user && !isOffline) {
+      void loadPracticeSummary();
+    }
+  }, [open, tab, user, isOffline]);
+
+  useEffect(() => {
+    if (!user && (tab === 'practice' || tab === 'admin')) {
+      setTab('library');
+      setPwFormOpen(false);
+      setPwMsg(null);
+    } else if (user && user.role !== 'admin' && tab === 'admin') {
+      setTab('library');
+    }
+  }, [user, tab]);
+
   const adminHasActiveOmr =
     open &&
     tab === 'admin' &&
     user?.role === 'admin' &&
     !isOffline &&
     (Boolean(adminOmrDiag?.health?.busy) ||
+      Boolean(adminOmrDiag?.audiveris_health?.busy) ||
       adminJobs.some((j) => j.status === 'pending' || j.status === 'processing'));
 
   useEffect(() => {
@@ -708,7 +770,10 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
     setBatchActionBusy('omr_retry');
     setAlignFeedback(null);
     try {
-      const res = await api.batchRetryOmr(manageableSelectedScores.map((s) => s.id));
+      const res = await api.batchRetryOmr(
+        manageableSelectedScores.map((s) => s.id),
+        retryEngine
+      );
       await onRefreshScores();
       notifyFeedback(res.message);
     } catch (err) {
@@ -750,8 +815,94 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   };
 
   const handleRetryOmr = async (score: Score) => {
-    await api.retryOmr(score.id);
-    await onRefreshScores();
+    try {
+      await api.retryOmr(score.id, retryEngine);
+      const label =
+        retryEngine === 'auto' ? '自动对比' : retryEngine === 'homr' ? 'Homr' : 'Audiveris';
+      notifyFeedback(`《${score.title}》已加入识别队列（${label}）`);
+      await onRefreshScores();
+    } catch (err) {
+      notifyFeedback(err instanceof Error ? err.message : '提交重试识别失败');
+    }
+  };
+
+  const handleVlmRepair = async (score: Score) => {
+    if (vlmRepairBusyId !== null) return;
+    setVlmRepairBusyId(score.id);
+    setAlignFeedback(null);
+    try {
+      const res = await api.vlmRepairScore(score.id);
+      notifyFeedback(res.message);
+      await onRefreshScores();
+      if (res.score) {
+        onScoreUpdated?.(res.score);
+      }
+    } catch (err) {
+      notifyFeedback(err instanceof Error ? err.message : 'VLM 补刀失败');
+    } finally {
+      setVlmRepairBusyId(null);
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwMsg(null);
+    if (!pwCurrent) {
+      setPwMsg({ text: '请输入当前密码', isError: true });
+      return;
+    }
+    if (pwNew.length < 6) {
+      setPwMsg({ text: '新密码至少需要 6 位', isError: true });
+      return;
+    }
+    if (pwNew !== pwConfirm) {
+      setPwMsg({ text: '两次输入的新密码不一致', isError: true });
+      return;
+    }
+    setPwBusy(true);
+    try {
+      const res = await api.changePassword(pwCurrent, pwNew);
+      setPwMsg({ text: res.message || '密码修改成功' });
+      setPwCurrent('');
+      setPwNew('');
+      setPwConfirm('');
+      onNotify?.('密码已修改');
+      window.setTimeout(() => {
+        setPwFormOpen(false);
+        setPwMsg(null);
+      }, 1500);
+    } catch (err) {
+      setPwMsg({
+        text: err instanceof Error ? err.message : '修改密码失败',
+        isError: true,
+      });
+    } finally {
+      setPwBusy(false);
+    }
+  };
+
+  const handleAdminResetPassword = async (targetUser: User) => {
+    setAdminUserMsg(null);
+    if (adminResetPassword.length < 6) {
+      setAdminUserMsg({ text: '新密码至少需要 6 位', isError: true });
+      return;
+    }
+    setAdminResetBusy(true);
+    try {
+      await api.adminUpdateUser(targetUser.id, { reset_password: adminResetPassword });
+      setAdminUserMsg({
+        text: `已重置 @${targetUser.username} 的密码`,
+      });
+      setAdminResetUserId(null);
+      setAdminResetPassword('');
+    } catch (err) {
+      setAdminUserMsg({
+        text: err instanceof Error ? err.message : '重置密码失败',
+        isError: true,
+      });
+    } finally {
+      setAdminResetBusy(false);
+    }
   };
 
   const handleCancelOmr = async (scoreId: number, titleText?: string) => {
@@ -859,31 +1010,121 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
         {/* Account bar */}
         <div className="px-4 py-3 bg-slate-950/60 border-b border-slate-800">
           {user ? (
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm font-medium text-slate-100 flex items-center gap-1.5 flex-wrap">
-                  <span>{user.display_name || user.username}</span>
-                  {user.role === 'admin' && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
-                      管理员
-                    </span>
-                  )}
-                  {isOffline && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700 text-amber-300">
-                      离线
-                    </span>
-                  )}
-                </p>
-                <p className="text-xs text-slate-400">@{user.username}</p>
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-slate-100 flex items-center gap-1.5 flex-wrap">
+                    <span className="truncate">{user.display_name || user.username}</span>
+                    {user.role === 'admin' && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
+                        管理员
+                      </span>
+                    )}
+                    {isOffline && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700 text-amber-300">
+                        离线
+                      </span>
+                    )}
+                  </p>
+                  <p className="text-xs text-slate-400">@{user.username}</p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isOffline}
+                    onClick={() => {
+                      setPwFormOpen((v) => !v);
+                      setPwMsg(null);
+                    }}
+                    title={isOffline ? '离线状态下无法修改密码' : '修改密码'}
+                    className={`flex items-center gap-1 text-xs px-2 py-1.5 rounded-lg disabled:opacity-40 ${
+                      pwFormOpen
+                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    改密
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onAuthChange(null, null)}
+                    className="flex items-center gap-1 text-xs px-2 py-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    退出
+                  </button>
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => onAuthChange(null, null)}
-                className="flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                退出
-              </button>
+
+              {pwFormOpen && !isOffline && (
+                <form
+                  onSubmit={handleChangePassword}
+                  className="space-y-1.5 p-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80"
+                >
+                  <input
+                    type="password"
+                    value={pwCurrent}
+                    onChange={(e) => setPwCurrent(e.target.value)}
+                    placeholder="当前密码"
+                    autoComplete="current-password"
+                    className="w-full px-2.5 py-1.5 text-xs rounded-lg bg-slate-800 border border-slate-700 text-slate-100 focus:outline-none focus:border-amber-400"
+                    required
+                  />
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="password"
+                      value={pwNew}
+                      onChange={(e) => setPwNew(e.target.value)}
+                      placeholder="新密码（>=6位）"
+                      autoComplete="new-password"
+                      className="px-2.5 py-1.5 text-xs rounded-lg bg-slate-800 border border-slate-700 text-slate-100 focus:outline-none focus:border-amber-400"
+                      required
+                    />
+                    <input
+                      type="password"
+                      value={pwConfirm}
+                      onChange={(e) => setPwConfirm(e.target.value)}
+                      placeholder="确认新密码"
+                      autoComplete="new-password"
+                      className="px-2.5 py-1.5 text-xs rounded-lg bg-slate-800 border border-slate-700 text-slate-100 focus:outline-none focus:border-amber-400"
+                      required
+                    />
+                  </div>
+                  {pwMsg && (
+                    <p
+                      className={`text-[11px] ${
+                        pwMsg.isError ? 'text-rose-300' : 'text-emerald-300'
+                      }`}
+                    >
+                      {pwMsg.text}
+                    </p>
+                  )}
+                  <div className="flex justify-end gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPwFormOpen(false);
+                        setPwMsg(null);
+                        setPwCurrent('');
+                        setPwNew('');
+                        setPwConfirm('');
+                      }}
+                      className="text-xs px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={pwBusy}
+                      className="inline-flex items-center gap-1 text-xs px-3 py-1 rounded-lg bg-amber-500 text-slate-950 font-medium hover:bg-amber-400 disabled:opacity-50"
+                    >
+                      {pwBusy && <Loader2 className="w-3 h-3 animate-spin" />}
+                      保存密码
+                    </button>
+                  </div>
+                </form>
+              )}
             </div>
           ) : (
             <form onSubmit={handleAuthSubmit} className="space-y-2">
@@ -966,32 +1207,44 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
           <button
             type="button"
             onClick={() => setTab('library')}
-            className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded-t-lg ${
+            className={`flex-1 flex items-center justify-center gap-1 py-2 text-xs font-medium rounded-t-lg whitespace-nowrap ${
               tab === 'library' ? 'bg-slate-800 text-amber-300' : 'text-slate-400 hover:text-slate-200'
             }`}
           >
-            <BookOpen className="w-4 h-4" />
+            <BookOpen className="w-3.5 h-3.5" />
             曲库
           </button>
+          {user && (
+            <button
+              type="button"
+              onClick={() => setTab('practice')}
+              className={`flex-1 flex items-center justify-center gap-1 py-2 text-xs font-medium rounded-t-lg whitespace-nowrap ${
+                tab === 'practice' ? 'bg-slate-800 text-amber-300' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <BarChart3 className="w-3.5 h-3.5" />
+              练琴
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setTab('import')}
-            className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded-t-lg ${
+            className={`flex-1 flex items-center justify-center gap-1 py-2 text-xs font-medium rounded-t-lg whitespace-nowrap ${
               tab === 'import' ? 'bg-slate-800 text-amber-300' : 'text-slate-400 hover:text-slate-200'
             }`}
           >
-            <Upload className="w-4 h-4" />
-            导入扫描谱
+            <Upload className="w-3.5 h-3.5" />
+            导入
           </button>
           {user?.role === 'admin' && (
             <button
               type="button"
               onClick={() => setTab('admin')}
-              className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded-t-lg ${
+              className={`flex-1 flex items-center justify-center gap-1 py-2 text-xs font-medium rounded-t-lg whitespace-nowrap ${
                 tab === 'admin' ? 'bg-slate-800 text-amber-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              <Shield className="w-4 h-4" />
+              <Shield className="w-3.5 h-3.5" />
               管理
             </button>
           )}
@@ -1243,6 +1496,34 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                   </div>
                 )}
 
+                {isAdmin && !isOffline && (
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-800/60 border border-slate-700/70 text-[11px]">
+                    <span className="text-slate-400 shrink-0">重识引擎</span>
+                    <div className="flex gap-1">
+                      {(
+                        [
+                          { key: 'auto', label: '自动对比' },
+                          { key: 'homr', label: 'Homr' },
+                          { key: 'audiveris', label: 'Audiveris' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={() => setRetryEngine(opt.key)}
+                          className={`px-2 py-0.5 rounded transition-colors ${
+                            retryEngine === opt.key
+                              ? 'bg-sky-500 text-slate-950 font-medium'
+                              : 'bg-slate-900/70 text-slate-300 hover:bg-slate-700'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {isAdmin && !isOffline && scores.some((s) => s.omr_status === 'pending' || s.omr_status === 'processing') && (
                   <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-200">
                     <span>
@@ -1452,10 +1733,25 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                                         )}
                                       </button>
                                     )}
+                                    {score.has_alignment_track && (
+                                      <button
+                                        type="button"
+                                        title="仅对空小节做 VLM 补刀（需配置 VLM API）"
+                                        disabled={vlmRepairBusyId !== null}
+                                        onClick={() => void handleVlmRepair(score)}
+                                        className="p-1.5 rounded-lg text-violet-300 hover:bg-violet-500/20 hover:text-violet-200 disabled:opacity-40"
+                                      >
+                                        {vlmRepairBusyId === score.id ? (
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        ) : (
+                                          <Sparkles className="w-3.5 h-3.5" />
+                                        )}
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
-                                      title="重试识别"
-                                      onClick={() => handleRetryOmr(score)}
+                                      title={`重试识别（${retryEngine === 'auto' ? '自动对比' : retryEngine === 'homr' ? 'Homr' : 'Audiveris'}）`}
+                                      onClick={() => void handleRetryOmr(score)}
                                       className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-700 hover:text-slate-100"
                                     >
                                       <RefreshCw className="w-3.5 h-3.5" />
@@ -1481,6 +1777,181 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
               </div>
             );
           })()}
+
+          {tab === 'practice' && user && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-300 uppercase">
+                  <BarChart3 className="w-4 h-4 text-amber-400" />
+                  练琴记录与统计
+                </h3>
+                <button
+                  type="button"
+                  disabled={isOffline || practiceLoading}
+                  onClick={() => void loadPracticeSummary()}
+                  className="inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 disabled:opacity-40"
+                >
+                  {practiceLoading ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3 h-3" />
+                  )}
+                  刷新
+                </button>
+              </div>
+
+              {isOffline && (
+                <p className="text-xs text-amber-200/90 leading-relaxed rounded-xl bg-amber-500/10 border border-amber-500/30 p-3">
+                  当前处于离线模式，历史练琴统计需连接 NAS 后读取。
+                  {pendingSyncCount > 0 ? ` 当前有 ${pendingSyncCount} 条记录待联网同步。` : ''}
+                </p>
+              )}
+
+              {practiceError && !isOffline && (
+                <p className="text-xs text-rose-300 rounded-xl bg-rose-500/10 border border-rose-500/30 p-2.5">
+                  {practiceError}
+                </p>
+              )}
+
+              {!isOffline && practiceLoading && !practiceSummary ? (
+                <div className="flex items-center justify-center py-10 text-xs text-slate-400 gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  正在加载练琴统计...
+                </div>
+              ) : practiceSummary ? (
+                <>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
+                      <p className="text-[11px] text-slate-400">累计练琴时长</p>
+                      <p className="text-base font-semibold text-amber-300 mt-1 tabular-nums">
+                        {formatDurationHuman(practiceSummary.total_duration_seconds)}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
+                      <p className="text-[11px] text-slate-400">累计练习次数</p>
+                      <p className="text-base font-semibold text-slate-100 mt-1 tabular-nums">
+                        {practiceSummary.total_sessions} 次 · {practiceSummary.unique_scores_count} 首
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
+                      <p className="text-[11px] text-slate-400">近 7 天练琴</p>
+                      <p className="text-base font-semibold text-emerald-300 mt-1 tabular-nums">
+                        {formatDurationHuman(practiceSummary.last_7_days_duration_seconds)}
+                      </p>
+                      <p className="text-[10px] text-slate-500 mt-0.5">
+                        {practiceSummary.last_7_days_sessions} 次练习
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
+                      <p className="text-[11px] text-slate-400">连续练琴</p>
+                      <p className="text-base font-semibold text-sky-300 mt-1 tabular-nums">
+                        {practiceSummary.streak_days} 天
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Top Scores */}
+                  <div className="space-y-2">
+                    <h4 className="text-[11px] font-semibold text-slate-400 uppercase">
+                      常练曲目榜
+                    </h4>
+                    {practiceSummary.top_scores.length === 0 ? (
+                      <p className="text-xs text-slate-500 py-3 text-center rounded-xl bg-slate-800/30">
+                        暂无练琴记录，打开乐谱点击「开始跟弹」后会自动累计。
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {practiceSummary.top_scores.map((item) => {
+                          const targetScore = scores.find((s) => s.id === item.score_id);
+                          return (
+                            <button
+                              key={item.score_id}
+                              type="button"
+                              disabled={!targetScore}
+                              onClick={() => {
+                                if (targetScore) {
+                                  onSelectScore(targetScore);
+                                  onClose();
+                                }
+                              }}
+                              className="w-full text-left flex items-center justify-between gap-2 p-2.5 rounded-lg bg-slate-800/50 border border-slate-700/60 hover:bg-slate-800 disabled:opacity-75 disabled:cursor-default"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-medium text-slate-100 truncate">
+                                  {item.title}
+                                </p>
+                                <p className="text-[10px] text-slate-400 truncate">
+                                  {item.composer || '未知作曲家'} · {item.session_count} 次
+                                </p>
+                              </div>
+                              <span className="text-xs font-medium text-amber-300 tabular-nums shrink-0">
+                                {formatDurationHuman(item.total_duration_seconds)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Recent Sessions */}
+                  {practiceSummary.recent_sessions.length > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-[11px] font-semibold text-slate-400 uppercase">
+                        最近练琴记录
+                      </h4>
+                      <div className="space-y-1.5">
+                        {practiceSummary.recent_sessions.slice(0, 15).map((sess) => {
+                          const mode = sess.metrics?.follow_mode === 'dtw' ? 'DTW 跟弹' : '音量估算';
+                          const avgConf =
+                            typeof sess.metrics?.avg_confidence === 'number'
+                              ? sess.metrics.avg_confidence
+                              : null;
+                          const dateText = sess.started_at
+                            ? new Date(sess.started_at).toLocaleString('zh-CN', {
+                                month: '2-digit',
+                                day: '2-digit',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })
+                            : '';
+                          return (
+                            <div
+                              key={sess.id}
+                              className="p-2.5 rounded-lg bg-slate-800/40 border border-slate-700/50 flex items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs text-slate-100 truncate">{sess.score_title}</p>
+                                <p className="text-[10px] text-slate-400 flex items-center gap-1.5 mt-0.5 flex-wrap">
+                                  <span className="inline-flex items-center gap-0.5">
+                                    <Clock className="w-2.5 h-2.5" />
+                                    {dateText}
+                                  </span>
+                                  <span>{mode}</span>
+                                  {avgConf !== null && avgConf > 0 && (
+                                    <span className="text-emerald-300/90">
+                                      置信 {Math.round(avgConf * 100)}%
+                                    </span>
+                                  )}
+                                </p>
+                              </div>
+                              <span className="text-[11px] text-slate-200 tabular-nums shrink-0">
+                                {formatDurationHuman(sess.duration_seconds)}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <p className="text-[10px] text-slate-500 leading-relaxed">
+                    每次结束跟弹都会自动记录练习时长与对齐轨迹，为后续演奏打分（节奏 / 音准 / 稳定性）预留数据基础。
+                  </p>
+                </>
+              ) : null}
+            </div>
+          )}
 
           {tab === 'import' && (
             <div className="space-y-4">
@@ -2222,31 +2693,92 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                   <Users className="w-4 h-4" />
                   用户管理 ({adminUsers.length})
                 </h3>
+                {adminUserMsg && (
+                  <p
+                    className={`mb-2 text-[11px] px-2.5 py-1.5 rounded-lg border ${
+                      adminUserMsg.isError
+                        ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                        : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    }`}
+                  >
+                    {adminUserMsg.text}
+                  </p>
+                )}
                 <div className="space-y-2">
                   {adminUsers.map((u) => (
                     <div
                       key={u.id}
-                      className="flex items-center justify-between p-2.5 rounded-lg bg-slate-800/60 border border-slate-700/60"
+                      className="p-2.5 rounded-lg bg-slate-800/60 border border-slate-700/60 space-y-2"
                     >
-                      <div>
-                        <p className="text-sm text-slate-100">
-                          {u.display_name || u.username}
-                          <span className="ml-2 text-[10px] text-slate-400">{u.role}</span>
-                        </p>
-                        <p className="text-xs text-slate-500">@{u.username}</p>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-sm text-slate-100 truncate">
+                            {u.display_name || u.username}
+                            <span className="ml-2 text-[10px] text-slate-400">{u.role}</span>
+                          </p>
+                          <p className="text-xs text-slate-500 truncate">@{u.username}</p>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAdminUserMsg(null);
+                              if (adminResetUserId === u.id) {
+                                setAdminResetUserId(null);
+                                setAdminResetPassword('');
+                              } else {
+                                setAdminResetUserId(u.id);
+                                setAdminResetPassword('');
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded bg-slate-700 text-slate-200 hover:bg-slate-600"
+                          >
+                            <KeyRound className="w-3 h-3" />
+                            改密
+                          </button>
+                          {u.id !== user.id && (
+                            <button
+                              type="button"
+                              onClick={() => toggleUserActive(u)}
+                              className={`text-xs px-2 py-1 rounded ${
+                                u.is_active
+                                  ? 'bg-rose-500/20 text-rose-300'
+                                  : 'bg-emerald-500/20 text-emerald-300'
+                              }`}
+                            >
+                              {u.is_active ? '禁用' : '启用'}
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      {u.id !== user.id && (
-                        <button
-                          type="button"
-                          onClick={() => toggleUserActive(u)}
-                          className={`text-xs px-2 py-1 rounded ${
-                            u.is_active
-                              ? 'bg-rose-500/20 text-rose-300'
-                              : 'bg-emerald-500/20 text-emerald-300'
-                          }`}
-                        >
-                          {u.is_active ? '禁用' : '启用'}
-                        </button>
+                      {adminResetUserId === u.id && (
+                        <div className="flex items-center gap-1.5 pt-1 border-t border-slate-700/60">
+                          <input
+                            type="password"
+                            value={adminResetPassword}
+                            onChange={(e) => setAdminResetPassword(e.target.value)}
+                            placeholder="新密码（至少 6 位）"
+                            className="flex-1 min-w-0 px-2 py-1 text-xs rounded bg-slate-900 border border-slate-700 text-slate-100 focus:outline-none focus:border-amber-400"
+                          />
+                          <button
+                            type="button"
+                            disabled={adminResetBusy}
+                            onClick={() => void handleAdminResetPassword(u)}
+                            className="text-xs px-2.5 py-1 rounded bg-amber-500 text-slate-950 font-medium hover:bg-amber-400 disabled:opacity-50 shrink-0"
+                          >
+                            {adminResetBusy ? '保存中' : '保存'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAdminResetUserId(null);
+                              setAdminResetPassword('');
+                            }}
+                            className="text-xs px-2 py-1 rounded bg-slate-700 text-slate-300 hover:bg-slate-600 shrink-0"
+                          >
+                            取消
+                          </button>
+                        </div>
                       )}
                     </div>
                   ))}
@@ -2266,7 +2798,9 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                         !adminOmrDiag ||
                         (adminLogSource === 'omr'
                           ? adminOmrDiag.omr_service_logs.length === 0
-                          : adminOmrDiag.backend_logs.length === 0)
+                          : adminLogSource === 'audiveris'
+                            ? (adminOmrDiag.audiveris_service_logs?.length ?? 0) === 0
+                            : adminOmrDiag.backend_logs.length === 0)
                       }
                       onClick={() => void handleCopyAdminLogs()}
                       className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-slate-700/80 text-slate-200 hover:bg-slate-600 disabled:opacity-40"
@@ -2307,7 +2841,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                             : 'bg-rose-500/20 text-rose-300'
                         }`}
                       >
-                        {adminOmrDiag.health.available ? '服务在线' : '服务不可达'}
+                        Homr {adminOmrDiag.health.available ? '在线' : '不可达'}
                       </span>
                       {adminOmrDiag.health.available && (
                         <span
@@ -2336,14 +2870,54 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                       )}
                       <span
                         className={`px-1.5 py-0.5 rounded ${
-                          adminOmrDiag.health.busy
+                          adminOmrDiag.audiveris_health?.available
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : adminOmrDiag.audiveris_service_url
+                              ? 'bg-rose-500/20 text-rose-300'
+                              : 'bg-slate-700/80 text-slate-400'
+                        }`}
+                      >
+                        Audiveris{' '}
+                        {adminOmrDiag.audiveris_health?.available
+                          ? '在线'
+                          : adminOmrDiag.audiveris_service_url
+                            ? '不可达'
+                            : '未配置'}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded ${
+                          adminOmrDiag.vlm?.configured
+                            ? 'bg-violet-500/20 text-violet-300'
+                            : adminOmrDiag.vlm?.enabled
+                              ? 'bg-amber-500/20 text-amber-300'
+                              : 'bg-slate-700/80 text-slate-400'
+                        }`}
+                        title={adminOmrDiag.vlm?.api_url || ''}
+                      >
+                        VLM{' '}
+                        {adminOmrDiag.vlm?.configured
+                          ? `就绪 (${adminOmrDiag.vlm.model})`
+                          : adminOmrDiag.vlm?.enabled
+                            ? '缺少 Key/URL'
+                            : '未启用'}
+                      </span>
+                      {adminOmrDiag.omr_primary_engine && (
+                        <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300">
+                          路由: {adminOmrDiag.omr_primary_engine}
+                        </span>
+                      )}
+                      <span
+                        className={`px-1.5 py-0.5 rounded ${
+                          adminOmrDiag.health.busy || adminOmrDiag.audiveris_health?.busy
                             ? 'bg-amber-500/20 text-amber-300'
                             : 'bg-slate-700/80 text-slate-300'
                         }`}
                       >
                         {adminOmrDiag.health.busy
-                          ? `执行中: ${adminOmrDiag.health.stage || 'running'} (${adminOmrDiag.health.elapsed_sec ?? 0}s)`
-                          : '空闲'}
+                          ? `Homr 执行中: ${adminOmrDiag.health.stage || 'running'} (${adminOmrDiag.health.elapsed_sec ?? 0}s)`
+                          : adminOmrDiag.audiveris_health?.busy
+                            ? `Audiveris 执行中: ${adminOmrDiag.audiveris_health.stage || 'running'} (${adminOmrDiag.audiveris_health.elapsed_sec ?? 0}s)`
+                            : '空闲'}
                       </span>
                     </div>
 
@@ -2351,6 +2925,13 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                       <p className="text-amber-300/90 truncate" title={adminOmrDiag.health.last_detail}>
                         当前: {adminOmrDiag.health.current_task ? `[${adminOmrDiag.health.current_task}] ` : ''}
                         {adminOmrDiag.health.last_detail}
+                      </p>
+                    )}
+
+                    {adminOmrDiag.audiveris_health?.busy && adminOmrDiag.audiveris_health.last_detail && (
+                      <p className="text-amber-300/90 truncate" title={adminOmrDiag.audiveris_health.last_detail}>
+                        Audiveris: {adminOmrDiag.audiveris_health.current_task ? `[${adminOmrDiag.audiveris_health.current_task}] ` : ''}
+                        {adminOmrDiag.audiveris_health.last_detail}
                       </p>
                     )}
 
@@ -2400,6 +2981,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                     </div>
 
                     {(adminOmrDiag.health.busy ||
+                      adminOmrDiag.audiveris_health?.busy ||
                       adminJobs.some((j) => j.status === 'pending' || j.status === 'processing')) && (
                       <button
                         type="button"
@@ -2430,7 +3012,16 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                         className="text-[11px] text-rose-300 break-all selectable-text"
                         style={{ userSelect: 'text', WebkitUserSelect: 'text', WebkitTouchCallout: 'default' } as React.CSSProperties}
                       >
-                        {adminOmrDiag.omr_service_error}
+                        Homr: {adminOmrDiag.omr_service_error}
+                      </p>
+                    )}
+
+                    {adminOmrDiag.audiveris_service_error && (
+                      <p
+                        className="text-[11px] text-rose-300 break-all selectable-text"
+                        style={{ userSelect: 'text', WebkitUserSelect: 'text', WebkitTouchCallout: 'default' } as React.CSSProperties}
+                      >
+                        Audiveris: {adminOmrDiag.audiveris_service_error}
                       </p>
                     )}
 
@@ -2444,8 +3035,21 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                             : 'bg-slate-900/70 text-slate-400 hover:text-slate-200'
                         }`}
                       >
-                        OMR 容器日志 ({adminOmrDiag.omr_service_logs.length})
+                        Homr ({adminOmrDiag.omr_service_logs.length})
                       </button>
+                      {adminOmrDiag.audiveris_service_url && (
+                        <button
+                          type="button"
+                          onClick={() => setAdminLogSource('audiveris')}
+                          className={`flex-1 py-1 rounded text-[11px] ${
+                            adminLogSource === 'audiveris'
+                              ? 'bg-amber-500 text-slate-950 font-medium'
+                              : 'bg-slate-900/70 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Audiveris ({adminOmrDiag.audiveris_service_logs?.length ?? 0})
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setAdminLogSource('backend')}
@@ -2455,7 +3059,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                             : 'bg-slate-900/70 text-slate-400 hover:text-slate-200'
                         }`}
                       >
-                        后端调度日志 ({adminOmrDiag.backend_logs.length})
+                        后端调度 ({adminOmrDiag.backend_logs.length})
                       </button>
                     </div>
 
@@ -2467,7 +3071,9 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                         const lines =
                           adminLogSource === 'omr'
                             ? adminOmrDiag.omr_service_logs
-                            : adminOmrDiag.backend_logs;
+                            : adminLogSource === 'audiveris'
+                              ? adminOmrDiag.audiveris_service_logs ?? []
+                              : adminOmrDiag.backend_logs;
                         return lines.length > 0 ? lines.join('\n') : '暂无日志输出';
                       })()}
                       className="w-full h-52 resize-y overflow-y-auto p-2 rounded bg-slate-950/90 border border-slate-800 text-[10px] leading-relaxed font-mono text-slate-300 selectable-text focus:outline-none focus:border-amber-500/50"

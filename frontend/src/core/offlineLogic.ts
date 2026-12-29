@@ -205,6 +205,21 @@ export function formatBytesHuman(bytes: number): string {
   return `${gb.toFixed(2)} GB`;
 }
 
+export function formatDurationHuman(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0秒';
+  const total = Math.floor(seconds);
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) {
+    return mins > 0 ? `${hours}小时${mins}分` : `${hours}小时`;
+  }
+  if (mins > 0) {
+    return secs > 0 ? `${mins}分${secs}秒` : `${mins}分钟`;
+  }
+  return `${secs}秒`;
+}
+
 export function pruneSelectedScoreIds(
   selectedIds: number[],
   visibleScores: Pick<Score, 'id'>[]

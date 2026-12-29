@@ -89,7 +89,9 @@ from .omr_worker import (
     enqueue_omr_job,
     enqueue_omr_jobs,
     recover_unfinished_omr_jobs,
+    run_vlm_repair_for_score,
 )
+from .practice_stats import compute_practice_summary
 from .schemas import (
     AlignAnchorsUpdate,
     AlignmentPackOut,
@@ -101,6 +103,7 @@ from .schemas import (
     BatchCommitResponse,
     BatchDirectoryInfoOut,
     BatchLibraryActionRequest,
+    BatchOmrRetryRequest,
     BatchScoreActionResponse,
     BatchScoreIdsRequest,
     BatchScoreSkippedOut,
@@ -111,6 +114,7 @@ from .schemas import (
     BookCommitResponse,
     BookInboxFileOut,
     BookPieceCandidateOut,
+    ChangePasswordRequest,
     ExternalImportRequest,
     ExternalImportResponse,
     ExternalSearchItem,
@@ -118,8 +122,10 @@ from .schemas import (
     LibraryPreferenceUpdate,
     LoginRequest,
     OMRJobOut,
+    OmrEngineChoice,
     PracticeSessionCreate,
     PracticeSessionOut,
+    PracticeSummaryOut,
     RegisterRequest,
     ScoreCountsOut,
     ScoreLayoutOut,
@@ -284,6 +290,21 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
 @app.get("/api/auth/me", response_model=UserOut, tags=["auth"])
 def get_me(current_user: User = Depends(get_current_user)):
     return UserOut.model_validate(current_user)
+
+
+@app.post("/api/auth/change-password", tags=["auth"])
+def change_password(
+    payload: ChangePasswordRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if not verify_password(payload.current_password, current_user.password_hash):
+        raise HTTPException(status_code=400, detail="当前密码不正确")
+    if payload.current_password == payload.new_password:
+        raise HTTPException(status_code=400, detail="新密码不能与当前密码相同")
+    current_user.password_hash = hash_password(payload.new_password)
+    db.commit()
+    return {"ok": True, "message": "密码修改成功"}
 
 
 # ---------- Scores & Search ----------
@@ -602,7 +623,7 @@ def batch_library_action(
 
 @app.post("/api/scores/batch/omr-retry", response_model=BatchScoreActionResponse, tags=["omr"])
 def batch_retry_omr(
-    payload: BatchScoreIdsRequest,
+    payload: BatchOmrRetryRequest,
     db: Session = Depends(get_db),
     _admin: User = Depends(require_admin),
 ):
@@ -611,12 +632,15 @@ def batch_retry_omr(
     skipped: list[BatchScoreSkippedOut] = []
     created_jobs: list[OMRJob] = []
 
+    engine_choice = payload.engine
     engines = resolve_omr_engines(
         settings.omr_service_url,
         settings.audiveris_service_url,
-        settings.omr_primary_engine,
+        settings.omr_primary_engine if engine_choice == "auto" else engine_choice,
+        strict=(engine_choice != "auto"),
     )
-    engine_name = f"{engines[0][0]}-v1" if engines else "stub-v1"
+    job_engine = f"retry:{engine_choice}"
+    engine_label = {"auto": "自动对比", "homr": "Homr", "audiveris": "Audiveris"}.get(engine_choice, engine_choice)
     for sid in unique_ids:
         score = db.query(Score).filter(Score.id == sid).first()
         if not score:
@@ -624,8 +648,8 @@ def batch_retry_omr(
             continue
 
         score.omr_status = "pending"
-        score.omr_message = "已加入批量识别队列"
-        job = OMRJob(score_id=score.id, status="pending", progress=0, engine=engine_name)
+        score.omr_message = f"已加入批量识别队列（{engine_label}）" if engines else "已加入批量识别队列"
+        job = OMRJob(score_id=score.id, status="pending", progress=0, engine=job_engine)
         db.add(job)
         created_jobs.append(job)
         succeeded_ids.append(sid)
@@ -636,7 +660,7 @@ def batch_retry_omr(
             db.refresh(job)
         enqueue_omr_jobs([job.id for job in created_jobs])
 
-    msg = f"已将 {len(succeeded_ids)} 首乐谱加入串行识别队列"
+    msg = f"已将 {len(succeeded_ids)} 首乐谱加入串行识别队列（{engine_label}）"
     if skipped:
         msg += f"，跳过 {len(skipped)} 首"
     return BatchScoreActionResponse(succeeded_ids=succeeded_ids, skipped=skipped, message=msg)
@@ -919,6 +943,7 @@ def update_score_layout(
 def retry_omr(
     score_id: int,
     background_tasks: BackgroundTasks,
+    engine: OmrEngineChoice = Query(default="auto"),
     db: Session = Depends(get_db),
     _admin: User = Depends(require_admin),
 ):
@@ -926,21 +951,43 @@ def retry_omr(
     if not score:
         raise HTTPException(status_code=404, detail="乐谱不存在")
 
+    engine_label = {"auto": "自动对比", "homr": "Homr", "audiveris": "Audiveris"}.get(engine, engine)
     score.omr_status = "pending"
-    score.omr_message = "已重新加入识别队列"
-    engines = resolve_omr_engines(
-        settings.omr_service_url,
-        settings.audiveris_service_url,
-        settings.omr_primary_engine,
-    )
-    engine_name = f"{engines[0][0]}-v1" if engines else "stub-v1"
-    job = OMRJob(score_id=score.id, status="pending", progress=0, engine=engine_name)
+    score.omr_message = f"已重新加入识别队列（{engine_label}）"
+    job = OMRJob(score_id=score.id, status="pending", progress=0, engine=f"retry:{engine}")
     db.add(job)
     db.commit()
     db.refresh(job)
 
     background_tasks.add_task(enqueue_omr_job, job.id)
     return OMRJobOut.model_validate(job)
+
+
+@app.post("/api/scores/{score_id}/omr/vlm-repair", tags=["omr"])
+def vlm_repair_score(
+    score_id: int,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    score = db.query(Score).filter(Score.id == score_id).first()
+    if not score:
+        raise HTTPException(status_code=404, detail="乐谱不存在")
+    try:
+        result = run_vlm_repair_for_score(db, score)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OMREngineError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"VLM 补刀失败: {exc}") from exc
+
+    lib_entry = (
+        db.query(UserLibrary)
+        .filter(UserLibrary.user_id == admin.id, UserLibrary.score_id == score_id)
+        .first()
+    )
+    result["score"] = _serialize_score(score, lib_entry)
+    return result
 
 
 @app.post("/api/scores/{score_id}/omr/cancel", tags=["omr"])
@@ -2467,6 +2514,35 @@ def list_my_sessions(
     return [PracticeSessionOut.model_validate(r) for r in rows]
 
 
+@app.get("/api/sessions/summary", response_model=PracticeSummaryOut, tags=["sessions"])
+def get_my_sessions_summary(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    rows = (
+        db.query(PracticeSession, Score.title, Score.composer)
+        .outerjoin(Score, Score.id == PracticeSession.score_id)
+        .filter(PracticeSession.user_id == current_user.id)
+        .order_by(PracticeSession.started_at.desc())
+        .limit(500)
+        .all()
+    )
+    payload_rows = [
+        {
+            "id": sess.id,
+            "score_id": sess.score_id,
+            "score_title": title or f"乐谱 #{sess.score_id}",
+            "composer": composer or "",
+            "started_at": sess.started_at,
+            "ended_at": sess.ended_at,
+            "duration_seconds": sess.duration_seconds,
+            "metrics_json": sess.metrics_json,
+        }
+        for sess, title, composer in rows
+    ]
+    return PracticeSummaryOut.model_validate(compute_practice_summary(payload_rows))
+
+
 # ---------- Admin Management ----------
 
 @app.get("/api/admin/users", response_model=list[UserOut], tags=["admin"])
@@ -2532,6 +2608,15 @@ def admin_get_omr_diagnostics(
         except OMREngineError as exc:
             omr_error = str(exc)
 
+    audiveris_logs: list[str] = []
+    audiveris_error = ""
+    if audiveris_url:
+        try:
+            aud_payload = fetch_omr_service_logs(audiveris_url, tail=tail)
+            audiveris_logs = list(aud_payload.get("logs") or [])
+        except OMREngineError as exc:
+            audiveris_error = str(exc)
+
     return {
         "omr_service_url": service_url,
         "audiveris_service_url": audiveris_url,
@@ -2553,6 +2638,8 @@ def admin_get_omr_diagnostics(
         "backend_logs": get_backend_omr_logs(tail=tail),
         "omr_service_logs": omr_logs,
         "omr_service_error": omr_error,
+        "audiveris_service_logs": audiveris_logs,
+        "audiveris_service_error": audiveris_error,
     }
 
 

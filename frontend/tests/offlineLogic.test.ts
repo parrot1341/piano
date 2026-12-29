@@ -8,6 +8,7 @@ import {
   extractScoreIdFromCacheUrl,
   filterCachedScores,
   formatBytesHuman,
+  formatDurationHuman,
   invertVisibleScoreSelection,
   mergeScoreSnapshot,
   pruneSelectedScoreIds,
@@ -234,6 +235,16 @@ test('countCachedScoresByScope respects auth state and search query', () => {
     mine: 0,
     public: 1,
   });
+});
+
+test('formatDurationHuman formats seconds, minutes, and hours cleanly', () => {
+  assert.equal(formatDurationHuman(0), '0秒');
+  assert.equal(formatDurationHuman(-5), '0秒');
+  assert.equal(formatDurationHuman(45), '45秒');
+  assert.equal(formatDurationHuman(120), '2分钟');
+  assert.equal(formatDurationHuman(192), '3分12秒');
+  assert.equal(formatDurationHuman(3600), '1小时');
+  assert.equal(formatDurationHuman(5100), '1小时25分');
 });
 
 

@@ -252,6 +252,72 @@ class TestPracticeStats(unittest.TestCase):
         ]
         self.assertEqual(compute_practice_summary(rows_old, now_utc=now)["streak_days"], 0)
 
+    def test_duolingo_stats_local_tz_xp_goal_and_achievements(self):
+        from datetime import datetime, timezone
+        from backend.app.practice_stats import compute_practice_summary, compute_session_xp
+
+        # 2026-12-28T23:30:00Z is 2026-12-29 07:30 +08:00 (counts as "today" in Beijing time!)
+        now_utc = datetime(2026, 12, 29, 2, 0, tzinfo=timezone.utc)  # 2026-12-29 10:00 +08:00
+        rows = [
+            {
+                "id": 1,
+                "score_id": 1,
+                "score_title": "Elise",
+                "composer": "Beethoven",
+                "started_at": "2026-12-28T23:30:00Z",  # 2026-12-29 07:30 +08:00 -> today
+                "duration_seconds": 960,  # 16 min -> meets 15 min goal
+                "metrics_json": '{"follow_mode":"dtw","avg_confidence":0.82}',
+            },
+            {
+                "id": 2,
+                "score_id": 2,
+                "score_title": "BWV 846",
+                "composer": "Bach",
+                "started_at": "2026-12-27T18:00:00Z",  # 2026-12-28 02:00 +08:00 -> yesterday
+                "duration_seconds": 300,
+                "metrics_json": '{"follow_mode":"energy_fallback","avg_confidence":0.4}',
+            },
+        ]
+        summary = compute_practice_summary(
+            rows,
+            now_utc=now_utc,
+            tz_offset_minutes=480,
+            daily_goal_minutes=15,
+        )
+        self.assertTrue(summary["practiced_today"])
+        self.assertEqual(summary["streak_days"], 2)
+        self.assertEqual(summary["streak_status"], "active_today")
+        self.assertEqual(summary["longest_streak_days"], 2)
+        self.assertEqual(summary["total_practice_days"], 2)
+        self.assertTrue(summary["today_goal_met"])
+        self.assertEqual(summary["today_goal_pct"], 100)
+        self.assertEqual(len(summary["last_7_days"]), 7)
+        self.assertEqual(len(summary["heatmap_28d"]), 28)
+        self.assertTrue(summary["last_7_days"][-1]["is_today"])
+        self.assertTrue(summary["last_7_days"][-1]["goal_met"])
+
+        # XP math check:
+        # session 1: round(960/15)=64 + 10 (dtw>=0.75) = 74; today bonus: 10 + 15 = 25 -> today_xp=99
+        # session 2: round(300/15)=20; yesterday bonus: 10 -> 30
+        self.assertEqual(compute_session_xp(960, {"follow_mode": "dtw", "avg_confidence": 0.82}), 74)
+        self.assertEqual(compute_session_xp(300, {"follow_mode": "energy_fallback"}), 20)
+        self.assertEqual(summary["xp"]["today_xp"], 99)
+        self.assertEqual(summary["xp"]["total_xp"], 129)
+        self.assertEqual(summary["xp"]["level"], 1)
+        self.assertEqual(summary["xp"]["next_level_xp"], 150)
+
+        ach_map = {a["key"]: a for a in summary["achievements"]}
+        self.assertTrue(ach_map["first_note"]["unlocked"])
+        self.assertTrue(ach_map["goal_today"]["unlocked"])
+        self.assertFalse(ach_map["streak_7"]["unlocked"])
+        self.assertEqual(ach_map["precision_master"]["current"], 1)
+
+        # In UTC, 2026-12-28T23:30:00Z is Dec 28 (yesterday) and 2026-12-27T18:00:00Z is Dec 27 -> streak 2, at_risk!
+        summary_utc = compute_practice_summary(rows, now_utc=now_utc, tz_offset_minutes=0)
+        self.assertFalse(summary_utc["practiced_today"])
+        self.assertEqual(summary_utc["streak_status"], "at_risk")
+        self.assertEqual(summary_utc["streak_days"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

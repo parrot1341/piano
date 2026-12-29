@@ -552,7 +552,7 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
       {/* L1 Edge Vertical Progress Rail with 68% Pre-Turn and 92% Auto-Turn ticks */}
       {showOverlay && (
         <div
-          className="pointer-events-none absolute right-3 top-16 bottom-20 w-2 z-20 flex flex-col items-center"
+          className="pointer-events-none absolute right-3 top-16 bottom-28 w-2 z-20 flex flex-col items-center"
           aria-hidden="true"
         >
           <div className="relative w-1.5 h-full rounded-full bg-slate-700/60 overflow-visible shadow-inner">
@@ -595,7 +595,7 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
       )}
 
       {turnMode === 'spread' ? (
-        <div className="flex items-center justify-center gap-3 h-full w-full px-16 py-4">
+        <div className="flex items-center justify-center gap-3 h-full w-full px-16 pt-4 pb-24 sm:pb-28">
           <div className="relative flex-1 h-full flex items-center justify-end">
             <PdfPageCanvas
               pdf={pdf}
@@ -628,7 +628,7 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
           )}
         </div>
       ) : turnMode === 'half' ? (
-        <div className="flex flex-col items-center justify-center h-full w-full px-10 py-3 gap-0">
+        <div className="flex flex-col items-center justify-center h-full w-full px-10 pt-3 pb-24 sm:pb-28 gap-0">
           <div
             style={{ flexGrow: Math.max(0.15, topSplit), flexBasis: 0 }}
             className={`relative w-full min-h-0 flex items-end justify-center overflow-hidden rounded-t-lg transition-shadow ${
@@ -679,7 +679,7 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
           </div>
         </div>
       ) : (
-        <div className="relative flex items-center justify-center h-full w-full px-10 py-4">
+        <div className="relative flex items-center justify-center h-full w-full px-10 pt-4 pb-24 sm:pb-28">
           <PdfPageCanvas
             pdf={pdf}
             pageNumber={currentPage}

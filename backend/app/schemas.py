@@ -418,7 +418,50 @@ class PracticeRecentSessionOut(BaseModel):
     started_at: str = ""
     ended_at: str | None = None
     duration_seconds: int = 0
+    xp: int = 0
     metrics: dict = Field(default_factory=dict)
+
+
+class PracticeDayBucketOut(BaseModel):
+    date: str
+    weekday_label: str
+    duration_seconds: int = 0
+    sessions: int = 0
+    xp: int = 0
+    active: bool = False
+    goal_met: bool = False
+    is_today: bool = False
+
+
+class PracticeHeatmapDayOut(BaseModel):
+    date: str
+    weekday_label: str
+    duration_seconds: int = 0
+    sessions: int = 0
+    level: int = 0
+    is_today: bool = False
+
+
+class PracticeXpOut(BaseModel):
+    total_xp: int = 0
+    today_xp: int = 0
+    last_7_days_xp: int = 0
+    level: int = 1
+    level_title: str = "启蒙琴童"
+    current_level_xp: int = 0
+    next_level_xp: int | None = None
+    progress_pct: int = 0
+
+
+class PracticeAchievementOut(BaseModel):
+    key: str
+    title: str
+    description: str
+    icon: str
+    unlocked: bool = False
+    current: int = 0
+    target: int = 1
+    progress_pct: int = 0
 
 
 class PracticeSummaryOut(BaseModel):
@@ -428,6 +471,20 @@ class PracticeSummaryOut(BaseModel):
     last_7_days_duration_seconds: int = 0
     last_7_days_sessions: int = 0
     streak_days: int = 0
+    practiced_today: bool = False
+    streak_status: Literal["active_today", "at_risk", "broken"] = "broken"
+    longest_streak_days: int = 0
+    total_practice_days: int = 0
+    daily_goal_minutes: int = 15
+    daily_goal_seconds: int = 900
+    today_duration_seconds: int = 0
+    today_sessions: int = 0
+    today_goal_pct: int = 0
+    today_goal_met: bool = False
+    xp: PracticeXpOut = Field(default_factory=PracticeXpOut)
+    last_7_days: list[PracticeDayBucketOut] = Field(default_factory=list)
+    heatmap_28d: list[PracticeHeatmapDayOut] = Field(default_factory=list)
+    achievements: list[PracticeAchievementOut] = Field(default_factory=list)
     top_scores: list[PracticeTopScoreOut] = Field(default_factory=list)
     recent_sessions: list[PracticeRecentSessionOut] = Field(default_factory=list)
 

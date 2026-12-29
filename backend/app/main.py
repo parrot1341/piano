@@ -2516,6 +2516,8 @@ def list_my_sessions(
 
 @app.get("/api/sessions/summary", response_model=PracticeSummaryOut, tags=["sessions"])
 def get_my_sessions_summary(
+    tz_offset_minutes: int = Query(default=480, ge=-720, le=840),
+    daily_goal_minutes: int = Query(default=15, ge=5, le=180),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -2540,7 +2542,13 @@ def get_my_sessions_summary(
         }
         for sess, title, composer in rows
     ]
-    return PracticeSummaryOut.model_validate(compute_practice_summary(payload_rows))
+    return PracticeSummaryOut.model_validate(
+        compute_practice_summary(
+            payload_rows,
+            tz_offset_minutes=tz_offset_minutes,
+            daily_goal_minutes=daily_goal_minutes,
+        )
+    )
 
 
 # ---------- Admin Management ----------

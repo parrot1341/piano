@@ -32,12 +32,10 @@ import {
   KeyRound,
   Sparkles,
   BarChart3,
-  Clock,
 } from 'lucide-react';
 import { api } from '../api/client';
 import {
   formatBytesHuman,
-  formatDurationHuman,
   invertVisibleScoreSelection,
   pruneSelectedScoreIds,
   toggleSelectedScoreId,
@@ -61,6 +59,7 @@ import {
 } from '../core/types';
 import { removeScoreFromOfflineCache } from '../platform/offlineCache';
 import { deleteCachedScore } from '../platform/offlineStore';
+import { PracticeStatsPanel } from './PracticeStatsPanel';
 
 interface LibraryDrawerProps {
   open: boolean;
@@ -221,6 +220,14 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const [practiceSummary, setPracticeSummary] = useState<PracticeSummary | null>(null);
   const [practiceLoading, setPracticeLoading] = useState(false);
   const [practiceError, setPracticeError] = useState<string | null>(null);
+  const [dailyGoalMinutes, setDailyGoalMinutes] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('piano_daily_goal_min_v1'));
+      return [10, 15, 30, 60].includes(saved) ? saved : 15;
+    } catch {
+      return 15;
+    }
+  });
 
   const handleCopyAdminLogs = async () => {
     const lines =
@@ -353,16 +360,28 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
     }
   };
 
-  const loadPracticeSummary = async () => {
+  const loadPracticeSummary = async (goalMin = dailyGoalMinutes) => {
     setPracticeLoading(true);
     setPracticeError(null);
     try {
-      const data = await api.getPracticeSummary();
+      const data = await api.getPracticeSummary({ dailyGoalMinutes: goalMin });
       setPracticeSummary(data);
     } catch (err) {
       setPracticeError(err instanceof Error ? err.message : '读取练琴统计失败');
     } finally {
       setPracticeLoading(false);
+    }
+  };
+
+  const handleChangeDailyGoal = (minutes: number) => {
+    setDailyGoalMinutes(minutes);
+    try {
+      localStorage.setItem('piano_daily_goal_min_v1', String(minutes));
+    } catch {
+      // ignore storage errors
+    }
+    if (!isOffline && user) {
+      void loadPracticeSummary(minutes);
     }
   };
 
@@ -376,9 +395,9 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
 
   useEffect(() => {
     if (open && tab === 'practice' && user && !isOffline) {
-      void loadPracticeSummary();
+      void loadPracticeSummary(dailyGoalMinutes);
     }
-  }, [open, tab, user, isOffline]);
+  }, [open, tab, user, isOffline, dailyGoalMinutes]);
 
   useEffect(() => {
     if (!user && (tab === 'practice' || tab === 'admin')) {
@@ -1779,178 +1798,19 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
           })()}
 
           {tab === 'practice' && user && (
-            <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-300 uppercase">
-                  <BarChart3 className="w-4 h-4 text-amber-400" />
-                  练琴记录与统计
-                </h3>
-                <button
-                  type="button"
-                  disabled={isOffline || practiceLoading}
-                  onClick={() => void loadPracticeSummary()}
-                  className="inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 disabled:opacity-40"
-                >
-                  {practiceLoading ? (
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                  ) : (
-                    <RefreshCw className="w-3 h-3" />
-                  )}
-                  刷新
-                </button>
-              </div>
-
-              {isOffline && (
-                <p className="text-xs text-amber-200/90 leading-relaxed rounded-xl bg-amber-500/10 border border-amber-500/30 p-3">
-                  当前处于离线模式，历史练琴统计需连接 NAS 后读取。
-                  {pendingSyncCount > 0 ? ` 当前有 ${pendingSyncCount} 条记录待联网同步。` : ''}
-                </p>
-              )}
-
-              {practiceError && !isOffline && (
-                <p className="text-xs text-rose-300 rounded-xl bg-rose-500/10 border border-rose-500/30 p-2.5">
-                  {practiceError}
-                </p>
-              )}
-
-              {!isOffline && practiceLoading && !practiceSummary ? (
-                <div className="flex items-center justify-center py-10 text-xs text-slate-400 gap-2">
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  正在加载练琴统计...
-                </div>
-              ) : practiceSummary ? (
-                <>
-                  <div className="grid grid-cols-2 gap-2">
-                    <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
-                      <p className="text-[11px] text-slate-400">累计练琴时长</p>
-                      <p className="text-base font-semibold text-amber-300 mt-1 tabular-nums">
-                        {formatDurationHuman(practiceSummary.total_duration_seconds)}
-                      </p>
-                    </div>
-                    <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
-                      <p className="text-[11px] text-slate-400">累计练习次数</p>
-                      <p className="text-base font-semibold text-slate-100 mt-1 tabular-nums">
-                        {practiceSummary.total_sessions} 次 · {practiceSummary.unique_scores_count} 首
-                      </p>
-                    </div>
-                    <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
-                      <p className="text-[11px] text-slate-400">近 7 天练琴</p>
-                      <p className="text-base font-semibold text-emerald-300 mt-1 tabular-nums">
-                        {formatDurationHuman(practiceSummary.last_7_days_duration_seconds)}
-                      </p>
-                      <p className="text-[10px] text-slate-500 mt-0.5">
-                        {practiceSummary.last_7_days_sessions} 次练习
-                      </p>
-                    </div>
-                    <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
-                      <p className="text-[11px] text-slate-400">连续练琴</p>
-                      <p className="text-base font-semibold text-sky-300 mt-1 tabular-nums">
-                        {practiceSummary.streak_days} 天
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Top Scores */}
-                  <div className="space-y-2">
-                    <h4 className="text-[11px] font-semibold text-slate-400 uppercase">
-                      常练曲目榜
-                    </h4>
-                    {practiceSummary.top_scores.length === 0 ? (
-                      <p className="text-xs text-slate-500 py-3 text-center rounded-xl bg-slate-800/30">
-                        暂无练琴记录，打开乐谱点击「开始跟弹」后会自动累计。
-                      </p>
-                    ) : (
-                      <div className="space-y-1.5">
-                        {practiceSummary.top_scores.map((item) => {
-                          const targetScore = scores.find((s) => s.id === item.score_id);
-                          return (
-                            <button
-                              key={item.score_id}
-                              type="button"
-                              disabled={!targetScore}
-                              onClick={() => {
-                                if (targetScore) {
-                                  onSelectScore(targetScore);
-                                  onClose();
-                                }
-                              }}
-                              className="w-full text-left flex items-center justify-between gap-2 p-2.5 rounded-lg bg-slate-800/50 border border-slate-700/60 hover:bg-slate-800 disabled:opacity-75 disabled:cursor-default"
-                            >
-                              <div className="min-w-0">
-                                <p className="text-xs font-medium text-slate-100 truncate">
-                                  {item.title}
-                                </p>
-                                <p className="text-[10px] text-slate-400 truncate">
-                                  {item.composer || '未知作曲家'} · {item.session_count} 次
-                                </p>
-                              </div>
-                              <span className="text-xs font-medium text-amber-300 tabular-nums shrink-0">
-                                {formatDurationHuman(item.total_duration_seconds)}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Recent Sessions */}
-                  {practiceSummary.recent_sessions.length > 0 && (
-                    <div className="space-y-2">
-                      <h4 className="text-[11px] font-semibold text-slate-400 uppercase">
-                        最近练琴记录
-                      </h4>
-                      <div className="space-y-1.5">
-                        {practiceSummary.recent_sessions.slice(0, 15).map((sess) => {
-                          const mode = sess.metrics?.follow_mode === 'dtw' ? 'DTW 跟弹' : '音量估算';
-                          const avgConf =
-                            typeof sess.metrics?.avg_confidence === 'number'
-                              ? sess.metrics.avg_confidence
-                              : null;
-                          const dateText = sess.started_at
-                            ? new Date(sess.started_at).toLocaleString('zh-CN', {
-                                month: '2-digit',
-                                day: '2-digit',
-                                hour: '2-digit',
-                                minute: '2-digit',
-                              })
-                            : '';
-                          return (
-                            <div
-                              key={sess.id}
-                              className="p-2.5 rounded-lg bg-slate-800/40 border border-slate-700/50 flex items-center justify-between gap-2"
-                            >
-                              <div className="min-w-0">
-                                <p className="text-xs text-slate-100 truncate">{sess.score_title}</p>
-                                <p className="text-[10px] text-slate-400 flex items-center gap-1.5 mt-0.5 flex-wrap">
-                                  <span className="inline-flex items-center gap-0.5">
-                                    <Clock className="w-2.5 h-2.5" />
-                                    {dateText}
-                                  </span>
-                                  <span>{mode}</span>
-                                  {avgConf !== null && avgConf > 0 && (
-                                    <span className="text-emerald-300/90">
-                                      置信 {Math.round(avgConf * 100)}%
-                                    </span>
-                                  )}
-                                </p>
-                              </div>
-                              <span className="text-[11px] text-slate-200 tabular-nums shrink-0">
-                                {formatDurationHuman(sess.duration_seconds)}
-                              </span>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  <p className="text-[10px] text-slate-500 leading-relaxed">
-                    每次结束跟弹都会自动记录练习时长与对齐轨迹，为后续演奏打分（节奏 / 音准 / 稳定性）预留数据基础。
-                  </p>
-                </>
-              ) : null}
-            </div>
+            <PracticeStatsPanel
+              summary={practiceSummary}
+              loading={practiceLoading}
+              error={practiceError}
+              isOffline={isOffline}
+              pendingSyncCount={pendingSyncCount}
+              dailyGoalMinutes={dailyGoalMinutes}
+              scores={scores}
+              onChangeDailyGoal={handleChangeDailyGoal}
+              onRefresh={() => void loadPracticeSummary(dailyGoalMinutes)}
+              onSelectScore={onSelectScore}
+              onClose={onClose}
+            />
           )}
 
           {tab === 'import' && (

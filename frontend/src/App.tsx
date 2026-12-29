@@ -1161,21 +1161,21 @@ export default function App() {
         />
       </main>
 
-      {/* Bottom floating practice control bar */}
+      {/* Bottom floating practice control bar (~2x enlarged for piano-stand touch use) */}
       <footer className="fixed inset-x-0 bottom-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] z-20 flex justify-center pointer-events-none">
-        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-2xl bg-slate-900/90 backdrop-blur border border-slate-700/80 shadow-2xl max-w-full">
-          <div className="flex items-center gap-0.5 shrink-0">
+        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2 sm:gap-3 px-3.5 sm:px-5 py-2.5 sm:py-3.5 rounded-3xl bg-slate-900/92 backdrop-blur border border-slate-700/80 shadow-2xl max-w-full">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={() => goToPage(currentPage - (turnMode === 'spread' ? 2 : 1))}
               disabled={!activeScore || currentPage <= 1}
-              className="p-2 rounded-xl text-slate-200 hover:bg-slate-800 disabled:opacity-30 shrink-0"
+              className="p-3 sm:p-3.5 rounded-2xl text-slate-200 hover:bg-slate-800 disabled:opacity-30 shrink-0"
               title="上一页"
             >
-              <ChevronLeft className="w-5 h-5" />
+              <ChevronLeft className="w-7 h-7 sm:w-8 sm:h-8" />
             </button>
 
-            <span className="text-xs font-medium text-slate-300 min-w-[48px] text-center whitespace-nowrap shrink-0">
+            <span className="text-base sm:text-xl font-semibold text-slate-200 min-w-[68px] sm:min-w-[84px] text-center whitespace-nowrap tabular-nums shrink-0">
               {activeScore ? `${currentPage} / ${totalPages}` : '- / -'}
             </span>
 
@@ -1183,46 +1183,46 @@ export default function App() {
               type="button"
               onClick={() => goToPage(currentPage + (turnMode === 'spread' ? 2 : 1))}
               disabled={!activeScore || currentPage >= totalPages}
-              className="p-2 rounded-xl text-slate-200 hover:bg-slate-800 disabled:opacity-30 shrink-0"
+              className="p-3 sm:p-3.5 rounded-2xl text-slate-200 hover:bg-slate-800 disabled:opacity-30 shrink-0"
               title="下一页"
             >
-              <ChevronRight className="w-5 h-5" />
+              <ChevronRight className="w-7 h-7 sm:w-8 sm:h-8" />
             </button>
           </div>
 
-          <div className="hidden sm:block w-px h-6 bg-slate-700 mx-0.5 shrink-0" />
+          <div className="hidden sm:block w-px h-10 bg-slate-700 mx-1 shrink-0" />
 
           {/* Turn mode selector */}
-          <div className="flex items-center bg-slate-800 rounded-xl p-0.5 shrink-0">
+          <div className="flex items-center bg-slate-800 rounded-2xl p-1 sm:p-1.5 gap-1 shrink-0">
             <button
               type="button"
               onClick={() => changeTurnMode('single')}
               title="单页"
-              className={`p-1.5 rounded-lg ${
+              className={`p-2.5 sm:p-3 rounded-xl ${
                 turnMode === 'single' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              <Square className="w-4 h-4" />
+              <Square className="w-6 h-6 sm:w-7 sm:h-7" />
             </button>
             <button
               type="button"
               onClick={() => changeTurnMode('half')}
               title="半页预翻（推荐，按行隙智能切分）"
-              className={`p-1.5 rounded-lg ${
+              className={`p-2.5 sm:p-3 rounded-xl ${
                 turnMode === 'half' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              <PanelTop className="w-4 h-4" />
+              <PanelTop className="w-6 h-6 sm:w-7 sm:h-7" />
             </button>
             <button
               type="button"
               onClick={() => changeTurnMode('spread')}
               title="横屏双页"
-              className={`p-1.5 rounded-lg ${
+              className={`p-2.5 sm:p-3 rounded-xl ${
                 turnMode === 'spread' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              <Columns2 className="w-4 h-4" />
+              <Columns2 className="w-6 h-6 sm:w-7 sm:h-7" />
             </button>
           </div>
 
@@ -1231,7 +1231,7 @@ export default function App() {
             type="button"
             onClick={cycleOverlayMode}
             title="切换谱面光标模式（仅五线谱 / 双谱联动 / 关闭）"
-            className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+            className={`flex items-center gap-1.5 sm:gap-2 px-3.5 sm:px-4 py-2.5 sm:py-3 rounded-2xl text-sm sm:text-base font-medium whitespace-nowrap shrink-0 transition-colors ${
               overlayMode === 'dual'
                 ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                 : overlayMode === 'staff'
@@ -1239,7 +1239,7 @@ export default function App() {
                 : 'bg-slate-800 text-slate-400 hover:text-slate-200'
             }`}
           >
-            <ScanLine className="w-3.5 h-3.5" />
+            <ScanLine className="w-5 h-5 sm:w-6 sm:h-6" />
             <span>
               {overlayMode === 'dual'
                 ? '光标:双谱'
@@ -1254,7 +1254,7 @@ export default function App() {
             type="button"
             onClick={cycleSensitivity}
             title="切换麦克风灵敏度（标准 / 高灵 / 抗噪）"
-            className="px-2.5 py-1.5 rounded-xl bg-slate-800 text-[11px] font-medium text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
+            className="px-3.5 sm:px-4 py-2.5 sm:py-3 rounded-2xl bg-slate-800 text-sm sm:text-base font-medium text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
           >
             麦:{SENSITIVITY_LABELS[sensitivity]}
           </button>
@@ -1265,33 +1265,33 @@ export default function App() {
               type="button"
               onClick={() => setCalibratorOpen(true)}
               title="页码与行级小节锚点校准"
-              className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 text-[11px] font-medium text-amber-300 hover:bg-slate-700 whitespace-nowrap shrink-0"
+              className="flex items-center gap-1.5 sm:gap-2 px-3.5 sm:px-4 py-2.5 sm:py-3 rounded-2xl bg-slate-800 text-sm sm:text-base font-medium text-amber-300 hover:bg-slate-700 whitespace-nowrap shrink-0"
             >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <SlidersHorizontal className="w-5 h-5 sm:w-6 sm:h-6" />
               <span className="hidden md:inline">页码校准</span>
             </button>
           )}
 
-          <div className="hidden sm:block w-px h-6 bg-slate-700 mx-0.5 shrink-0" />
+          <div className="hidden sm:block w-px h-10 bg-slate-700 mx-1 shrink-0" />
 
           {/* Live acoustic piano score-following toggle */}
           <button
             type="button"
             onClick={toggleFollowing}
-            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap transition-colors shrink-0 ${
+            className={`flex items-center gap-2 sm:gap-2.5 px-5 sm:px-6 py-2.5 sm:py-3.5 rounded-2xl text-base sm:text-lg font-semibold whitespace-nowrap transition-colors shrink-0 ${
               isFollowing
                 ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
                 : 'bg-slate-800 text-slate-100 hover:bg-slate-700'
             }`}
           >
-            {isFollowing ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+            {isFollowing ? <Mic className="w-6 h-6 sm:w-7 sm:h-7" /> : <MicOff className="w-6 h-6 sm:w-7 sm:h-7" />}
             <span>{isFollowing ? '跟弹中' : '开始跟弹'}</span>
           </button>
 
           {isFollowing && (
-            <div className="flex items-center gap-2 pl-1 pr-1 shrink-0">
+            <div className="flex items-center gap-2.5 pl-1 pr-1 shrink-0">
               <div
-                className="w-12 h-2 bg-slate-800 rounded-full overflow-hidden"
+                className="w-20 sm:w-24 h-3.5 bg-slate-800 rounded-full overflow-hidden"
                 title={`实时输入 RMS: ${rawRms.toFixed(4)}`}
               >
                 <div
@@ -1300,12 +1300,12 @@ export default function App() {
                 />
               </div>
               <span
-                className="text-[10px] text-slate-400 font-mono whitespace-nowrap hidden sm:inline"
+                className="text-xs sm:text-sm text-slate-400 font-mono whitespace-nowrap hidden sm:inline"
                 title={`引擎: ${audioEngine} · 增益: ${computeMicGain(sensitivity).toFixed(1)}x`}
               >
                 {audioEngine === 'worklet' ? 'W' : 'A'} {rawRms.toFixed(3)}
               </span>
-              <span className="text-[11px] text-slate-300 min-w-[30px] text-right whitespace-nowrap">
+              <span className="text-sm sm:text-base font-semibold text-slate-200 min-w-[44px] text-right tabular-nums whitespace-nowrap">
                 {Math.round(pageProgress * 100)}%
               </span>
             </div>

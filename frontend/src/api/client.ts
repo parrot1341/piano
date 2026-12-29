@@ -399,8 +399,20 @@ export const api = {
       { timeoutMs: 6000 }
     ),
 
-  getPracticeSummary: () =>
-    request<PracticeSummary>('/api/sessions/summary', { cache: 'no-store' }, { timeoutMs: 10000 }),
+  getPracticeSummary: (params?: { tzOffsetMinutes?: number; dailyGoalMinutes?: number }) => {
+    const tzOffsetMinutes =
+      params?.tzOffsetMinutes ?? -new Date().getTimezoneOffset();
+    const dailyGoalMinutes = params?.dailyGoalMinutes ?? 15;
+    const qs = new URLSearchParams({
+      tz_offset_minutes: String(tzOffsetMinutes),
+      daily_goal_minutes: String(dailyGoalMinutes),
+    });
+    return request<PracticeSummary>(
+      `/api/sessions/summary?${qs.toString()}`,
+      { cache: 'no-store' },
+      { timeoutMs: 10000 }
+    );
+  },
 
   adminListUsers: () => request<User[]>('/api/admin/users'),
 

@@ -412,7 +412,50 @@ export interface PracticeRecentSession {
   started_at: string;
   ended_at?: string | null;
   duration_seconds: number;
+  xp?: number;
   metrics: Record<string, unknown>;
+}
+
+export interface PracticeDayBucket {
+  date: string;
+  weekday_label: string;
+  duration_seconds: number;
+  sessions: number;
+  xp: number;
+  active: boolean;
+  goal_met: boolean;
+  is_today: boolean;
+}
+
+export interface PracticeHeatmapDay {
+  date: string;
+  weekday_label: string;
+  duration_seconds: number;
+  sessions: number;
+  level: number;
+  is_today: boolean;
+}
+
+export interface PracticeXpInfo {
+  total_xp: number;
+  today_xp: number;
+  last_7_days_xp: number;
+  level: number;
+  level_title: string;
+  current_level_xp: number;
+  next_level_xp: number | null;
+  progress_pct: number;
+}
+
+export interface PracticeAchievement {
+  key: string;
+  title: string;
+  description: string;
+  icon: string;
+  unlocked: boolean;
+  current: number;
+  target: number;
+  progress_pct: number;
 }
 
 export interface PracticeSummary {
@@ -422,6 +465,20 @@ export interface PracticeSummary {
   last_7_days_duration_seconds: number;
   last_7_days_sessions: number;
   streak_days: number;
+  practiced_today: boolean;
+  streak_status: 'active_today' | 'at_risk' | 'broken';
+  longest_streak_days: number;
+  total_practice_days: number;
+  daily_goal_minutes: number;
+  daily_goal_seconds: number;
+  today_duration_seconds: number;
+  today_sessions: number;
+  today_goal_pct: number;
+  today_goal_met: boolean;
+  xp: PracticeXpInfo;
+  last_7_days: PracticeDayBucket[];
+  heatmap_28d: PracticeHeatmapDay[];
+  achievements: PracticeAchievement[];
   top_scores: PracticeTopScore[];
   recent_sessions: PracticeRecentSession[];
 }

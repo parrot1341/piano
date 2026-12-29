@@ -366,6 +366,97 @@ def merge_musicxml_pages(xml_chunks: list[bytes]) -> bytes:
     return ET.tostring(base_root, encoding="utf-8", xml_declaration=True)
 
 
+def assess_musicxml_quality(xml_bytes: bytes | str) -> dict[str, Any]:
+    """Assess single-page or full MusicXML for single-staff collapse and empty measures."""
+    text = xml_bytes.decode("utf-8", errors="replace") if isinstance(xml_bytes, bytes) else str(xml_bytes)
+    try:
+        root = ET.fromstring(text)
+    except Exception:
+        return {
+            "measures": 0,
+            "notes": 0,
+            "empty_measures": 0,
+            "systems_with_two_staves": 0,
+            "systems_with_one_staff": 0,
+            "degraded": True,
+        }
+
+    measures = root.findall(".//part/measure")
+    total_measures = len(measures)
+    total_notes = 0
+    empty_measures = 0
+    system_staves: list[set[str]] = []
+    cur_staves: set[str] | None = None
+
+    for idx, m in enumerate(measures):
+        has_new_system = idx == 0 or any(
+            p.attrib.get("new-system") == "yes" for p in m.findall("print")
+        )
+        if has_new_system:
+            if cur_staves is not None:
+                system_staves.append(cur_staves)
+            cur_staves = set()
+        assert cur_staves is not None
+
+        m_notes = 0
+        for note in m.findall("note"):
+            staff_el = note.find("staff")
+            staff_id = (staff_el.text or "1").strip() if staff_el is not None else "1"
+            cur_staves.add(staff_id)
+            if note.find("rest") is None and note.find("pitch") is not None:
+                m_notes += 1
+        total_notes += m_notes
+        if m_notes == 0:
+            empty_measures += 1
+
+    if cur_staves is not None:
+        system_staves.append(cur_staves)
+
+    sys_two = sum(1 for st in system_staves if len(st) >= 2)
+    sys_one = sum(1 for st in system_staves if len(st) == 1)
+    degraded = (sys_two >= 1 and sys_one >= 1) or (
+        total_measures >= 2
+        and (total_notes < total_measures * 2 or empty_measures >= max(2, total_measures // 2))
+    )
+    return {
+        "measures": total_measures,
+        "notes": total_notes,
+        "empty_measures": empty_measures,
+        "systems_with_two_staves": sys_two,
+        "systems_with_one_staff": sys_one,
+        "degraded": degraded,
+    }
+
+
+def resolve_omr_engines(
+    homr_url: str | None,
+    audiveris_url: str | None,
+    primary_engine: str = "auto",
+) -> list[tuple[str, str]]:
+    """Return ordered (engine_label, url) pairs for configured OMR services."""
+    h_url = (homr_url or "").strip().rstrip("/")
+    a_url = (audiveris_url or "").strip().rstrip("/")
+    mode = (primary_engine or "auto").strip().lower()
+
+    ordered: list[tuple[str, str]] = []
+    if mode == "audiveris":
+        if a_url:
+            ordered.append(("audiveris", a_url))
+        if h_url:
+            ordered.append(("homr", h_url))
+    else:
+        if h_url:
+            ordered.append(("homr", h_url))
+        if a_url:
+            ordered.append(("audiveris", a_url))
+    return ordered
+
+
+def musicxml_quality_score(xml_bytes: bytes | str) -> tuple[int, int, int]:
+    q = assess_musicxml_quality(xml_bytes)
+    return (int(q["systems_with_two_staves"]), int(q["notes"]), -int(q["empty_measures"]))
+
+
 def _read_omr_response(req: urllib.request.Request, timeout_sec: int) -> tuple[bytes, str]:
     record_omr_log(f"-> {req.get_method()} {req.full_url} (timeout={timeout_sec}s)")
     t0 = time.monotonic()

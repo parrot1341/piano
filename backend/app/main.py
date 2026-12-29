@@ -79,8 +79,10 @@ from .omr_engine import (
     fetch_omr_service_logs,
     get_backend_omr_logs,
     has_pdftoppm,
+    resolve_omr_engines,
     trigger_omr_models_sync,
 )
+from .vlm_repair import is_vlm_configured
 from .omr_worker import (
     cancel_all_omr_jobs,
     cancel_score_omr_jobs,
@@ -540,13 +542,11 @@ def _delete_score_assets_and_row(score: Score, db: Session) -> None:
 def delete_score(
     score_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    _admin: User = Depends(require_admin),
 ):
     score = db.query(Score).filter(Score.id == score_id).first()
     if not score:
         raise HTTPException(status_code=404, detail="乐谱不存在")
-    if not _can_edit_score(score, current_user):
-        raise HTTPException(status_code=403, detail="无权删除该乐谱")
 
     _delete_score_assets_and_row(score, db)
     db.commit()
@@ -604,21 +604,23 @@ def batch_library_action(
 def batch_retry_omr(
     payload: BatchScoreIdsRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    _admin: User = Depends(require_admin),
 ):
     unique_ids = list(dict.fromkeys(payload.score_ids))
     succeeded_ids: list[int] = []
     skipped: list[BatchScoreSkippedOut] = []
     created_jobs: list[OMRJob] = []
 
-    engine_name = "homr-v1" if (settings.omr_service_url or "").strip() else "stub-v1"
+    engines = resolve_omr_engines(
+        settings.omr_service_url,
+        settings.audiveris_service_url,
+        settings.omr_primary_engine,
+    )
+    engine_name = f"{engines[0][0]}-v1" if engines else "stub-v1"
     for sid in unique_ids:
         score = db.query(Score).filter(Score.id == sid).first()
         if not score:
             skipped.append(BatchScoreSkippedOut(score_id=sid, reason="乐谱不存在"))
-            continue
-        if not _can_edit_score(score, current_user):
-            skipped.append(BatchScoreSkippedOut(score_id=sid, reason="无权重试识别"))
             continue
 
         score.omr_status = "pending"
@@ -644,7 +646,7 @@ def batch_retry_omr(
 def batch_delete_scores(
     payload: BatchScoreIdsRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    _admin: User = Depends(require_admin),
 ):
     unique_ids = list(dict.fromkeys(payload.score_ids))
     succeeded_ids: list[int] = []
@@ -654,9 +656,6 @@ def batch_delete_scores(
         score = db.query(Score).filter(Score.id == sid).first()
         if not score:
             skipped.append(BatchScoreSkippedOut(score_id=sid, reason="乐谱不存在"))
-            continue
-        if not _can_edit_score(score, current_user):
-            skipped.append(BatchScoreSkippedOut(score_id=sid, reason="无权删除该乐谱"))
             continue
 
         try:
@@ -756,13 +755,11 @@ async def upload_score_align_track(
     score_id: int,
     align_file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     score = db.query(Score).filter(Score.id == score_id).first()
     if not score:
         raise HTTPException(status_code=404, detail="乐谱不存在")
-    if not _can_edit_score(score, current_user):
-        raise HTTPException(status_code=403, detail="无权更新该乐谱对齐轨")
 
     if not align_file.filename:
         raise HTTPException(status_code=400, detail="请选择对齐轨文件")
@@ -819,13 +816,11 @@ def update_score_align_anchors(
     score_id: int,
     payload: AlignAnchorsUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    _admin: User = Depends(require_admin),
 ):
     score = db.query(Score).filter(Score.id == score_id).first()
     if not score:
         raise HTTPException(status_code=404, detail="乐谱不存在")
-    if not _can_edit_score(score, current_user):
-        raise HTTPException(status_code=403, detail="无权校准该乐谱页码锚点")
 
     pack = _load_or_build_align_pack(score, db)
     target_pages = max(1, score.page_count or 1)
@@ -880,13 +875,11 @@ def update_score_layout(
     score_id: int,
     payload: ScoreLayoutUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    _admin: User = Depends(require_admin),
 ):
     score = db.query(Score).filter(Score.id == score_id).first()
     if not score:
         raise HTTPException(status_code=404, detail="乐谱不存在")
-    if not _can_edit_score(score, current_user):
-        raise HTTPException(status_code=403, detail="无权保存该乐谱布局")
 
     for page_item in payload.pages:
         for sys_box in page_item.systems:
@@ -927,17 +920,20 @@ def retry_omr(
     score_id: int,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    _admin: User = Depends(require_admin),
 ):
     score = db.query(Score).filter(Score.id == score_id).first()
     if not score:
         raise HTTPException(status_code=404, detail="乐谱不存在")
-    if not _can_edit_score(score, current_user):
-        raise HTTPException(status_code=403, detail="无权重试识别")
 
     score.omr_status = "pending"
     score.omr_message = "已重新加入识别队列"
-    engine_name = "homr-v1" if (settings.omr_service_url or "").strip() else "stub-v1"
+    engines = resolve_omr_engines(
+        settings.omr_service_url,
+        settings.audiveris_service_url,
+        settings.omr_primary_engine,
+    )
+    engine_name = f"{engines[0][0]}-v1" if engines else "stub-v1"
     job = OMRJob(score_id=score.id, status="pending", progress=0, engine=engine_name)
     db.add(job)
     db.commit()
@@ -951,23 +947,20 @@ def retry_omr(
 def cancel_score_omr(
     score_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    _admin: User = Depends(require_admin),
 ):
     score = db.query(Score).filter(Score.id == score_id).first()
     if not score:
         raise HTTPException(status_code=404, detail="乐谱不存在")
-    if not _can_edit_score(score, current_user):
-        raise HTTPException(status_code=403, detail="无权停止该乐谱识别")
     return cancel_score_omr_jobs(db, score_id)
 
 
 @app.post("/api/omr/cancel-all", tags=["omr"])
 def cancel_all_omr(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    _admin: User = Depends(require_admin),
 ):
-    owner_id = None if current_user.role == "admin" else current_user.id
-    return cancel_all_omr_jobs(db, owner_id=owner_id)
+    return cancel_all_omr_jobs(db, owner_id=None)
 
 
 @app.get("/api/scores/{score_id}/omr/jobs", response_model=list[OMRJobOut], tags=["omr"])
@@ -2527,7 +2520,9 @@ def admin_get_omr_diagnostics(
     _admin: User = Depends(require_admin),
 ):
     service_url = (settings.omr_service_url or "").strip()
+    audiveris_url = (settings.audiveris_service_url or "").strip()
     health = check_omr_service_health(service_url)
+    audiveris_health = check_omr_service_health(audiveris_url) if audiveris_url else None
     omr_logs: list[str] = []
     omr_error = ""
     if service_url:
@@ -2539,9 +2534,22 @@ def admin_get_omr_diagnostics(
 
     return {
         "omr_service_url": service_url,
+        "audiveris_service_url": audiveris_url,
+        "omr_primary_engine": settings.omr_primary_engine,
         "omr_timeout_sec": settings.omr_timeout_sec,
         "pdftoppm_available": has_pdftoppm(),
         "health": health,
+        "audiveris_health": audiveris_health,
+        "vlm": {
+            "enabled": bool(settings.vlm_enabled),
+            "configured": is_vlm_configured(
+                settings.vlm_enabled,
+                settings.vlm_api_url,
+                settings.vlm_api_key,
+            ),
+            "model": settings.vlm_model,
+            "api_url": (settings.vlm_api_url or "").strip(),
+        },
         "backend_logs": get_backend_omr_logs(tail=tail),
         "omr_service_logs": omr_logs,
         "omr_service_error": omr_error,

@@ -119,6 +119,11 @@ piano/
 - **后端批量接口、串行 OMR 队列与重启自动续跑**：新增 `POST /api/scores/batch/library`、`POST /api/scores/batch/omr-retry` 与 `POST /api/scores/batch/delete`，均做 ID 保序去重与权限校验并返回跳过明细（`skipped`）；单曲与批量 OMR 重试统一经 `SerialJobQueue` 单线程 FIFO 串行调度（防飞牛 CPU/RAM 打满与 SQLite 写锁冲突），单任务异常不会中断后台 worker。后端启动时自动扫描并续跑未完成的 `pending`/`processing` 任务；支持通过 `POST /api/scores/{id}/omr/cancel` 与 `POST /api/omr/cancel-all` 手动停止单曲或全部识别并立即终止运行中的 Homr 子进程。
 - **自动状态刷新与资源清理**：只要当前列表中存在 `pending` / `processing` 状态的曲目，曲库抽屉自动每 **4s** 轮询刷新直到完成；删除（单删或批删）同步清理 `/data/omr_work/score_{id}` 等临时目录，若删及正在演奏的曲目则自动停止跟弹并重置状态。
 
+### 11. 双引擎 OMR（Homr + Audiveris）、可选 VLM 补刀与权限收紧
+- **Audiveris 第二 OMR 引擎**（`audiveris-service/` + `docker-compose.yml` `profiles: ["audiveris"]`）：与 `omr-service` 保持完全一致的 HTTP 契约（`/health`、`/logs`、`/cancel`、`/recognize`、`/render-and-recognize-page`）。当同时配置 `PIANO_OMR_SERVICE_URL` 与 `PIANO_AUDIVERIS_SERVICE_URL` 时，`omr_worker.py` 自动按 `PIANO_OMR_PRIMARY_ENGINE`（`auto` / `homr` / `audiveris`）路由并在主引擎失败、空页或谱表退化时触发备用引擎对比择优（复用 `assess_musicxml_quality`）；点击停止识别时向所有已配置引擎广播 `/cancel`。
+- **可选外部 VLM 退化行 JSON 补刀**（`backend/app/vlm_repair.py`）：纯标准库实现，默认关闭（不影响无 API Key 的纯内网部署）。开启 `PIANO_VLM_ENABLED=true` 并配置 OpenAI 兼容视觉接口后，仅在对齐特征包仍存在空小节时将对应原图发送给 VLM，要求返回**轻量结构化 JSON**（调号 + 小节 + 拍点音高），校验后**仅局部修补**退化小节帧而不覆盖正常识别的段落；API 异常时自动跳过不阻塞主流程。
+- **权限收紧（RBAC）**：除 `admin` 外，普通用户仅保留**浏览/演奏/跟弹、本地离线缓存（缓存/清缓存）、加入/移出我的曲库**及个人练琴记录能力；**识别（重试/批量重试/停止/停止全部）、对齐（上传对齐轨/页码与行级校准/布局保存）以及删除（单删/批删）**均已收紧为 `admin` 专属（后端 `require_admin` 强制校验 + 前端隐藏对应按钮）。
+
 ---
 
 ## 核心 API 一览（契约见 `/docs` 与 `/openapi.json`）

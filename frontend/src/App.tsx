@@ -209,7 +209,7 @@ export default function App() {
   isOfflineRef.current = isOffline;
 
   const canEditActiveScore = Boolean(
-    user && activeScore && (user.role === 'admin' || activeScore.uploaded_by === user.id)
+    user && activeScore && user.role === 'admin'
   );
   canEditRef.current = canEditActiveScore;
 
@@ -1240,8 +1240,8 @@ export default function App() {
             麦:{SENSITIVITY_LABELS[sensitivity]}
           </button>
 
-          {/* Page-measure & system anchor calibration button */}
-          {alignPack && (
+          {/* Page-measure & system anchor calibration button (admin only) */}
+          {alignPack && canEditActiveScore && (
             <button
               type="button"
               onClick={() => setCalibratorOpen(true)}

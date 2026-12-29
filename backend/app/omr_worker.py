@@ -25,16 +25,25 @@ from .omr_engine import (
     OMREngineError,
     OMRNotFoundError,
     SerialJobQueue,
+    assess_musicxml_quality,
     call_omr_recognize_images,
     call_omr_recognize_pdf,
     call_omr_recognize_pdf_page,
     cancel_omr_service_task,
     has_pdftoppm,
     merge_musicxml_pages,
+    musicxml_quality_score,
     record_omr_log,
     render_pdf_to_pngs,
+    resolve_omr_engines,
 )
 from .omr_preprocess import preprocess_teaching_score_image
+from .vlm_repair import (
+    detect_empty_measures_in_pack,
+    is_vlm_configured,
+    patch_alignment_pack_measures,
+    request_vlm_measure_repair,
+)
 
 
 class _JobCancelled(Exception):
@@ -123,25 +132,34 @@ def run_omr_pipeline(job_id: int) -> None:
             )
             return
 
-        # 2. If no alignment track is bound, run Phase 3 OMR when service URL is configured
-        service_url = (settings.omr_service_url or "").strip()
-        if service_url:
+        # 2. If no alignment track is bound, run Phase 3 OMR when at least one engine URL is configured
+        engines = resolve_omr_engines(
+            settings.omr_service_url,
+            settings.audiveris_service_url,
+            settings.omr_primary_engine,
+        )
+        if engines:
             pdf_path = settings.pdf_dir / score.pdf_filename
             if not pdf_path.exists():
                 raise FileNotFoundError(f"PDF 文件缺失: {score.pdf_filename}")
 
+            primary_label, service_url = engines[0]
+            secondary_pair = engines[1] if len(engines) > 1 else None
             max_pages = max(1, min(20, score.page_count or 1))
+            engine_desc = " -> ".join(lbl for lbl, _ in engines)
             record_omr_log(
                 f"Job #{job.id} 启动 OMR: score #{score.id}《{score.title}》, "
                 f"pages={score.page_count or 1} (处理前 {max_pages} 页), "
-                f"url={service_url}, timeout={settings.omr_timeout_sec}s"
+                f"engines=[{engine_desc}], timeout={settings.omr_timeout_sec}s"
             )
 
             work_dir = settings.omr_work_dir / f"score_{score.id}"
             raw_dir = work_dir / "raw"
             clean_dir = work_dir / "clean"
             clean_paths: list[Path] = []
+            raw_pngs_map: dict[int, Path] = {}
             stats_list: list[dict] = []
+            engines_used: list[str] = []
 
             if has_pdftoppm():
                 _ensure_not_cancelled(db, job_id)
@@ -153,6 +171,7 @@ def run_omr_pipeline(job_id: int) -> None:
                 )
                 for idx, raw_png in enumerate(raw_pngs, start=1):
                     _ensure_not_cancelled(db, job_id)
+                    raw_pngs_map[idx] = raw_png
                     out_png = clean_dir / f"page-{idx:03d}.png"
                     st = preprocess_teaching_score_image(raw_png, out_png)
                     clean_paths.append(out_png)
@@ -160,28 +179,67 @@ def run_omr_pipeline(job_id: int) -> None:
 
                 _ensure_not_cancelled(db, job_id)
                 job.progress = 55
-                score.omr_message = f"已完成 {len(clean_paths)} 页去色/裁谱预处理，正在识别音符..."
+                score.omr_message = f"已完成 {len(clean_paths)} 页去色/裁谱预处理，正在调用 {primary_label} 识别音符..."
                 db.commit()
 
-                musicxml_bytes, engine_name = call_omr_recognize_images(
-                    service_url,
-                    clean_paths,
-                    timeout_sec=settings.omr_timeout_sec,
-                )
+                musicxml_bytes: bytes | None = None
+                engine_name = f"{primary_label}-v1"
+                primary_err: Exception | None = None
+                try:
+                    musicxml_bytes, engine_name = call_omr_recognize_images(
+                        service_url,
+                        clean_paths,
+                        timeout_sec=settings.omr_timeout_sec,
+                    )
+                    engines_used.append(engine_name)
+                except Exception as exc:
+                    primary_err = exc
+                    record_omr_log(
+                        f"Job #{job.id} 主引擎 {primary_label} 失败: {exc}",
+                        level="warning",
+                    )
+
+                _ensure_not_cancelled(db, job_id)
+                if secondary_pair and (
+                    musicxml_bytes is None or assess_musicxml_quality(musicxml_bytes)["degraded"]
+                ):
+                    sec_label, sec_url = secondary_pair
+                    record_omr_log(
+                        f"Job #{job.id} 触发备用引擎 {sec_label} 对比/兜底...",
+                        level="warning",
+                    )
+                    try:
+                        sec_xml, sec_engine = call_omr_recognize_images(
+                            sec_url,
+                            clean_paths,
+                            timeout_sec=settings.omr_timeout_sec,
+                        )
+                        if musicxml_bytes is None or musicxml_quality_score(sec_xml) > musicxml_quality_score(musicxml_bytes):
+                            musicxml_bytes = sec_xml
+                            engine_name = sec_engine
+                            engines_used.append(sec_engine)
+                    except Exception as exc:
+                        record_omr_log(f"Job #{job.id} 备用引擎 {sec_label} 也失败: {exc}", level="warning")
+
+                if musicxml_bytes is None:
+                    raise primary_err or OMREngineError("所有 OMR 引擎均未返回有效 MusicXML")
                 _ensure_not_cancelled(db, job_id)
             else:
                 page_xmls: list[bytes] = []
                 empty_details: list[str] = []
-                engine_name = "homr-v1"
+                engine_name = f"{primary_label}-v1"
                 fell_back_to_whole_pdf = False
                 for page_num in range(1, max_pages + 1):
                     _ensure_not_cancelled(db, job_id)
                     job.progress = 20 + int((page_num - 1) * 70 / max_pages)
-                    score.omr_message = f"正在识别第 {page_num}/{max_pages} 页（Homr）..."
+                    score.omr_message = f"正在识别第 {page_num}/{max_pages} 页（{primary_label}）..."
                     db.commit()
                     t_page = time.monotonic()
+                    xml_bytes: bytes | None = None
+                    used_eng = f"{primary_label}-v1"
+                    primary_page_err: Exception | None = None
                     try:
-                        xml_bytes, engine_name = call_omr_recognize_pdf_page(
+                        xml_bytes, used_eng = call_omr_recognize_pdf_page(
                             service_url,
                             pdf_path,
                             page_num,
@@ -202,15 +260,57 @@ def run_omr_pipeline(job_id: int) -> None:
                                 pdf_path,
                                 timeout_sec=settings.omr_timeout_sec,
                             )
+                            engines_used.append(engine_name)
                             fell_back_to_whole_pdf = True
                             break
                         raise
+                    except Exception as exc:
+                        primary_page_err = exc
+                        record_omr_log(
+                            f"Job #{job.id} 第 {page_num} 页主引擎 {primary_label} 异常: {exc}",
+                            level="warning",
+                        )
+
+                    _ensure_not_cancelled(db, job_id)
+                    # Dual-engine per-page fallback/quality comparison
+                    need_secondary = secondary_pair is not None and (
+                        xml_bytes is None or assess_musicxml_quality(xml_bytes)["degraded"]
+                    )
+                    if need_secondary and secondary_pair is not None:
+                        sec_label, sec_url = secondary_pair
+                        score.omr_message = f"第 {page_num}/{max_pages} 页退化/失败，正在用 {sec_label} 对比补全..."
+                        db.commit()
+                        try:
+                            sec_xml, sec_eng = call_omr_recognize_pdf_page(
+                                sec_url,
+                                pdf_path,
+                                page_num,
+                                timeout_sec=settings.omr_timeout_sec,
+                                empty_details=empty_details,
+                            )
+                            if sec_xml is not None:
+                                if xml_bytes is None or musicxml_quality_score(sec_xml) > musicxml_quality_score(xml_bytes):
+                                    record_omr_log(
+                                        f"Job #{job.id} 第 {page_num} 页采用 {sec_eng} 结果（优于 {primary_label}）"
+                                    )
+                                    xml_bytes = sec_xml
+                                    used_eng = sec_eng
+                        except Exception as sec_exc:
+                            record_omr_log(
+                                f"Job #{job.id} 第 {page_num} 页备用引擎 {sec_label} 异常: {sec_exc}",
+                                level="warning",
+                            )
+                    elif primary_page_err is not None:
+                        raise primary_page_err
+
                     _ensure_not_cancelled(db, job_id)
                     dt_page = time.monotonic() - t_page
                     if xml_bytes is not None:
                         page_xmls.append(xml_bytes)
+                        if used_eng not in engines_used:
+                            engines_used.append(used_eng)
                         record_omr_log(
-                            f"Job #{job.id} 第 {page_num}/{max_pages} 页完成 ({len(xml_bytes)} B, {dt_page:.1f}s)"
+                            f"Job #{job.id} 第 {page_num}/{max_pages} 页完成 ({used_eng}, {len(xml_bytes)} B, {dt_page:.1f}s)"
                         )
                     else:
                         record_omr_log(
@@ -227,8 +327,9 @@ def run_omr_pipeline(job_id: int) -> None:
                         )
                         raise OMREngineError(f"所有页面均未检测到有效五线谱，无法生成 MusicXML（{hint}）")
                     musicxml_bytes = merge_musicxml_pages(page_xmls)
+                    engine_name = "+".join(engines_used) if engines_used else f"{primary_label}-v1"
                     record_omr_log(
-                        f"Job #{job.id} 已合并 {len(page_xmls)} 页 MusicXML ({len(musicxml_bytes)} B)"
+                        f"Job #{job.id} 已合并 {len(page_xmls)} 页 MusicXML ({engine_name}, {len(musicxml_bytes)} B)"
                     )
 
             _ensure_not_cancelled(db, job_id)
@@ -242,6 +343,54 @@ def run_omr_pipeline(job_id: int) -> None:
                 score_id=score.id,
                 page_count=max(1, score.page_count or 1),
             )
+
+            # Optional VLM JSON patcher for remaining empty/degraded measures
+            vlm_patched = 0
+            if is_vlm_configured(
+                settings.vlm_enabled,
+                settings.vlm_api_url,
+                settings.vlm_api_key,
+            ):
+                empty_measures = detect_empty_measures_in_pack(pack, min_empty=1)
+                if empty_measures:
+                    record_omr_log(
+                        f"Job #{job.id} 检测到空小节 {empty_measures[:12]}，尝试调用外部 VLM API ({settings.vlm_model}) 轻量 JSON 补刀..."
+                    )
+                    try:
+                        # Group empty measures by page anchor
+                        anchors = pack.get("page_anchors") or []
+                        for anchor in anchors:
+                            p_num = int(anchor.get("page", 1))
+                            m_start = int(anchor.get("start_measure", 1))
+                            m_end = int(anchor.get("end_measure", m_start))
+                            page_targets = [m for m in empty_measures if m_start <= m <= m_end]
+                            if not page_targets:
+                                continue
+                            img_path = raw_pngs_map.get(p_num)
+                            if img_path is None and has_pdftoppm():
+                                tmp_pngs = render_pdf_to_pngs(pdf_path, raw_dir / f"vlm_p{p_num}", dpi=180, max_pages=p_num)
+                                if tmp_pngs:
+                                    img_path = tmp_pngs[-1]
+                            if img_path is None or not img_path.exists():
+                                continue
+                            events = request_vlm_measure_repair(
+                                image_path=img_path,
+                                target_measures=page_targets,
+                                api_url=settings.vlm_api_url or "",
+                                api_key=settings.vlm_api_key or "",
+                                model=settings.vlm_model,
+                                timeout_sec=settings.vlm_timeout_sec,
+                                http_proxy=settings.http_proxy,
+                                https_proxy=settings.https_proxy,
+                            )
+                            patched_now = patch_alignment_pack_measures(pack, events)
+                            vlm_patched += patched_now
+                        if vlm_patched > 0:
+                            engine_name = f"{engine_name}+vlm"
+                            record_omr_log(f"Job #{job.id} VLM JSON 补刀完成: 修复 {vlm_patched} 个空小节")
+                    except Exception as vlm_exc:
+                        record_omr_log(f"Job #{job.id} VLM 补刀跳过（不影响主识别结果）: {vlm_exc}", level="warning")
+
             _ensure_not_cancelled(db, job_id)
             pack_path = settings.align_dir / f"score_{score.id}.align.json"
             pack_path.write_text(json.dumps(pack, ensure_ascii=False), encoding="utf-8")
@@ -251,10 +400,11 @@ def run_omr_pipeline(job_id: int) -> None:
             job.progress = 100
             job.status = "ready"
             score.omr_status = "ready"
-            score.omr_message = f"OMR 自动识别完成（{engine_name}，共 {pack['total_measures']} 小节）"
+            vlm_note = f"，VLM 补全 {vlm_patched} 小节" if vlm_patched > 0 else ""
+            score.omr_message = f"OMR 自动识别完成（{engine_name}，共 {pack['total_measures']} 小节{vlm_note}）"
             db.commit()
             record_omr_log(
-                f"Job #{job.id} 成功: {engine_name}, {pack['total_measures']} 小节, "
+                f"Job #{job.id} 成功: {engine_name}, {pack['total_measures']} 小节{vlm_note}, "
                 f"总耗时 {time.monotonic() - job_started:.1f}s"
             )
             return
@@ -265,7 +415,7 @@ def run_omr_pipeline(job_id: int) -> None:
         job.progress = 100
         job.status = "ready"
         score.omr_status = "manual_only"
-        score.omr_message = "PDF 已入库（绑定 .mid/.musicxml 对齐轨即可精准跟弹；或启动 --profile omr 并配置 PIANO_OMR_SERVICE_URL 启用自动 OMR）"
+        score.omr_message = "PDF 已入库（绑定 .mid/.musicxml 对齐轨即可精准跟弹；或启动 --profile omr / --profile audiveris 并配置对应服务 URL 启用自动 OMR）"
         db.commit()
     except _JobCancelled:
         db.rollback()
@@ -395,9 +545,15 @@ def cancel_score_omr_jobs(db, score_id: int) -> dict:
 
     q_res = _omr_queue.cancel_jobs(job_ids)
     stopped_active = False
-    if (had_processing or q_res.get("hit_active")) and (settings.omr_service_url or "").strip():
-        c_res = cancel_omr_service_task(settings.omr_service_url)
-        stopped_active = bool(c_res.get("killed_active_process"))
+    if had_processing or q_res.get("hit_active"):
+        for _lbl, eng_url in resolve_omr_engines(
+            settings.omr_service_url,
+            settings.audiveris_service_url,
+            settings.omr_primary_engine,
+        ):
+            c_res = cancel_omr_service_task(eng_url)
+            if c_res.get("killed_active_process"):
+                stopped_active = True
 
     cancelled_score_ids = [score_id] if (jobs or score_updated) else []
     count = len(jobs)
@@ -407,7 +563,7 @@ def cancel_score_omr_jobs(db, score_id: int) -> dict:
         else f"乐谱 #{score_id} 当前没有进行中或排队中的识别任务"
     )
     if stopped_active:
-        msg += "，已立即终止后台 Homr 进程"
+        msg += "，已立即终止后台 OMR 进程"
     record_omr_log(msg, level="warning")
     return {
         "ok": True,
@@ -459,17 +615,24 @@ def cancel_all_omr_jobs(db, owner_id: int | None = None) -> dict:
         q_res = _omr_queue.cancel_jobs(job_ids)
 
     stopped_active = False
+    configured_engines = resolve_omr_engines(
+        settings.omr_service_url,
+        settings.audiveris_service_url,
+        settings.omr_primary_engine,
+    )
     should_kill_remote = (
         (owner_id is None or had_processing or bool(q_res.get("hit_active")))
-        and bool((settings.omr_service_url or "").strip())
+        and bool(configured_engines)
     )
     if should_kill_remote:
-        c_res = cancel_omr_service_task(settings.omr_service_url)
-        stopped_active = bool(c_res.get("killed_active_process"))
+        for _lbl, eng_url in configured_engines:
+            c_res = cancel_omr_service_task(eng_url)
+            if c_res.get("killed_active_process"):
+                stopped_active = True
 
     msg = f"已停止全部 {len(jobs)} 个识别任务（涉及 {len(score_ids)} 首乐谱）"
     if stopped_active:
-        msg += "，已立即终止后台 Homr 进程"
+        msg += "，已立即终止后台 OMR 进程"
     record_omr_log(msg, level="warning")
     return {
         "ok": True,

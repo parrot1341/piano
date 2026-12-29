@@ -642,9 +642,8 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const visibleSelectedIds = pruneSelectedScoreIds(selectedIds, scores);
   const visibleSelectedSet = new Set(visibleSelectedIds);
   const selectedScores = scores.filter((s) => visibleSelectedSet.has(s.id));
-  const manageableSelectedScores = selectedScores.filter(
-    (s) => Boolean(user && (user.role === 'admin' || s.uploaded_by === user.id))
-  );
+  const isAdmin = user?.role === 'admin';
+  const manageableSelectedScores = isAdmin ? selectedScores : [];
   const cachedSelectedScores = selectedScores.filter((s) =>
     Boolean(cachedScoresMap[s.id]?.pdfCached)
   );
@@ -1201,46 +1200,50 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                         )}
                       </div>
 
-                      {/* Batch Serial OMR Retry */}
-                      <button
-                        type="button"
-                        disabled={
-                          !user || isOffline || manageableSelectedScores.length === 0 || batchActionBusy !== null
-                        }
-                        onClick={() => void handleBatchRetryOmr()}
-                        className="inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-sky-500/15 border border-sky-500/35 text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
-                      >
-                        {batchActionBusy === 'omr_retry' ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <RefreshCw className="w-3 h-3" />
-                        )}
-                        重新识别
-                        {manageableSelectedScores.length > 0 ? ` (${manageableSelectedScores.length})` : ''}
-                      </button>
+                      {/* Batch Serial OMR Retry (admin only) */}
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          disabled={
+                            !user || isOffline || manageableSelectedScores.length === 0 || batchActionBusy !== null
+                          }
+                          onClick={() => void handleBatchRetryOmr()}
+                          className="inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-sky-500/15 border border-sky-500/35 text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
+                        >
+                          {batchActionBusy === 'omr_retry' ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <RefreshCw className="w-3 h-3" />
+                          )}
+                          重新识别
+                          {manageableSelectedScores.length > 0 ? ` (${manageableSelectedScores.length})` : ''}
+                        </button>
+                      )}
 
-                      {/* Batch Delete */}
-                      <button
-                        type="button"
-                        disabled={
-                          !user || isOffline || manageableSelectedScores.length === 0 || batchActionBusy !== null
-                        }
-                        onClick={() => void handleBatchDelete()}
-                        className="inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 hover:bg-rose-500/25 disabled:opacity-40"
-                      >
-                        {batchActionBusy === 'delete' ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <Trash2 className="w-3 h-3" />
-                        )}
-                        批量删除
-                        {manageableSelectedScores.length > 0 ? ` (${manageableSelectedScores.length})` : ''}
-                      </button>
+                      {/* Batch Delete (admin only) */}
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          disabled={
+                            !user || isOffline || manageableSelectedScores.length === 0 || batchActionBusy !== null
+                          }
+                          onClick={() => void handleBatchDelete()}
+                          className="inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 hover:bg-rose-500/25 disabled:opacity-40"
+                        >
+                          {batchActionBusy === 'delete' ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3 h-3" />
+                          )}
+                          批量删除
+                          {manageableSelectedScores.length > 0 ? ` (${manageableSelectedScores.length})` : ''}
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
 
-                {user && !isOffline && scores.some((s) => s.omr_status === 'pending' || s.omr_status === 'processing') && (
+                {isAdmin && !isOffline && scores.some((s) => s.omr_status === 'pending' || s.omr_status === 'processing') && (
                   <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-200">
                     <span>
                       正在识别/排队{' '}
@@ -1278,7 +1281,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                     scores.map((score) => {
                       const isActive = score.id === activeScoreId;
                       const isSelected = visibleSelectedSet.has(score.id);
-                      const canManage = user && (user.role === 'admin' || score.uploaded_by === user.id);
+                      const canManage = isAdmin;
                       const isAlignBusy = alignBusyId === score.id;
                       const cacheInfo = cachedScoresMap[score.id];
                       const pdfCached = Boolean(cacheInfo?.pdfCached);

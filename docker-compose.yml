@@ -12,11 +12,18 @@ services:
       PIANO_DATA_DIR: /data
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
-      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,omr,backend,frontend}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,omr,audiveris,backend,frontend}
       PIANO_HTTP_PROXY: ${PIANO_HTTP_PROXY:-}
       PIANO_HTTPS_PROXY: ${PIANO_HTTPS_PROXY:-}
       PIANO_OMR_SERVICE_URL: ${PIANO_OMR_SERVICE_URL:-}
       PIANO_OMR_TIMEOUT_SEC: ${PIANO_OMR_TIMEOUT_SEC:-600}
+      PIANO_AUDIVERIS_SERVICE_URL: ${PIANO_AUDIVERIS_SERVICE_URL:-}
+      PIANO_OMR_PRIMARY_ENGINE: ${PIANO_OMR_PRIMARY_ENGINE:-auto}
+      PIANO_VLM_ENABLED: ${PIANO_VLM_ENABLED:-false}
+      PIANO_VLM_API_URL: ${PIANO_VLM_API_URL:-}
+      PIANO_VLM_API_KEY: ${PIANO_VLM_API_KEY:-}
+      PIANO_VLM_MODEL: ${PIANO_VLM_MODEL:-gpt-4o-mini}
+      PIANO_VLM_TIMEOUT_SEC: ${PIANO_VLM_TIMEOUT_SEC:-60}
     volumes:
       # 飞牛 fnOS 建议挂载到共享存储目录，便于备份乐谱与数据库
       - ./data:/data
@@ -62,9 +69,27 @@ services:
     environment:
       HTTP_PROXY: ${HTTP_PROXY:-${PIANO_HTTP_PROXY:-}}
       HTTPS_PROXY: ${HTTPS_PROXY:-${PIANO_HTTPS_PROXY:-}}
-      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,omr,backend,frontend}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,omr,audiveris,backend,frontend}
       OMR_MODELS_DIR: /models
     volumes:
       - ./data/homr_models:/models
     expose:
       - "8090"
+
+  # 可选第二 OMR 引擎：Audiveris（docker compose --profile audiveris up -d --build）
+  audiveris:
+    profiles: ["audiveris"]
+    build:
+      context: ./audiveris-service
+      dockerfile: Dockerfile
+    container_name: piano-audiveris
+    restart: unless-stopped
+    environment:
+      HTTP_PROXY: ${HTTP_PROXY:-${PIANO_HTTP_PROXY:-}}
+      HTTPS_PROXY: ${HTTPS_PROXY:-${PIANO_HTTPS_PROXY:-}}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,omr,audiveris,backend,frontend}
+      AUDIVERIS_DATA_DIR: /models/audiveris
+    volumes:
+      - ./data/audiveris_data:/models/audiveris
+    expose:
+      - "8091"

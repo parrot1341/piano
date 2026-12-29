@@ -29,6 +29,17 @@ class Settings(BaseSettings):
     # Optional external OMR microservice (e.g. http://omr:8090 with --profile omr)
     omr_service_url: str | None = None
     omr_timeout_sec: int = 600
+    # Optional second OMR engine: Audiveris (e.g. http://audiveris:8091 with --profile audiveris)
+    audiveris_service_url: str | None = None
+    # Dual-engine routing mode: "auto" (primary then fallback/compare), "homr", or "audiveris"
+    omr_primary_engine: str = "auto"
+
+    # Optional OpenAI-compatible multimodal VLM fallback for degraded rows/measures
+    vlm_enabled: bool = False
+    vlm_api_url: str | None = None
+    vlm_api_key: str | None = None
+    vlm_model: str = "gpt-4o-mini"
+    vlm_timeout_sec: int = 60
 
     model_config = SettingsConfigDict(env_prefix="PIANO_", env_file=".env", extra="ignore")
 

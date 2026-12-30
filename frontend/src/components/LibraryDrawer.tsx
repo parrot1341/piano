@@ -401,11 +401,11 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   }, [open, tab, user, isOffline, dailyGoalMinutes]);
 
   useEffect(() => {
-    if (!user && (tab === 'practice' || tab === 'admin')) {
+    if (!user && (tab === 'practice' || tab === 'import' || tab === 'admin')) {
       setTab('library');
       setPwFormOpen(false);
       setPwMsg(null);
-    } else if (user && user.role !== 'admin' && tab === 'admin') {
+    } else if (user && user.role !== 'admin' && (tab === 'admin' || tab === 'import')) {
       setTab('library');
     }
   }, [user, tab]);
@@ -429,10 +429,10 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   }, [adminHasActiveOmr]);
 
   useEffect(() => {
-    if (open && tab === 'import' && importMode === 'book' && user && !isOffline) {
+    if (open && tab === 'import' && importMode === 'book' && user?.role === 'admin' && !isOffline) {
       void loadBookInbox();
     }
-    if (open && tab === 'import' && importMode === 'batch' && user && !isOffline) {
+    if (open && tab === 'import' && importMode === 'batch' && user?.role === 'admin' && !isOffline) {
       void loadBatchDirectory();
     }
   }, [open, tab, importMode, user, isOffline]);
@@ -1246,16 +1246,18 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
               练琴
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => setTab('import')}
-            className={`flex-1 flex items-center justify-center gap-1 py-2 text-xs font-medium rounded-t-lg whitespace-nowrap ${
-              tab === 'import' ? 'bg-slate-800 text-amber-300' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Upload className="w-3.5 h-3.5" />
-            导入
-          </button>
+          {user?.role === 'admin' && (
+            <button
+              type="button"
+              onClick={() => setTab('import')}
+              className={`flex-1 flex items-center justify-center gap-1 py-2 text-xs font-medium rounded-t-lg whitespace-nowrap ${
+                tab === 'import' ? 'bg-slate-800 text-amber-300' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Upload className="w-3.5 h-3.5" />
+              导入
+            </button>
+          )}
           {user?.role === 'admin' && (
             <button
               type="button"
@@ -1824,7 +1826,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
             />
           )}
 
-          {tab === 'import' && (
+          {tab === 'import' && user?.role === 'admin' && (
             <div className="space-y-4">
               {isOffline ? (
                 <p className="text-sm text-amber-200/90 leading-relaxed rounded-xl bg-amber-500/10 border border-amber-500/30 p-3">

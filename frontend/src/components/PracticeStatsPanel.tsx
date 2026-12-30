@@ -8,8 +8,11 @@ import {
   Download,
   Flame,
   Loader2,
+  Moon,
   Music,
   RefreshCw,
+  ShieldCheck,
+  Snowflake,
   Target,
   TrendingUp,
   Trophy,
@@ -18,7 +21,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { formatDurationHuman } from '../core/offlineLogic';
-import { PracticeSummary, Score } from '../core/types';
+import { PracticeSummary, Score, TransferProgress } from '../core/types';
 
 interface PracticeStatsPanelProps {
   summary: PracticeSummary | null;
@@ -37,6 +40,22 @@ interface PracticeStatsPanelProps {
 }
 
 const GOAL_OPTIONS = [10, 15, 30, 60] as const;
+const WEEKDAY_CHIPS = [
+  { day: 0, label: '一' },
+  { day: 1, label: '二' },
+  { day: 2, label: '三' },
+  { day: 3, label: '四' },
+  { day: 4, label: '五' },
+  { day: 5, label: '六' },
+  { day: 6, label: '日' },
+] as const;
+
+function formatTransferBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 function renderAchievementIcon(icon: string, unlocked: boolean) {
   const cls = `w-4 h-4 ${unlocked ? 'text-amber-300' : 'text-slate-500'}`;
@@ -56,8 +75,14 @@ function renderAchievementIcon(icon: string, unlocked: boolean) {
   }
 }
 
-function heatmapCellClass(level: number, isToday: boolean): string {
+function heatmapCellClass(level: number, isToday: boolean, dayStatus?: string): string {
   const ring = isToday ? 'ring-1 ring-amber-400/90 ring-offset-1 ring-offset-slate-900' : '';
+  if (dayStatus === 'frozen') {
+    return `bg-sky-500/45 border border-sky-300/60 text-sky-100 ${ring}`;
+  }
+  if (dayStatus === 'rest_day') {
+    return `bg-indigo-500/30 border border-indigo-400/45 text-indigo-200 ${ring}`;
+  }
   switch (level) {
     case 4:
       return `bg-emerald-400 ${ring}`;
@@ -88,14 +113,53 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
   onClose,
 }) => {
   const [backupBusy, setBackupBusy] = useState<'export' | 'import' | null>(null);
+  const [backupTransfer, setBackupTransfer] = useState<{
+    label: string;
+    progress: TransferProgress;
+  } | null>(null);
   const [backupMsg, setBackupMsg] = useState<{ text: string; isError?: boolean } | null>(null);
+  const [restSaving, setRestSaving] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleToggleRestDay = async (weekday: number) => {
+    if (isOffline || restSaving || !summary?.streak_protection) return;
+    const current = summary.streak_protection.rest_weekdays;
+    const maxDays = summary.streak_protection.max_rest_weekdays || 2;
+    let next: number[];
+    if (current.includes(weekday)) {
+      next = current.filter((d) => d !== weekday);
+    } else if (current.length < maxDays) {
+      next = [...current, weekday].sort((a, b) => a - b);
+    } else {
+      setBackupMsg({ text: `每周最多选择 ${maxDays} 个固定休息日`, isError: true });
+      return;
+    }
+    setRestSaving(true);
+    setBackupMsg(null);
+    try {
+      await api.updateStreakSettings(next);
+      onRefresh();
+    } catch (err) {
+      setBackupMsg({
+        text: err instanceof Error ? err.message : '保存休息日设置失败',
+        isError: true,
+      });
+    } finally {
+      setRestSaving(false);
+    }
+  };
 
   const handleExportPersonalBackup = async () => {
     setBackupBusy('export');
     setBackupMsg(null);
+    setBackupTransfer({
+      label: '正在导出个人备份...',
+      progress: { loaded: 0, total: 0, percent: 0 },
+    });
     try {
-      const savedName = await api.downloadPersonalBackup(dailyGoalMinutes);
+      const savedName = await api.downloadPersonalBackup(dailyGoalMinutes, (progress) => {
+        setBackupTransfer({ label: '正在下载个人备份 JSON...', progress });
+      });
       setBackupMsg({ text: `已导出个人备份：${savedName}` });
     } catch (err) {
       setBackupMsg({
@@ -103,6 +167,7 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
         isError: true,
       });
     } finally {
+      setBackupTransfer(null);
       setBackupBusy(null);
     }
   };
@@ -117,13 +182,22 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
     }
     const ok = window.confirm(
       `确认导入个人备份「${file.name}」吗？\n` +
-        `收藏库会按曲目合并更新，练琴记录会自动去重追加（不会删除现有数据）。`
+        `收藏库与节拍/休息日会合并更新，练琴记录会自动去重追加（不会删除现有数据）。`
     );
     if (!ok) return;
     setBackupBusy('import');
     setBackupMsg(null);
+    setBackupTransfer({
+      label: '正在上传个人备份...',
+      progress: { loaded: 0, total: file.size, percent: 0 },
+    });
     try {
-      const res = await api.restorePersonalBackup(file);
+      const res = await api.restorePersonalBackup(file, (progress) => {
+        setBackupTransfer({
+          label: progress.percent === 100 ? '正在合并恢复到数据库...' : '正在上传个人备份...',
+          progress,
+        });
+      });
       setBackupMsg({ text: res.message });
       await onAfterPersonalRestore?.(res.daily_goal_minutes);
     } catch (err) {
@@ -132,6 +206,7 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
         isError: true,
       });
     } finally {
+      setBackupTransfer(null);
       setBackupBusy(null);
     }
   };
@@ -163,6 +238,8 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
       ? `${xp.total_xp} / ${xp.next_level_xp} XP`
       : `${xp?.total_xp ?? 0} XP（已满级）`;
 
+  const protection = summary?.streak_protection;
+
   const streakBadge = (() => {
     if (!summary) return null;
     if (summary.streak_status === 'active_today') {
@@ -170,6 +247,14 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
           <CheckCircle2 className="w-3 h-3" />
           今日已打卡
+        </span>
+      );
+    }
+    if (summary.streak_status === 'rest_today') {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-500/25 text-indigo-200 border border-indigo-400/45">
+          <Moon className="w-3 h-3" />
+          今日休息日 · 连胜安全
         </span>
       );
     }
@@ -304,29 +389,50 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
             {/* 7-Day Flame Check-in Strip */}
             <div className="grid grid-cols-7 gap-1 pt-2 border-t border-slate-700/60">
               {summary.last_7_days.map((day) => {
+                const isFrozen = day.day_status === 'frozen';
+                const isRest = day.day_status === 'rest_day';
                 const circleCls = day.goal_met
                   ? 'bg-emerald-500 text-slate-950 shadow-[0_0_8px_rgba(16,185,129,0.4)]'
                   : day.active
                     ? 'bg-orange-500/25 text-orange-300 border border-orange-400/70'
-                    : day.is_today
-                      ? 'bg-slate-800/80 text-amber-300 border border-dashed border-amber-400/70'
-                      : 'bg-slate-800/60 text-slate-600 border border-slate-700/60';
+                    : isFrozen
+                      ? 'bg-sky-500/30 text-sky-200 border border-sky-300/70'
+                      : isRest
+                        ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/50'
+                        : day.is_today
+                          ? 'bg-slate-800/80 text-amber-300 border border-dashed border-amber-400/70'
+                          : 'bg-slate-800/60 text-slate-600 border border-slate-700/60';
+                const statusTip = isFrozen
+                  ? ' · 冻结卡已保护'
+                  : isRest
+                    ? ' · 固定休息日'
+                    : '';
                 return (
                   <div
                     key={day.date}
-                    title={`${day.date} · ${formatDurationHuman(day.duration_seconds)} (${day.sessions}次)`}
+                    title={`${day.date} · ${formatDurationHuman(day.duration_seconds)} (${day.sessions}次)${statusTip}`}
                     className="flex flex-col items-center gap-1"
                   >
                     <div className={`w-8 h-8 rounded-full flex items-center justify-center ${circleCls}`}>
                       {day.goal_met ? (
                         <CheckCircle2 className="w-4 h-4" />
+                      ) : isFrozen ? (
+                        <Snowflake className="w-3.5 h-3.5" />
+                      ) : isRest && !day.active ? (
+                        <Moon className="w-3.5 h-3.5" />
                       ) : (
                         <Flame className="w-3.5 h-3.5" fill={day.active ? 'currentColor' : 'none'} />
                       )}
                     </div>
                     <span
                       className={`text-[10px] ${
-                        day.is_today ? 'text-amber-300 font-semibold' : 'text-slate-400'
+                        day.is_today
+                          ? 'text-amber-300 font-semibold'
+                          : isFrozen
+                            ? 'text-sky-300'
+                            : isRest
+                              ? 'text-indigo-300'
+                              : 'text-slate-400'
                       }`}
                     >
                       {day.is_today ? '今' : day.weekday_label}
@@ -359,6 +465,54 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
                 ))}
               </div>
             </div>
+
+            {/* Option C Streak Protection: Freeze Cards + Fixed Weekly Rest Days */}
+            {protection && (
+              <div className="pt-2 border-t border-slate-700/60 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-[10px]">
+                  <span className="inline-flex items-center gap-1 text-sky-200 font-medium">
+                    <ShieldCheck className="w-3.5 h-3.5 text-sky-300" />
+                    冻结卡
+                    <span className="px-1.5 py-0.5 rounded-full bg-sky-500/20 border border-sky-400/40 text-sky-200 tabular-nums font-semibold">
+                      <Snowflake className="w-2.5 h-2.5 inline mr-0.5 -mt-0.5" />
+                      {protection.freeze_cards_available}/{protection.freeze_cards_max}
+                    </span>
+                  </span>
+                  <span className="text-slate-400 tabular-nums">
+                    {protection.freeze_cards_available >= protection.freeze_cards_max
+                      ? '已囤满 · 断签自动保护'
+                      : `再获 ${protection.xp_to_next_freeze_card} XP 赠 1 张`}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] text-slate-400 inline-flex items-center gap-1 shrink-0">
+                    <Moon className="w-3 h-3 text-indigo-300" />
+                    固定休息日({protection.rest_weekdays.length}/{protection.max_rest_weekdays})
+                  </span>
+                  <div className="flex gap-1">
+                    {WEEKDAY_CHIPS.map((w) => {
+                      const selected = protection.rest_weekdays.includes(w.day);
+                      return (
+                        <button
+                          key={w.day}
+                          type="button"
+                          disabled={isOffline || restSaving}
+                          onClick={() => void handleToggleRestDay(w.day)}
+                          className={`w-6 h-5 rounded-md text-[10px] font-medium transition-colors disabled:opacity-40 ${
+                            selected
+                              ? 'bg-indigo-500 text-white'
+                              : 'bg-slate-800/80 text-slate-400 hover:bg-slate-700 hover:text-slate-200'
+                          }`}
+                          title={selected ? `取消周${w.label}休息日` : `设周${w.label}为固定休息日`}
+                        >
+                          {w.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* XP & Level Card */}
@@ -463,18 +617,42 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
               </div>
             </div>
             <div className="grid grid-cols-7 gap-1.5">
-              {summary.heatmap_28d.map((cell) => (
-                <div
-                  key={cell.date}
-                  title={`${cell.date}（周${cell.weekday_label}）· ${formatDurationHuman(cell.duration_seconds)} · ${cell.sessions} 次`}
-                  className={`aspect-square rounded-md flex items-center justify-center text-[9px] tabular-nums transition-transform hover:scale-110 ${heatmapCellClass(
-                    cell.level,
-                    cell.is_today
-                  )} ${cell.level >= 3 ? 'text-slate-950 font-semibold' : 'text-slate-400/80'}`}
-                >
-                  {cell.date.slice(-2)}
-                </div>
-              ))}
+              {summary.heatmap_28d.map((cell) => {
+                const isFrozen = cell.day_status === 'frozen';
+                const isRest = cell.day_status === 'rest_day' && cell.sessions === 0;
+                const statusTip = isFrozen
+                  ? ' · 冻结保护'
+                  : isRest
+                    ? ' · 固定休息日'
+                    : '';
+                return (
+                  <div
+                    key={cell.date}
+                    title={`${cell.date}（周${cell.weekday_label}）· ${formatDurationHuman(cell.duration_seconds)} · ${cell.sessions} 次${statusTip}`}
+                    className={`aspect-square rounded-md flex items-center justify-center text-[9px] tabular-nums transition-transform hover:scale-110 ${heatmapCellClass(
+                      cell.level,
+                      cell.is_today,
+                      cell.day_status
+                    )} ${
+                      isFrozen
+                        ? 'text-sky-100'
+                        : isRest
+                          ? 'text-indigo-200'
+                          : cell.level >= 3
+                            ? 'text-slate-950 font-semibold'
+                            : 'text-slate-400/80'
+                    }`}
+                  >
+                    {isFrozen ? (
+                      <Snowflake className="w-3 h-3" />
+                    ) : isRest ? (
+                      '休'
+                    ) : (
+                      cell.date.slice(-2)
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
 
@@ -716,6 +894,30 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
             className="hidden"
             onChange={handleImportPersonalBackup}
           />
+          {backupTransfer && (
+            <div className="p-2 rounded-lg bg-slate-900/80 border border-emerald-500/40 space-y-1">
+              <div className="flex items-center justify-between gap-2 text-[10px]">
+                <span className="text-slate-200 truncate">{backupTransfer.label}</span>
+                <span className="text-emerald-300 font-semibold tabular-nums shrink-0">
+                  {backupTransfer.progress.percent !== null
+                    ? `${backupTransfer.progress.percent}%`
+                    : formatTransferBytes(backupTransfer.progress.loaded)}
+                </span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-300 transition-all duration-150"
+                  style={{ width: `${Math.max(5, backupTransfer.progress.percent ?? 100)}%` }}
+                />
+              </div>
+              <p className="text-[9px] text-slate-400 tabular-nums">
+                {formatTransferBytes(backupTransfer.progress.loaded)}
+                {backupTransfer.progress.total > 0
+                  ? ` / ${formatTransferBytes(backupTransfer.progress.total)}`
+                  : ''}
+              </p>
+            </div>
+          )}
           {backupMsg && (
             <p
               className={`text-[10px] px-2 py-1.5 rounded-lg border break-all leading-relaxed ${

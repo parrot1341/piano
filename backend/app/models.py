@@ -110,3 +110,32 @@ class PracticeSession(Base):
     alignment_events_json = Column(Text, nullable=False, default="[]")
 
     user = relationship("User", back_populates="sessions")
+
+
+class UserScoreSetting(Base):
+    """Per-user per-score metronome and tempo preferences (auto-created via create_all)."""
+
+    __tablename__ = "user_score_settings"
+    __table_args__ = (UniqueConstraint("user_id", "score_id", name="uq_user_score_setting"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    score_id = Column(Integer, ForeignKey("scores.id", ondelete="CASCADE"), nullable=False, index=True)
+    bpm = Column(Integer, nullable=False, default=90)
+    time_sig_num = Column(Integer, nullable=False, default=4)
+    time_sig_den = Column(Integer, nullable=False, default=4)
+    count_in_bars = Column(Integer, nullable=False, default=1)
+    metronome_mode = Column(String(24), nullable=False, default="count_in_then_visual")
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class UserStreakSetting(Base):
+    """Per-user weekly fixed rest days and historical freeze dates (Option C streak protection)."""
+
+    __tablename__ = "user_streak_settings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    rest_weekdays_json = Column(Text, nullable=False, default="[]")
+    frozen_dates_json = Column(Text, nullable=False, default="[]")
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)

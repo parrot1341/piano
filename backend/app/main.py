@@ -36,6 +36,7 @@ from .auth import (
 )
 from .backup_manager import (
     BackupError,
+    backup_task_manager,
     build_personal_account_backup,
     create_full_backup_zip,
     get_backup_overview,
@@ -83,7 +84,15 @@ from .importers import (
     search_mutopia,
     validate_external_url,
 )
-from .models import OMRJob, PracticeSession, Score, User, UserLibrary
+from .models import (
+    OMRJob,
+    PracticeSession,
+    Score,
+    User,
+    UserLibrary,
+    UserScoreSetting,
+    UserStreakSetting,
+)
 from .omr_engine import (
     OMREngineError,
     check_omr_service_health,
@@ -102,7 +111,11 @@ from .omr_worker import (
     recover_unfinished_omr_jobs,
     run_vlm_repair_for_score,
 )
-from .practice_stats import compute_practice_summary
+from .practice_stats import (
+    compute_practice_summary,
+    normalize_frozen_dates,
+    normalize_rest_weekdays,
+)
 from .schemas import (
     AlignAnchorsUpdate,
     AlignmentPackOut,
@@ -110,6 +123,7 @@ from .schemas import (
     BackupFileItemOut,
     BackupOverviewOut,
     BackupRestoreResponse,
+    BackupTaskOut,
     BatchAnalyzeDirectoryRequest,
     BatchAnalyzeResponse,
     BatchCandidateItemOut,
@@ -136,6 +150,8 @@ from .schemas import (
     ExternalSearchResponse,
     LibraryPreferenceUpdate,
     LoginRequest,
+    MetronomeSettingOut,
+    MetronomeSettingUpdate,
     OMRJobOut,
     OmrEngineChoice,
     PersonalRestoreResponse,
@@ -148,6 +164,7 @@ from .schemas import (
     ScoreLayoutUpdate,
     ScoreOut,
     ScoreUpdate,
+    StreakSettingsUpdate,
     TokenResponse,
     UserAdminUpdate,
     UserOut,
@@ -397,7 +414,7 @@ async def upload_score(
     pdf_file: UploadFile = File(...),
     align_file: UploadFile | None = File(default=None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     if visibility not in ("public", "private"):
         raise HTTPException(status_code=400, detail="visibility 只能为 public 或 private")
@@ -1122,7 +1139,7 @@ def external_search_scores(
     q: str = Query(..., min_length=1, max_length=120),
     limit: int = Query(default=15, ge=1, le=30),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     try:
         raw_items = search_mutopia(q, limit=limit)
@@ -1170,7 +1187,7 @@ def external_search_scores(
 def external_import_score(
     payload: ExternalImportRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     source = payload.source
     external_id = (payload.external_id or "").strip()
@@ -1481,7 +1498,7 @@ def _pieces_to_schema(pieces: list) -> list[BookPieceCandidateOut]:
 
 @app.get("/api/books/inbox", response_model=list[BookInboxFileOut], tags=["books"])
 def list_book_inbox(
-    _current_user: User = Depends(get_current_user),
+    _current_user: User = Depends(require_admin),
 ):
     settings.inbox_dir.mkdir(parents=True, exist_ok=True)
     items: list[tuple[float, BookInboxFileOut]] = []
@@ -1507,7 +1524,7 @@ def list_book_inbox(
 @app.post("/api/books/analyze-inbox", response_model=BookAnalyzeResponse, tags=["books"])
 def analyze_inbox_book(
     payload: BookAnalyzeInboxRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     _cleanup_stale_book_sessions()
     filename = payload.filename.strip()
@@ -1558,7 +1575,7 @@ def analyze_inbox_book(
 @app.post("/api/books/analyze-upload", response_model=BookAnalyzeResponse, tags=["books"])
 async def analyze_uploaded_book(
     pdf_file: UploadFile = File(...),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     _cleanup_stale_book_sessions()
     if not pdf_file.filename or not pdf_file.filename.lower().endswith(".pdf"):
@@ -1634,7 +1651,7 @@ async def analyze_uploaded_book(
 def preview_book_session_page(
     session_id: str,
     page_num: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     session = _load_book_session(session_id, current_user)
     src = Path(str(session["source_path"]))
@@ -1659,7 +1676,7 @@ def commit_book_split(
     session_id: str,
     payload: BookCommitRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     session = _load_book_session(session_id, current_user)
     src = Path(str(session["source_path"]))
@@ -1752,7 +1769,7 @@ def commit_book_split(
 @app.delete("/api/books/sessions/{session_id}", tags=["books"])
 def cancel_book_session(
     session_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     session = _load_book_session(session_id, current_user)
     _delete_book_session(session_id, session)
@@ -1953,7 +1970,7 @@ def _build_batch_analysis(
 
 @app.get("/api/batch/directory", response_model=BatchDirectoryInfoOut, tags=["batch"])
 def get_batch_directory_info(
-    _current_user: User = Depends(get_current_user),
+    _current_user: User = Depends(require_admin),
 ):
     info = list_server_batch_directory(settings.batch_import_dir)
     return BatchDirectoryInfoOut(
@@ -1971,7 +1988,7 @@ def get_batch_directory_info(
 async def analyze_batch_files(
     files: list[UploadFile] = File(...),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     _cleanup_stale_batch_sessions()
     if not files:
@@ -2061,7 +2078,7 @@ async def analyze_batch_files(
 async def analyze_batch_zip(
     zip_file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     _cleanup_stale_batch_sessions()
     if not zip_file.filename or not zip_file.filename.lower().endswith(".zip"):
@@ -2130,7 +2147,7 @@ async def analyze_batch_zip(
 def analyze_batch_directory(
     payload: BatchAnalyzeDirectoryRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     _cleanup_stale_batch_sessions()
     session_id = uuid.uuid4().hex
@@ -2209,7 +2226,7 @@ def preview_batch_session_item_page(
     session_id: str,
     item_id: str,
     page_num: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     session = _load_batch_session(session_id, current_user)
     items_map = session.get("items") or {}
@@ -2240,7 +2257,7 @@ def commit_batch_import(
     session_id: str,
     payload: BatchCommitRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     session = _load_batch_session(session_id, current_user)
     items_map = session.get("items") or {}
@@ -2403,7 +2420,7 @@ def commit_batch_import(
 @app.delete("/api/batch/sessions/{session_id}", tags=["batch"])
 def cancel_batch_session(
     session_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     _load_batch_session(session_id, current_user)
     _delete_batch_session(session_id)
@@ -2488,6 +2505,69 @@ def update_library_preference(
     return _serialize_score(score, entry)
 
 
+@app.get("/api/library/{score_id}/metronome", response_model=MetronomeSettingOut, tags=["library"])
+def get_score_metronome_setting(
+    score_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    score = db.query(Score).filter(Score.id == score_id).first()
+    if not score or not _can_view_score(score, current_user):
+        raise HTTPException(status_code=404, detail="乐谱不存在或无权访问")
+    row = (
+        db.query(UserScoreSetting)
+        .filter(UserScoreSetting.user_id == current_user.id, UserScoreSetting.score_id == score_id)
+        .first()
+    )
+    if not row:
+        return MetronomeSettingOut()
+    return MetronomeSettingOut(
+        bpm=max(30, min(240, int(row.bpm or 90))),
+        time_sig_num=row.time_sig_num if row.time_sig_num in (2, 3, 4, 6) else 4,
+        time_sig_den=row.time_sig_den if row.time_sig_den in (4, 8) else 4,
+        count_in_bars=row.count_in_bars if row.count_in_bars in (0, 1, 2) else 1,
+        metronome_mode=(
+            row.metronome_mode
+            if row.metronome_mode in ("audio_visual", "visual_only", "count_in_then_visual")
+            else "count_in_then_visual"
+        ),
+    )
+
+
+@app.put("/api/library/{score_id}/metronome", response_model=MetronomeSettingOut, tags=["library"])
+def update_score_metronome_setting(
+    score_id: int,
+    payload: MetronomeSettingUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    score = db.query(Score).filter(Score.id == score_id).first()
+    if not score or not _can_view_score(score, current_user):
+        raise HTTPException(status_code=404, detail="乐谱不存在或无权访问")
+    row = (
+        db.query(UserScoreSetting)
+        .filter(UserScoreSetting.user_id == current_user.id, UserScoreSetting.score_id == score_id)
+        .first()
+    )
+    if not row:
+        row = UserScoreSetting(user_id=current_user.id, score_id=score_id)
+        db.add(row)
+    row.bpm = payload.bpm
+    row.time_sig_num = payload.time_sig_num
+    row.time_sig_den = payload.time_sig_den
+    row.count_in_bars = payload.count_in_bars
+    row.metronome_mode = payload.metronome_mode
+    db.commit()
+    db.refresh(row)
+    return MetronomeSettingOut(
+        bpm=row.bpm,
+        time_sig_num=row.time_sig_num,
+        time_sig_den=row.time_sig_den,
+        count_in_bars=row.count_in_bars,
+        metronome_mode=row.metronome_mode,
+    )
+
+
 # ---------- Practice Sessions (Reserved for future scoring) ----------
 
 @app.post("/api/sessions", response_model=PracticeSessionOut, tags=["sessions"])
@@ -2559,13 +2639,62 @@ def get_my_sessions_summary(
         }
         for sess, title, composer in rows
     ]
-    return PracticeSummaryOut.model_validate(
-        compute_practice_summary(
-            payload_rows,
-            tz_offset_minutes=tz_offset_minutes,
-            daily_goal_minutes=daily_goal_minutes,
-        )
+
+    streak_row = (
+        db.query(UserStreakSetting)
+        .filter(UserStreakSetting.user_id == current_user.id)
+        .first()
     )
+    rest_weekdays = normalize_rest_weekdays(streak_row.rest_weekdays_json if streak_row else [])
+    stored_frozen = normalize_frozen_dates(streak_row.frozen_dates_json if streak_row else [])
+
+    summary = compute_practice_summary(
+        payload_rows,
+        tz_offset_minutes=tz_offset_minutes,
+        daily_goal_minutes=daily_goal_minutes,
+        rest_weekdays=rest_weekdays,
+        stored_frozen_dates=stored_frozen,
+    )
+
+    computed_frozen = summary.get("streak_protection", {}).get("frozen_dates", [])
+    if computed_frozen != stored_frozen:
+        if not streak_row:
+            streak_row = UserStreakSetting(
+                user_id=current_user.id,
+                rest_weekdays_json=json.dumps(rest_weekdays),
+                frozen_dates_json=json.dumps(computed_frozen),
+            )
+            db.add(streak_row)
+        else:
+            streak_row.frozen_dates_json = json.dumps(computed_frozen)
+        db.commit()
+
+    return PracticeSummaryOut.model_validate(summary)
+
+
+@app.put("/api/sessions/streak-settings", tags=["sessions"])
+def update_my_streak_settings(
+    payload: StreakSettingsUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    cleaned = normalize_rest_weekdays(payload.rest_weekdays)
+    row = (
+        db.query(UserStreakSetting)
+        .filter(UserStreakSetting.user_id == current_user.id)
+        .first()
+    )
+    if not row:
+        row = UserStreakSetting(
+            user_id=current_user.id,
+            rest_weekdays_json=json.dumps(cleaned),
+            frozen_dates_json="[]",
+        )
+        db.add(row)
+    else:
+        row.rest_weekdays_json = json.dumps(cleaned)
+    db.commit()
+    return {"ok": True, "rest_weekdays": cleaned}
 
 
 # ---------- Admin Management ----------
@@ -2730,11 +2859,13 @@ def download_personal_account_backup(
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     dl_name = f"piano-account-{slug}-{ts}.json"
     body = json.dumps(payload, ensure_ascii=False, indent=2)
+    body_bytes = body.encode("utf-8")
     return Response(
-        content=body,
+        content=body_bytes,
         media_type="application/json; charset=utf-8",
         headers={
             "Content-Disposition": f'attachment; filename="{dl_name}"',
+            "Content-Length": str(len(body_bytes)),
             "Cache-Control": "no-store",
         },
     )
@@ -2772,27 +2903,55 @@ def admin_get_backups(_admin: User = Depends(require_admin)):
     return BackupOverviewOut.model_validate(overview)
 
 
-@app.post("/api/admin/backups", response_model=BackupFileItemOut, tags=["admin"])
+@app.get("/api/admin/backups/tasks/active", response_model=BackupTaskOut | None, tags=["admin"])
+def admin_get_active_backup_task(_admin: User = Depends(require_admin)):
+    task = backup_task_manager.get_active_task()
+    return BackupTaskOut.model_validate(task) if task else None
+
+
+@app.get("/api/admin/backups/tasks/{task_id}", response_model=BackupTaskOut, tags=["admin"])
+def admin_get_backup_task(task_id: str, _admin: User = Depends(require_admin)):
+    task = backup_task_manager.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="备份任务不存在或已过期")
+    return BackupTaskOut.model_validate(task)
+
+
+@app.post("/api/admin/backups", response_model=BackupTaskOut, tags=["admin"])
 def admin_create_backup(
     payload: BackupCreateRequest,
     _admin: User = Depends(require_admin),
 ):
+    resolved_type = payload.backup_type
+    if resolved_type is None:
+        resolved_type = "full" if (payload.include_pdfs is not False) else "score_omr"
+    db_path = _sqlite_db_path()
+    pdf_dir = settings.pdf_dir
+    align_dir = settings.align_dir
+    ext_path = settings.external_sources_path
+    backups_dir = settings.backups_dir
+    tz_off = payload.tz_offset_minutes
+
     try:
-        meta = create_full_backup_zip(
-            db_path=_sqlite_db_path(),
-            pdf_dir=settings.pdf_dir,
-            align_dir=settings.align_dir,
-            external_sources_path=settings.external_sources_path,
-            backups_dir=settings.backups_dir,
-            include_pdfs=payload.include_pdfs,
-            include_align_files=True,
-            tz_offset_minutes=payload.tz_offset_minutes,
+        task = backup_task_manager.start_task(
+            kind="backup",
+            backup_type=resolved_type,
+            worker_fn=lambda cb: create_full_backup_zip(
+                db_path=db_path,
+                pdf_dir=pdf_dir,
+                align_dir=align_dir,
+                external_sources_path=ext_path,
+                backups_dir=backups_dir,
+                backup_type=resolved_type,
+                include_pdfs=(resolved_type == "full"),
+                include_align_files=(resolved_type in ("full", "score_omr")),
+                tz_offset_minutes=tz_off,
+                on_progress=cb,
+            ),
         )
     except BackupError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"创建备份失败：{exc}") from exc
-    return BackupFileItemOut.model_validate(meta)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return BackupTaskOut.model_validate(task)
 
 
 @app.get("/api/admin/backups/{filename}/download", tags=["admin"])
@@ -2823,7 +2982,7 @@ def admin_delete_backup(
     return {"ok": True, "deleted": safe_name}
 
 
-@app.post("/api/admin/backups/restore-upload", response_model=BackupRestoreResponse, tags=["admin"])
+@app.post("/api/admin/backups/restore-upload", response_model=BackupTaskOut, tags=["admin"])
 async def admin_restore_backup_upload(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
@@ -2847,44 +3006,82 @@ async def admin_restore_backup_upload(
                         detail=f"上传的备份包超过 {max_bytes // (1024 * 1024)} MB 上限；超大备份请放入 NAS data/backups/ 后在列表中恢复",
                     )
                 dst.write(chunk)
-
-        _prepare_restore_runtime(db)
-        result = restore_from_backup_zip(
-            zip_path=tmp_path,
-            db_path=_sqlite_db_path(),
-            pdf_dir=settings.pdf_dir,
-            align_dir=settings.align_dir,
-            external_sources_path=settings.external_sources_path,
-            backups_dir=settings.backups_dir,
-            create_safety_backup=True,
-        )
-        return BackupRestoreResponse.model_validate(result)
-    except BackupError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    finally:
+    except Exception:
         tmp_path.unlink(missing_ok=True)
+        raise
+
+    if backup_task_manager.get_active_task() is not None:
+        tmp_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=409, detail="已有备份或恢复任务正在进行中，请稍候")
+
+    _prepare_restore_runtime(db)
+    db_path = _sqlite_db_path()
+    pdf_dir = settings.pdf_dir
+    align_dir = settings.align_dir
+    ext_path = settings.external_sources_path
+    backups_dir = settings.backups_dir
+
+    def _run_upload_restore(cb):
+        try:
+            return restore_from_backup_zip(
+                zip_path=tmp_path,
+                db_path=db_path,
+                pdf_dir=pdf_dir,
+                align_dir=align_dir,
+                external_sources_path=ext_path,
+                backups_dir=backups_dir,
+                create_safety_backup=True,
+                on_progress=cb,
+            )
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    try:
+        task = backup_task_manager.start_task(
+            kind="restore",
+            backup_type="upload",
+            worker_fn=_run_upload_restore,
+        )
+    except BackupError as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return BackupTaskOut.model_validate(task)
 
 
-@app.post("/api/admin/backups/{filename}/restore", response_model=BackupRestoreResponse, tags=["admin"])
+@app.post("/api/admin/backups/{filename}/restore", response_model=BackupTaskOut, tags=["admin"])
 def admin_restore_backup(
     filename: str,
     db: Session = Depends(get_db),
     _admin: User = Depends(require_admin),
 ):
-    _safe_name, target = _resolve_backup_zip_path(filename)
+    safe_name, target = _resolve_backup_zip_path(filename)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="备份文件不存在")
+    if backup_task_manager.get_active_task() is not None:
+        raise HTTPException(status_code=409, detail="已有备份或恢复任务正在进行中，请稍候")
+
     _prepare_restore_runtime(db)
+    db_path = _sqlite_db_path()
+    pdf_dir = settings.pdf_dir
+    align_dir = settings.align_dir
+    ext_path = settings.external_sources_path
+    backups_dir = settings.backups_dir
+
     try:
-        result = restore_from_backup_zip(
-            zip_path=target,
-            db_path=_sqlite_db_path(),
-            pdf_dir=settings.pdf_dir,
-            align_dir=settings.align_dir,
-            external_sources_path=settings.external_sources_path,
-            backups_dir=settings.backups_dir,
-            create_safety_backup=True,
+        task = backup_task_manager.start_task(
+            kind="restore",
+            backup_type=safe_name,
+            worker_fn=lambda cb: restore_from_backup_zip(
+                zip_path=target,
+                db_path=db_path,
+                pdf_dir=pdf_dir,
+                align_dir=align_dir,
+                external_sources_path=ext_path,
+                backups_dir=backups_dir,
+                create_safety_backup=True,
+                on_progress=cb,
+            ),
         )
     except BackupError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return BackupRestoreResponse.model_validate(result)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return BackupTaskOut.model_validate(task)

@@ -4,7 +4,7 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { PageTurner, resolveTapTurnDirection } from '../core/pageTurner';
 import { buildFallbackSystems, detectPageSystems } from '../core/systemDetector';
-import { FollowMode, PageLayout, TurnMode } from '../core/types';
+import { FollowMode, MetronomeBeatEvent, PageLayout, TurnMode } from '../core/types';
 import {
   VisualProgressState,
   computeSmartSplitRatio,
@@ -31,6 +31,9 @@ interface ScoreViewerProps {
   visualProgress: VisualProgressState | null;
   layoutByPage: Record<number, PageLayout>;
   layoutReadyForScoreId: number | null;
+  externalTurnFlash?: { dir: 'prev' | 'next'; seq: number } | null;
+  metronomeBeat?: MetronomeBeatEvent | null;
+  metronomeRunning?: boolean;
   onPagesLoaded: (count: number) => void;
   onPdfLoaded?: (scoreId: number) => void;
   onPagesDetected: (scoreId: number, pages: PageLayout[], totalPages: number) => void;
@@ -320,6 +323,9 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
   visualProgress,
   layoutByPage,
   layoutReadyForScoreId,
+  externalTurnFlash,
+  metronomeBeat,
+  metronomeRunning = false,
   onPagesLoaded,
   onPdfLoaded,
   onPagesDetected,
@@ -330,7 +336,9 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [tapFlash, setTapFlash] = useState<'top' | 'bottom' | 'left' | 'right' | null>(null);
+  const [beatPulse, setBeatPulse] = useState<'down' | 'weak' | 'countin' | null>(null);
   const tapFlashTimerRef = useRef<number | null>(null);
+  const beatPulseTimerRef = useRef<number | null>(null);
   const scannedScoreIdRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -338,8 +346,42 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
       if (tapFlashTimerRef.current !== null) {
         window.clearTimeout(tapFlashTimerRef.current);
       }
+      if (beatPulseTimerRef.current !== null) {
+        window.clearTimeout(beatPulseTimerRef.current);
+      }
     };
   }, []);
+
+  // Trigger subtle half-screen flash when turned via Bluetooth pedal / keyboard
+  useEffect(() => {
+    if (!externalTurnFlash) return;
+    const isPortrait = typeof window !== 'undefined' && window.innerHeight > window.innerWidth;
+    const flashZone: 'top' | 'bottom' | 'left' | 'right' = isPortrait
+      ? externalTurnFlash.dir === 'prev'
+        ? 'top'
+        : 'bottom'
+      : externalTurnFlash.dir === 'prev'
+        ? 'left'
+        : 'right';
+    setTapFlash(flashZone);
+    if (tapFlashTimerRef.current !== null) {
+      window.clearTimeout(tapFlashTimerRef.current);
+    }
+    tapFlashTimerRef.current = window.setTimeout(() => setTapFlash(null), 220);
+  }, [externalTurnFlash?.seq]);
+
+  // Trigger visual edge pulse on each metronome beat (zero mic interference)
+  useEffect(() => {
+    if (!metronomeRunning || !metronomeBeat) {
+      setBeatPulse(null);
+      return;
+    }
+    setBeatPulse(metronomeBeat.isCountIn ? 'countin' : metronomeBeat.isDownbeat ? 'down' : 'weak');
+    if (beatPulseTimerRef.current !== null) {
+      window.clearTimeout(beatPulseTimerRef.current);
+    }
+    beatPulseTimerRef.current = window.setTimeout(() => setBeatPulse(null), 180);
+  }, [metronomeBeat?.seq, metronomeRunning]);
 
   useEffect(() => {
     let active = true;
@@ -547,6 +589,51 @@ export const ScoreViewer: React.FC<ScoreViewerProps> = ({
                   : 'inset-y-0 right-0 w-1/2 border-l border-white/20'
           }`}
         />
+      )}
+
+      {/* Visual metronome edge pulse (zero mic interference) */}
+      {beatPulse && (
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-0 z-30 transition-opacity duration-150 ${
+            beatPulse === 'countin'
+              ? 'ring-[6px] ring-inset ring-amber-400/80 shadow-[inset_0_0_28px_rgba(251,191,36,0.35)]'
+              : beatPulse === 'down'
+                ? 'ring-[6px] ring-inset ring-emerald-400/75 shadow-[inset_0_0_24px_rgba(52,211,153,0.3)]'
+                : 'ring-[3px] ring-inset ring-sky-400/45'
+          }`}
+        />
+      )}
+
+      {/* Compact top-center metronome beat pill when active */}
+      {metronomeRunning && metronomeBeat && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-[max(3.4rem,calc(env(safe-area-inset-top)+2.75rem))] left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-900/80 backdrop-blur border border-slate-700/70 shadow"
+        >
+          {metronomeBeat.isCountIn && (
+            <span className="text-[10px] font-semibold text-amber-300 mr-0.5">预备</span>
+          )}
+          {Array.from({ length: metronomeBeat.beatsPerBar }, (_, i) => {
+            const isCur = metronomeBeat.beatInBar === i;
+            return (
+              <span
+                key={i}
+                className={`rounded-full transition-transform duration-75 ${
+                  i === 0 ? 'w-2.5 h-2.5' : 'w-2 h-2'
+                } ${
+                  isCur
+                    ? metronomeBeat.isCountIn
+                      ? 'bg-amber-400 scale-125'
+                      : i === 0
+                        ? 'bg-emerald-400 scale-125'
+                        : 'bg-sky-400 scale-110'
+                    : 'bg-slate-600/70'
+                }`}
+              />
+            );
+          })}
+        </div>
       )}
 
       {/* L1 Edge Vertical Progress Rail with 68% Pre-Turn and 92% Auto-Turn ticks */}

@@ -9,6 +9,9 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 _WEEKDAY_LABELS = ("一", "二", "三", "四", "五", "六", "日")
+FREEZE_XP_STEP = 300
+MAX_FREEZE_CARDS = 2
+MAX_REST_WEEKDAYS = 2
 
 _LEVEL_TIERS: list[tuple[int, str, int]] = [
     (1, "启蒙琴童", 0),
@@ -19,6 +22,58 @@ _LEVEL_TIERS: list[tuple[int, str, int]] = [
     (6, "音乐会大师", 4000),
     (7, "钢琴传奇", 8000),
 ]
+
+
+def normalize_rest_weekdays(raw: Any) -> list[int]:
+    """Normalize weekly fixed rest days (0=Monday..6=Sunday, max 2 unique sorted days)."""
+    parsed: Any = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return []
+        try:
+            parsed = json.loads(stripped)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return []
+    if not isinstance(parsed, (list, tuple, set)):
+        return []
+    valid: set[int] = set()
+    for item in parsed:
+        if isinstance(item, bool):
+            continue
+        try:
+            val = int(item)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= val <= 6:
+            valid.add(val)
+    return sorted(valid)[:MAX_REST_WEEKDAYS]
+
+
+def normalize_frozen_dates(raw: Any) -> list[str]:
+    """Normalize stored historical frozen dates (YYYY-MM-DD, sorted unique)."""
+    parsed: Any = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return []
+        try:
+            parsed = json.loads(stripped)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return []
+    if not isinstance(parsed, (list, tuple, set)):
+        return []
+    valid: set[str] = set()
+    for item in parsed:
+        text = str(item or "").strip()
+        if len(text) != 10:
+            continue
+        try:
+            d = date.fromisoformat(text)
+        except ValueError:
+            continue
+        valid.add(d.isoformat())
+    return sorted(valid)
 
 
 def _parse_dt(value: datetime | str | None) -> datetime | None:
@@ -127,6 +182,8 @@ def compute_practice_summary(
     now_utc: datetime | None = None,
     tz_offset_minutes: int = 0,
     daily_goal_minutes: int = 15,
+    rest_weekdays: Any = None,
+    stored_frozen_dates: Any = None,
 ) -> dict[str, Any]:
     """
     Aggregate practice sessions for a user into Duolingo-inspired streaks, daily goal ring,
@@ -222,28 +279,80 @@ def compute_practice_summary(
         day_total_xp[d] = day_xp
         total_xp += day_xp
 
-    # Streak calculations in user's local timezone
+    # Option C streak protection: weekly fixed rest days + auto freeze cards (earned by XP or 7-day milestones)
+    rest_list = normalize_rest_weekdays(rest_weekdays)
+    rest_set = set(rest_list)
+    pre_frozen_set: set[date] = set()
+    for ds_str in normalize_frozen_dates(stored_frozen_dates):
+        try:
+            pre_frozen_set.add(date.fromisoformat(ds_str))
+        except ValueError:
+            pass
+
+    cards = 0
+    xp_acc = 0
+    xp_granted = 0
+    active_run = 0
+    longest_streak_days = 0
+    frozen_days: set[date] = set()
+
+    if active_days:
+        first_day = min(active_days)
+        d_cur = first_day
+        while d_cur <= today:
+            if d_cur in active_days:
+                active_run += 1
+                if active_run > longest_streak_days:
+                    longest_streak_days = active_run
+                xp_acc += day_total_xp.get(d_cur, 0)
+                while xp_acc >= (xp_granted + 1) * FREEZE_XP_STEP:
+                    xp_granted += 1
+                    cards = min(MAX_FREEZE_CARDS, cards + 1)
+                if active_run % 7 == 0:
+                    cards = min(MAX_FREEZE_CARDS, cards + 1)
+            elif d_cur < today:
+                if d_cur.weekday() in rest_set:
+                    pass
+                elif active_run > 0 and (d_cur in pre_frozen_set or cards > 0):
+                    cards = max(0, cards - 1)
+                    frozen_days.add(d_cur)
+                else:
+                    active_run = 0
+            d_cur += timedelta(days=1)
+
     practiced_today = today in active_days
     streak_days = 0
-    if practiced_today:
-        cursor: date | None = today
-    elif (today - timedelta(days=1)) in active_days:
-        cursor = today - timedelta(days=1)
-    else:
-        cursor = None
-
-    while cursor is not None and cursor in active_days:
-        streak_days += 1
-        cursor = cursor - timedelta(days=1)
+    if active_days:
+        first_day = min(active_days)
+        cursor = today if practiced_today else (today - timedelta(days=1))
+        while cursor >= first_day:
+            if cursor in active_days:
+                streak_days += 1
+            elif cursor in frozen_days or cursor.weekday() in rest_set:
+                pass
+            else:
+                break
+            cursor = cursor - timedelta(days=1)
 
     if practiced_today:
         streak_status = "active_today"
+    elif today.weekday() in rest_set and streak_days > 0:
+        streak_status = "rest_today"
     elif streak_days > 0:
         streak_status = "at_risk"
     else:
         streak_status = "broken"
 
-    longest_streak_days = _compute_longest_streak(active_days)
+    def _day_status(day_obj: date) -> str:
+        if day_obj in active_days:
+            return "practiced"
+        if day_obj in frozen_days:
+            return "frozen"
+        if day_obj.weekday() in rest_set:
+            return "rest_day"
+        if day_obj == today:
+            return "today_pending"
+        return "missed"
 
     today_stats = day_stats.get(today, {"duration_seconds": 0, "sessions": 0})
     today_dur = today_stats["duration_seconds"]
@@ -276,6 +385,7 @@ def compute_practice_summary(
                 "active": d in active_days,
                 "goal_met": d_dur >= goal_sec,
                 "is_today": d == today,
+                "day_status": _day_status(d),
             }
         )
 
@@ -293,6 +403,7 @@ def compute_practice_summary(
                 "sessions": ds["sessions"],
                 "level": _heatmap_level(d_dur, goal_sec),
                 "is_today": d == today,
+                "day_status": _day_status(d),
             }
         )
 
@@ -302,6 +413,20 @@ def compute_practice_summary(
         "today_xp": today_xp,
         "last_7_days_xp": last_7d_xp,
         **level_info,
+    }
+
+    streak_protection = {
+        "rest_weekdays": rest_list,
+        "max_rest_weekdays": MAX_REST_WEEKDAYS,
+        "freeze_cards_available": cards,
+        "freeze_cards_max": MAX_FREEZE_CARDS,
+        "freeze_cards_used_total": len(frozen_days),
+        "xp_per_freeze_card": FREEZE_XP_STEP,
+        "xp_to_next_freeze_card": (
+            0 if cards >= MAX_FREEZE_CARDS else (FREEZE_XP_STEP - (total_xp % FREEZE_XP_STEP))
+        ),
+        "today_is_rest_day": today.weekday() in rest_set,
+        "frozen_dates": sorted(d.isoformat() for d in frozen_days),
     }
 
     unique_scores_count = len(by_score)
@@ -408,6 +533,7 @@ def compute_practice_summary(
         "today_sessions": today_sessions,
         "today_goal_pct": today_goal_pct,
         "today_goal_met": today_goal_met,
+        "streak_protection": streak_protection,
         "xp": xp_info,
         "last_7_days": last_7_days,
         "heatmap_28d": heatmap_28d,

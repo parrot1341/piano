@@ -425,6 +425,7 @@ export interface PracticeDayBucket {
   active: boolean;
   goal_met: boolean;
   is_today: boolean;
+  day_status?: 'practiced' | 'frozen' | 'rest_day' | 'today_pending' | 'missed' | string;
 }
 
 export interface PracticeHeatmapDay {
@@ -434,6 +435,19 @@ export interface PracticeHeatmapDay {
   sessions: number;
   level: number;
   is_today: boolean;
+  day_status?: 'practiced' | 'frozen' | 'rest_day' | 'today_pending' | 'missed' | string;
+}
+
+export interface StreakProtection {
+  rest_weekdays: number[];
+  max_rest_weekdays: number;
+  freeze_cards_available: number;
+  freeze_cards_max: number;
+  freeze_cards_used_total: number;
+  xp_per_freeze_card: number;
+  xp_to_next_freeze_card: number;
+  today_is_rest_day: boolean;
+  frozen_dates: string[];
 }
 
 export interface PracticeXpInfo {
@@ -466,7 +480,7 @@ export interface PracticeSummary {
   last_7_days_sessions: number;
   streak_days: number;
   practiced_today: boolean;
-  streak_status: 'active_today' | 'at_risk' | 'broken';
+  streak_status: 'active_today' | 'rest_today' | 'at_risk' | 'broken';
   longest_streak_days: number;
   total_practice_days: number;
   daily_goal_minutes: number;
@@ -475,6 +489,7 @@ export interface PracticeSummary {
   today_sessions: number;
   today_goal_pct: number;
   today_goal_met: boolean;
+  streak_protection?: StreakProtection;
   xp: PracticeXpInfo;
   last_7_days: PracticeDayBucket[];
   heatmap_28d: PracticeHeatmapDay[];
@@ -483,12 +498,38 @@ export interface PracticeSummary {
   recent_sessions: PracticeRecentSession[];
 }
 
+export type MetronomeMode = 'audio_visual' | 'visual_only' | 'count_in_then_visual';
+
+export interface MetronomeSetting {
+  bpm: number;
+  time_sig_num: 2 | 3 | 4 | 6;
+  time_sig_den: 4 | 8;
+  count_in_bars: 0 | 1 | 2;
+  metronome_mode: MetronomeMode;
+}
+
+export interface MetronomeBeatEvent {
+  beatIndex: number;
+  beatInBar: number;
+  beatsPerBar: number;
+  isDownbeat: boolean;
+  isCountIn: boolean;
+  audioPlayed: boolean;
+  seq: number;
+}
+
+export type PedalSpaceMode = 'toggle_follow' | 'next_page';
+
+export type BackupType = 'full' | 'user_data' | 'score_omr';
+
 export interface BackupLiveStats {
   users: number;
   scores: number;
   user_library: number;
   omr_jobs: number;
   practice_sessions: number;
+  user_score_settings?: number;
+  user_streak_settings?: number;
   pdf_files: number;
   pdf_bytes: number;
   musicxml_files: number;
@@ -502,7 +543,7 @@ export interface BackupFileItem {
   filename: string;
   size_bytes: number;
   created_at: string;
-  backup_type: 'full' | 'data_only' | 'pre_restore' | 'unknown' | string;
+  backup_type: 'full' | 'user_data' | 'score_omr' | 'data_only' | 'pre_restore' | 'unknown' | string;
   include_pdfs: boolean;
   valid: boolean;
   counts: Record<string, number>;
@@ -516,16 +557,42 @@ export interface BackupOverview {
 
 export interface BackupRestoreResponse {
   ok: boolean;
+  backup_type?: string;
   safety_backup_filename: string | null;
   restored_users: number;
   restored_scores: number;
   restored_user_library: number;
   restored_omr_jobs: number;
   restored_practice_sessions: number;
+  restored_user_score_settings?: number;
+  restored_user_streak_settings?: number;
+  skipped_unmatched_scores?: number;
   restored_pdf_files: number;
   restored_align_files: number;
   restored_external_sources: boolean;
   message: string;
+}
+
+export interface BackupTask {
+  task_id: string;
+  kind: 'backup' | 'restore';
+  backup_type: string;
+  status: 'running' | 'done' | 'failed';
+  stage: string;
+  current: number;
+  total: number;
+  percent: number;
+  message: string;
+  started_at: string;
+  finished_at: string | null;
+  result: Record<string, unknown> | null;
+  error: string | null;
+}
+
+export interface TransferProgress {
+  loaded: number;
+  total: number;
+  percent: number | null;
 }
 
 export interface PersonalRestoreResponse {

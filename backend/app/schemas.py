@@ -431,6 +431,7 @@ class PracticeDayBucketOut(BaseModel):
     active: bool = False
     goal_met: bool = False
     is_today: bool = False
+    day_status: str = "missed"
 
 
 class PracticeHeatmapDayOut(BaseModel):
@@ -440,6 +441,42 @@ class PracticeHeatmapDayOut(BaseModel):
     sessions: int = 0
     level: int = 0
     is_today: bool = False
+    day_status: str = "missed"
+
+
+class StreakProtectionOut(BaseModel):
+    rest_weekdays: list[int] = Field(default_factory=list)
+    max_rest_weekdays: int = 2
+    freeze_cards_available: int = 0
+    freeze_cards_max: int = 2
+    freeze_cards_used_total: int = 0
+    xp_per_freeze_card: int = 300
+    xp_to_next_freeze_card: int = 300
+    today_is_rest_day: bool = False
+    frozen_dates: list[str] = Field(default_factory=list)
+
+
+class StreakSettingsUpdate(BaseModel):
+    rest_weekdays: list[int] = Field(default_factory=list)
+
+
+MetronomeModeType = Literal["audio_visual", "visual_only", "count_in_then_visual"]
+
+
+class MetronomeSettingOut(BaseModel):
+    bpm: int = Field(default=90, ge=30, le=240)
+    time_sig_num: Literal[2, 3, 4, 6] = 4
+    time_sig_den: Literal[4, 8] = 4
+    count_in_bars: Literal[0, 1, 2] = 1
+    metronome_mode: MetronomeModeType = "count_in_then_visual"
+
+
+class MetronomeSettingUpdate(BaseModel):
+    bpm: int = Field(default=90, ge=30, le=240)
+    time_sig_num: Literal[2, 3, 4, 6] = 4
+    time_sig_den: Literal[4, 8] = 4
+    count_in_bars: Literal[0, 1, 2] = 1
+    metronome_mode: MetronomeModeType = "count_in_then_visual"
 
 
 class PracticeXpOut(BaseModel):
@@ -472,7 +509,7 @@ class PracticeSummaryOut(BaseModel):
     last_7_days_sessions: int = 0
     streak_days: int = 0
     practiced_today: bool = False
-    streak_status: Literal["active_today", "at_risk", "broken"] = "broken"
+    streak_status: Literal["active_today", "rest_today", "at_risk", "broken"] = "broken"
     longest_streak_days: int = 0
     total_practice_days: int = 0
     daily_goal_minutes: int = 15
@@ -481,6 +518,7 @@ class PracticeSummaryOut(BaseModel):
     today_sessions: int = 0
     today_goal_pct: int = 0
     today_goal_met: bool = False
+    streak_protection: StreakProtectionOut = Field(default_factory=StreakProtectionOut)
     xp: PracticeXpOut = Field(default_factory=PracticeXpOut)
     last_7_days: list[PracticeDayBucketOut] = Field(default_factory=list)
     heatmap_28d: list[PracticeHeatmapDayOut] = Field(default_factory=list)
@@ -489,8 +527,12 @@ class PracticeSummaryOut(BaseModel):
     recent_sessions: list[PracticeRecentSessionOut] = Field(default_factory=list)
 
 
+BackupTypeLiteral = Literal["full", "user_data", "score_omr"]
+
+
 class BackupCreateRequest(BaseModel):
-    include_pdfs: bool = True
+    backup_type: BackupTypeLiteral | None = None
+    include_pdfs: bool | None = None
     tz_offset_minutes: int = Field(default=480, ge=-720, le=840)
 
 
@@ -500,6 +542,8 @@ class BackupLiveStatsOut(BaseModel):
     user_library: int = 0
     omr_jobs: int = 0
     practice_sessions: int = 0
+    user_score_settings: int = 0
+    user_streak_settings: int = 0
     pdf_files: int = 0
     pdf_bytes: int = 0
     musicxml_files: int = 0
@@ -527,16 +571,36 @@ class BackupOverviewOut(BaseModel):
 
 class BackupRestoreResponse(BaseModel):
     ok: bool = True
+    backup_type: str = "full"
     safety_backup_filename: str | None = None
     restored_users: int = 0
     restored_scores: int = 0
     restored_user_library: int = 0
     restored_omr_jobs: int = 0
     restored_practice_sessions: int = 0
+    restored_user_score_settings: int = 0
+    restored_user_streak_settings: int = 0
+    skipped_unmatched_scores: int = 0
     restored_pdf_files: int = 0
     restored_align_files: int = 0
     restored_external_sources: bool = False
     message: str = ""
+
+
+class BackupTaskOut(BaseModel):
+    task_id: str
+    kind: Literal["backup", "restore"]
+    backup_type: str
+    status: Literal["running", "done", "failed"]
+    stage: str = ""
+    current: int = 0
+    total: int = 0
+    percent: int = 0
+    message: str = ""
+    started_at: str = ""
+    finished_at: str | None = None
+    result: dict | None = None
+    error: str | None = None
 
 
 class PersonalRestoreResponse(BaseModel):

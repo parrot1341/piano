@@ -10,6 +10,7 @@ import {
   ScanLine,
   SlidersHorizontal,
   Square,
+  Timer,
   WifiOff,
 } from 'lucide-react';
 import {
@@ -23,7 +24,9 @@ import { AlignCalibratorModal } from './components/AlignCalibratorModal';
 import { BatchImportModal } from './components/BatchImportModal';
 import { BookSplitterModal } from './components/BookSplitterModal';
 import { LibraryDrawer } from './components/LibraryDrawer';
+import { MetronomePopover } from './components/MetronomePopover';
 import { ScoreViewer } from './components/ScoreViewer';
+import { resolveKeyboardAction, shouldAcceptPedalTurn } from './core/keyboardControl';
 import { classifySyncError, countCachedScoresByScope, filterCachedScores } from './core/offlineLogic';
 import { PageTurner } from './core/pageTurner';
 import { ScoreFollower } from './core/scoreFollower';
@@ -36,12 +39,15 @@ import {
   BookCommitResponse,
   CURRENT_LAYOUT_VERSION,
   FollowMode,
+  MetronomeBeatEvent,
+  MetronomeSetting,
   MicSensitivity,
   OfflineLibraryPrefPatch,
   OfflineScoreCacheInfo,
   OfflineStorageSummary,
   OverlayMode,
   PageLayout,
+  PedalSpaceMode,
   Score,
   ScoreCounts,
   TurnMode,
@@ -49,6 +55,7 @@ import {
 } from './core/types';
 import { computeSmartSplitRatio, resolveVisualProgress } from './core/visualProgress';
 import { MicrophoneAdapter } from './platform/audio';
+import { DEFAULT_METRONOME_SETTING, SmartMetronome } from './platform/metronome';
 import {
   LAYOUT_CACHE_NAME,
   cacheScoreForOffline,
@@ -181,7 +188,32 @@ export default function App() {
   const [isPedalHeld, setIsPedalHeld] = useState(false);
   const [followError, setFollowError] = useState<string | null>(null);
 
+  // Built-in smart metronome & Bluetooth pedal state
+  const [metronomeOpen, setMetronomeOpen] = useState(false);
+  const [metronomeRunning, setMetronomeRunning] = useState(false);
+  const [metronomeSetting, setMetronomeSetting] = useState<MetronomeSetting>({
+    ...DEFAULT_METRONOME_SETTING,
+  });
+  const [metronomeBeat, setMetronomeBeat] = useState<MetronomeBeatEvent | null>(null);
+  const [spaceMode, setSpaceMode] = useState<PedalSpaceMode>(() => {
+    try {
+      return localStorage.getItem('piano_pedal_space_mode_v1') === 'next_page'
+        ? 'next_page'
+        : 'toggle_follow';
+    } catch {
+      return 'toggle_follow';
+    }
+  });
+  const [externalTurnFlash, setExternalTurnFlash] = useState<{
+    dir: 'prev' | 'next';
+    seq: number;
+  } | null>(null);
+
   const micRef = useRef<MicrophoneAdapter | null>(null);
+  const metronomeRef = useRef<SmartMetronome | null>(null);
+  const metronomeSaveTimerRef = useRef<number | null>(null);
+  const lastPedalTurnMsRef = useRef<number>(0);
+  const turnFlashSeqRef = useRef<number>(0);
   const turnerRef = useRef<PageTurner>(new PageTurner());
   const followerRef = useRef<ScoreFollower | null>(null);
   const sessionStartRef = useRef<number | null>(null);
@@ -201,12 +233,24 @@ export default function App() {
   const activeScoreRef = useRef(activeScore);
   const canEditRef = useRef(false);
   const isOfflineRef = useRef(isOffline);
+  const spaceModeRef = useRef(spaceMode);
+  const metronomeSettingRef = useRef(metronomeSetting);
+  const metronomeRunningRef = useRef(metronomeRunning);
+  const modalOpenRef = useRef(false);
+  const goToPageFnRef = useRef<(page: number) => void>(() => {});
+  const toggleFollowFnRef = useRef<() => void>(() => {});
+  const toggleMetronomeFnRef = useRef<() => void>(() => {});
+
   pageRef.current = currentPage;
   totalRef.current = totalPages;
   modeRef.current = turnMode;
   userRef.current = user;
   activeScoreRef.current = activeScore;
   isOfflineRef.current = isOffline;
+  spaceModeRef.current = spaceMode;
+  metronomeSettingRef.current = metronomeSetting;
+  metronomeRunningRef.current = metronomeRunning;
+  modalOpenRef.current = Boolean(drawerOpen || calibratorOpen || bookAnalysis || batchAnalysis);
 
   const canEditActiveScore = Boolean(
     user && activeScore && user.role === 'admin'
@@ -572,16 +616,188 @@ export default function App() {
     micRef.current?.setGain(computeMicGain(sensitivity));
   }, [sensitivity]);
 
-  // Cleanup audio & wake lock on unmount
+  // Cleanup audio, metronome & wake lock on unmount
   useEffect(() => {
     return () => {
       micRef.current?.stop();
       followerRef.current?.stop();
+      metronomeRef.current?.dispose();
       void releaseWakeLock();
       if (syncNoticeTimerRef.current !== null) {
         window.clearTimeout(syncNoticeTimerRef.current);
       }
+      if (metronomeSaveTimerRef.current !== null) {
+        window.clearTimeout(metronomeSaveTimerRef.current);
+      }
     };
+  }, []);
+
+  // Load per-score metronome settings (localStorage first, then backend if online & logged in)
+  useEffect(() => {
+    metronomeRef.current?.stop();
+    setMetronomeRunning(false);
+    setMetronomeBeat(null);
+    const scoreId = activeScore?.id;
+    if (!scoreId) {
+      setMetronomeSetting({ ...DEFAULT_METRONOME_SETTING });
+      return;
+    }
+
+    const storageKey = `piano_metronome_v1_${scoreId}`;
+    let loadedLocal: MetronomeSetting | null = null;
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<MetronomeSetting>;
+        if (parsed && typeof parsed.bpm === 'number') {
+          loadedLocal = {
+            bpm: Math.max(30, Math.min(240, Math.round(parsed.bpm))),
+            time_sig_num:
+              parsed.time_sig_num === 2 ||
+              parsed.time_sig_num === 3 ||
+              parsed.time_sig_num === 4 ||
+              parsed.time_sig_num === 6
+                ? parsed.time_sig_num
+                : 4,
+            time_sig_den: parsed.time_sig_den === 8 ? 8 : 4,
+            count_in_bars:
+              parsed.count_in_bars === 0 || parsed.count_in_bars === 1 || parsed.count_in_bars === 2
+                ? parsed.count_in_bars
+                : 1,
+            metronome_mode:
+              parsed.metronome_mode === 'audio_visual' ||
+              parsed.metronome_mode === 'visual_only' ||
+              parsed.metronome_mode === 'count_in_then_visual'
+                ? parsed.metronome_mode
+                : 'count_in_then_visual',
+          };
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    setMetronomeSetting(loadedLocal ?? { ...DEFAULT_METRONOME_SETTING });
+
+    if (!user || isOffline) return;
+    let active = true;
+    api
+      .getScoreMetronome(scoreId)
+      .then((remote) => {
+        if (!active || activeScoreRef.current?.id !== scoreId) return;
+        setMetronomeSetting(remote);
+        try {
+          localStorage.setItem(storageKey, JSON.stringify(remote));
+        } catch {
+          // ignore
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [activeScore?.id, user?.id, isOffline]);
+
+  const toggleMetronome = useCallback(() => {
+    if (!metronomeRef.current) {
+      metronomeRef.current = new SmartMetronome((ev) => setMetronomeBeat(ev));
+    }
+    if (metronomeRunningRef.current) {
+      metronomeRef.current.stop();
+      setMetronomeRunning(false);
+      setMetronomeBeat(null);
+    } else {
+      metronomeRef.current.start(metronomeSettingRef.current);
+      setMetronomeRunning(true);
+    }
+  }, []);
+
+  const updateMetronomeSetting = useCallback((patch: Partial<MetronomeSetting>) => {
+    setMetronomeSetting((prev) => {
+      const next: MetronomeSetting = { ...prev, ...patch };
+      metronomeRef.current?.updateConfig(next);
+      const sid = activeScoreRef.current?.id;
+      if (sid) {
+        try {
+          localStorage.setItem(`piano_metronome_v1_${sid}`, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        if (metronomeSaveTimerRef.current !== null) {
+          window.clearTimeout(metronomeSaveTimerRef.current);
+        }
+        if (userRef.current && !isOfflineRef.current) {
+          metronomeSaveTimerRef.current = window.setTimeout(() => {
+            api.saveScoreMetronome(sid, next).catch(() => {});
+          }, 400);
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const handleTapTempo = useCallback(() => {
+    if (!metronomeRef.current) {
+      metronomeRef.current = new SmartMetronome((ev) => setMetronomeBeat(ev));
+    }
+    const detected = metronomeRef.current.recordTap();
+    if (detected !== null) {
+      updateMetronomeSetting({ bpm: detected });
+    }
+  }, [updateMetronomeSetting]);
+
+  const toggleSpaceMode = useCallback(() => {
+    setSpaceMode((prev) => {
+      const next: PedalSpaceMode = prev === 'next_page' ? 'toggle_follow' : 'next_page';
+      try {
+        localStorage.setItem('piano_pedal_space_mode_v1', next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  // Global Bluetooth HID pedal & keyboard navigation listener
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      const target = ev.target as HTMLElement | null;
+      const action = resolveKeyboardAction({
+        key: ev.key,
+        code: ev.code,
+        repeat: ev.repeat,
+        metaKey: ev.metaKey,
+        ctrlKey: ev.ctrlKey,
+        altKey: ev.altKey,
+        shiftKey: ev.shiftKey,
+        targetTagName: target?.tagName,
+        targetIsContentEditable: Boolean(target?.isContentEditable),
+        modalOrDrawerOpen: modalOpenRef.current,
+        hasActiveScore: Boolean(activeScoreRef.current),
+        spaceMode: spaceModeRef.current,
+      });
+      if (!action) return;
+
+      ev.preventDefault();
+      if (action === 'prev_page' || action === 'next_page') {
+        const now = performance.now();
+        if (!shouldAcceptPedalTurn(lastPedalTurnMsRef.current, now, 180)) return;
+        lastPedalTurnMsRef.current = now;
+        const step = modeRef.current === 'spread' ? 2 : 1;
+        const delta = action === 'prev_page' ? -step : step;
+        goToPageFnRef.current(pageRef.current + delta);
+        turnFlashSeqRef.current += 1;
+        setExternalTurnFlash({
+          dir: action === 'prev_page' ? 'prev' : 'next',
+          seq: turnFlashSeqRef.current,
+        });
+      } else if (action === 'toggle_follow') {
+        toggleFollowFnRef.current();
+      } else if (action === 'toggle_metronome') {
+        toggleMetronomeFnRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
   const handleAuthChange = (nextUser: User | null, token?: string | null) => {
@@ -1057,6 +1273,12 @@ export default function App() {
     currentSplitRatio,
   ]);
 
+  goToPageFnRef.current = goToPage;
+  toggleFollowFnRef.current = () => {
+    void toggleFollowing();
+  };
+  toggleMetronomeFnRef.current = toggleMetronome;
+
   const confDotClass =
     confidence >= 0.72
       ? 'bg-emerald-400'
@@ -1146,6 +1368,9 @@ export default function App() {
           visualProgress={visualProgress}
           layoutByPage={layoutByPage}
           layoutReadyForScoreId={layoutReadyForScoreId}
+          externalTurnFlash={externalTurnFlash}
+          metronomeBeat={metronomeBeat}
+          metronomeRunning={metronomeRunning}
           onPagesLoaded={(count) => {
             setTotalPages(count);
             followerRef.current?.setTotalPages(count);
@@ -1160,6 +1385,21 @@ export default function App() {
           onNextPage={() => goToPage(currentPage + (turnMode === 'spread' ? 2 : 1))}
         />
       </main>
+
+      {/* Smart Metronome floating popover */}
+      <MetronomePopover
+        open={metronomeOpen}
+        running={metronomeRunning}
+        setting={metronomeSetting}
+        lastBeat={metronomeBeat}
+        scoreTitle={activeScore?.title}
+        spaceMode={spaceMode}
+        onClose={() => setMetronomeOpen(false)}
+        onToggleRun={toggleMetronome}
+        onUpdateSetting={updateMetronomeSetting}
+        onTapTempo={handleTapTempo}
+        onToggleSpaceMode={toggleSpaceMode}
+      />
 
       {/* Bottom floating practice control bar (~2x enlarged for piano-stand touch use) */}
       <footer className="fixed inset-x-0 bottom-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] z-20 flex justify-center pointer-events-none">
@@ -1247,6 +1487,23 @@ export default function App() {
                 ? '光标:五线'
                 : '光标:关'}
             </span>
+          </button>
+
+          {/* Smart Metronome toggle button */}
+          <button
+            type="button"
+            onClick={() => setMetronomeOpen((prev) => !prev)}
+            title="智能节拍器（按曲保存 BPM / 视觉闪烁 / 预备拍 / 快捷键 M）"
+            className={`flex items-center gap-1.5 sm:gap-2 px-3.5 sm:px-4 py-2.5 sm:py-3 rounded-2xl text-sm sm:text-base font-medium whitespace-nowrap shrink-0 transition-colors tabular-nums ${
+              metronomeRunning
+                ? 'bg-sky-500/25 text-sky-200 border border-sky-400/50'
+                : metronomeOpen
+                  ? 'bg-amber-500/20 text-amber-200 border border-amber-400/45'
+                  : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+            }`}
+          >
+            <Timer className={`w-5 h-5 sm:w-6 sm:h-6 ${metronomeRunning ? 'animate-pulse text-sky-300' : ''}`} />
+            <span>{metronomeSetting.bpm}</span>
           </button>
 
           {/* Mic sensitivity cycle */}

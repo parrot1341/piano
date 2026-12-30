@@ -1,9 +1,9 @@
 import {
   AlignmentEvent,
   AlignmentPack,
-  BackupFileItem,
   BackupOverview,
-  BackupRestoreResponse,
+  BackupTask,
+  BackupType,
   BatchAnalyzeResponse,
   BatchCommitItemPayload,
   BatchCommitResponse,
@@ -17,6 +17,7 @@ import {
   ExternalImportResponse,
   ExternalSearchResponse,
   ExternalSourceType,
+  MetronomeSetting,
   OMRCancelResponse,
   OMRDiagnosticsResponse,
   OMRJob,
@@ -27,6 +28,7 @@ import {
   Score,
   ScoreCounts,
   ScoreLayout,
+  TransferProgress,
   TurnMode,
   User,
   Visibility,
@@ -104,7 +106,11 @@ function buildAuthHeaders(extra: HeadersInit = {}): Headers {
   return headers;
 }
 
-async function downloadBlobWithAuth(url: string, fallbackFilename: string): Promise<string> {
+async function downloadBlobWithAuth(
+  url: string,
+  fallbackFilename: string,
+  onProgress?: (progress: TransferProgress) => void
+): Promise<string> {
   let res: Response;
   try {
     res = await fetch(url, {
@@ -137,7 +143,37 @@ async function downloadBlobWithAuth(url: string, fallbackFilename: string): Prom
   } else if (plainMatch?.[1]) {
     resolvedName = plainMatch[1].trim();
   }
-  const blob = await res.blob();
+
+  const contentType = res.headers.get('Content-Type') || 'application/octet-stream';
+  const totalHeader = Number(res.headers.get('Content-Length') || 0);
+  const total = Number.isFinite(totalHeader) && totalHeader > 0 ? totalHeader : 0;
+
+  let blob: Blob;
+  if (res.body && onProgress) {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let loaded = 0;
+    onProgress({ loaded: 0, total, percent: total > 0 ? 0 : null });
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        loaded += value.byteLength;
+        onProgress({
+          loaded,
+          total,
+          percent: total > 0 ? Math.min(100, Math.round((loaded * 100) / total)) : null,
+        });
+      }
+    }
+    blob = new Blob(chunks, { type: contentType });
+    onProgress({ loaded, total: total || loaded, percent: 100 });
+  } else {
+    blob = await res.blob();
+    onProgress?.({ loaded: blob.size, total: blob.size, percent: 100 });
+  }
+
   const objectUrl = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = objectUrl;
@@ -147,6 +183,54 @@ async function downloadBlobWithAuth(url: string, fallbackFilename: string): Prom
   document.body.removeChild(link);
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
   return resolvedName;
+}
+
+function uploadFormWithProgress<T>(
+  path: string,
+  formData: FormData,
+  onProgress?: (progress: TransferProgress) => void,
+  timeoutMs = 300000
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', path, true);
+    xhr.timeout = timeoutMs;
+    const token = getStoredToken();
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    }
+    xhr.upload.onprogress = (ev) => {
+      if (!onProgress) return;
+      const total = ev.lengthComputable && ev.total > 0 ? ev.total : 0;
+      const percent = total > 0 ? Math.min(100, Math.round((ev.loaded * 100) / total)) : null;
+      onProgress({ loaded: ev.loaded, total, percent });
+    };
+    xhr.onload = () => {
+      let data: unknown = null;
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch {
+        data = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.({ loaded: 1, total: 1, percent: 100 });
+        resolve(data as T);
+      } else {
+        const detail =
+          data && typeof data === 'object' && 'detail' in data
+            ? String((data as { detail: unknown }).detail)
+            : `上传失败 (${xhr.status})`;
+        reject(new ApiError(detail, xhr.status, false));
+      }
+    };
+    xhr.onerror = () => {
+      reject(new ApiError('无法连接到服务器，请确认网络或 NAS 在线', 0, true));
+    };
+    xhr.ontimeout = () => {
+      reject(new ApiError('上传请求超时，请检查网络后重试', 0, true));
+    };
+    xhr.send(formData);
+  });
 }
 
 async function request<T>(
@@ -678,23 +762,28 @@ export const api = {
   adminGetBackups: () =>
     request<BackupOverview>('/api/admin/backups', { cache: 'no-store' }),
 
-  adminCreateBackup: (includePdfs: boolean) =>
-    request<BackupFileItem>(
-      '/api/admin/backups',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          include_pdfs: includePdfs,
-          tz_offset_minutes: -new Date().getTimezoneOffset(),
-        }),
-      },
-      { timeoutMs: 300000 }
-    ),
+  adminCreateBackup: (backupType: BackupType) =>
+    request<BackupTask>('/api/admin/backups', {
+      method: 'POST',
+      body: JSON.stringify({
+        backup_type: backupType,
+        tz_offset_minutes: -new Date().getTimezoneOffset(),
+      }),
+    }),
 
-  adminDownloadBackup: (filename: string) =>
+  adminGetActiveBackupTask: () =>
+    request<BackupTask | null>('/api/admin/backups/tasks/active', { cache: 'no-store' }),
+
+  adminGetBackupTask: (taskId: string) =>
+    request<BackupTask>(`/api/admin/backups/tasks/${encodeURIComponent(taskId)}`, {
+      cache: 'no-store',
+    }),
+
+  adminDownloadBackup: (filename: string, onProgress?: (p: TransferProgress) => void) =>
     downloadBlobWithAuth(
       `/api/admin/backups/${encodeURIComponent(filename)}/download`,
-      filename
+      filename,
+      onProgress
     ),
 
   adminDeleteBackup: (filename: string) =>
@@ -704,40 +793,60 @@ export const api = {
     ),
 
   adminRestoreBackup: (filename: string) =>
-    request<BackupRestoreResponse>(
+    request<BackupTask>(
       `/api/admin/backups/${encodeURIComponent(filename)}/restore`,
-      { method: 'POST' },
-      { timeoutMs: 300000 }
+      { method: 'POST' }
     ),
 
-  adminRestoreBackupUpload: (file: File) => {
+  adminRestoreBackupUpload: (file: File, onProgress?: (p: TransferProgress) => void) => {
     const fd = new FormData();
     fd.append('file', file);
-    return request<BackupRestoreResponse>(
+    return uploadFormWithProgress<BackupTask>(
       '/api/admin/backups/restore-upload',
-      { method: 'POST', body: fd },
-      { timeoutMs: 300000 }
+      fd,
+      onProgress,
+      300000
     );
   },
 
-  downloadPersonalBackup: (dailyGoalMinutes = 15) => {
+  downloadPersonalBackup: (
+    dailyGoalMinutes = 15,
+    onProgress?: (p: TransferProgress) => void
+  ) => {
     const qs = new URLSearchParams({
       tz_offset_minutes: String(-new Date().getTimezoneOffset()),
       daily_goal_minutes: String(dailyGoalMinutes),
     });
     return downloadBlobWithAuth(
       `/api/account/backup?${qs.toString()}`,
-      'piano-account-backup.json'
+      'piano-account-backup.json',
+      onProgress
     );
   },
 
-  restorePersonalBackup: (file: File) => {
+  restorePersonalBackup: (file: File, onProgress?: (p: TransferProgress) => void) => {
     const fd = new FormData();
     fd.append('file', file);
-    return request<PersonalRestoreResponse>(
+    return uploadFormWithProgress<PersonalRestoreResponse>(
       '/api/account/restore',
-      { method: 'POST', body: fd },
-      { timeoutMs: 60000 }
+      fd,
+      onProgress,
+      60000
     );
   },
+
+  getScoreMetronome: (scoreId: number) =>
+    request<MetronomeSetting>(`/api/library/${scoreId}/metronome`, { cache: 'no-store' }),
+
+  saveScoreMetronome: (scoreId: number, setting: MetronomeSetting) =>
+    request<MetronomeSetting>(`/api/library/${scoreId}/metronome`, {
+      method: 'PUT',
+      body: JSON.stringify(setting),
+    }),
+
+  updateStreakSettings: (restWeekdays: number[]) =>
+    request<{ ok: boolean; rest_weekdays: number[] }>('/api/sessions/streak-settings', {
+      method: 'PUT',
+      body: JSON.stringify({ rest_weekdays: restWeekdays }),
+    }),
 };

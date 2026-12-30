@@ -72,6 +72,7 @@ export interface SystemBox {
   right: number;
   start_measure?: number | null;
   end_measure?: number | null;
+  barlines?: number[] | null;
 }
 
 export interface PageLayout {
@@ -80,7 +81,7 @@ export interface PageLayout {
   systems: SystemBox[];
 }
 
-export const CURRENT_LAYOUT_VERSION = 2;
+export const CURRENT_LAYOUT_VERSION = 3;
 
 export interface ScoreLayout {
   score_id: number;
@@ -414,6 +415,29 @@ export interface PracticeRecentSession {
   duration_seconds: number;
   xp?: number;
   metrics: Record<string, unknown>;
+  user_id?: number | null;
+  username?: string;
+  user_display_name?: string;
+}
+
+export interface PracticeUserOverview {
+  user_id: number;
+  username: string;
+  display_name: string;
+  is_active: boolean;
+  total_sessions: number;
+  total_duration_seconds: number;
+  today_duration_seconds: number;
+  today_sessions: number;
+  last_7_days_duration_seconds: number;
+  last_7_days_sessions: number;
+  streak_days: number;
+  practiced_today: boolean;
+  streak_status: 'active_today' | 'rest_today' | 'at_risk' | 'broken';
+  level: number;
+  level_title: string;
+  total_xp: number;
+  last_practiced_at: string;
 }
 
 export interface PracticeDayBucket {
@@ -473,6 +497,11 @@ export interface PracticeAchievement {
 }
 
 export interface PracticeSummary {
+  scope_mode?: 'self' | 'all_other_users' | 'single_user';
+  target_user_id?: number | null;
+  target_username?: string;
+  target_display_name?: string;
+  other_users?: PracticeUserOverview[];
   total_sessions: number;
   total_duration_seconds: number;
   unique_scores_count: number;

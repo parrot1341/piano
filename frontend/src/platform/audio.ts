@@ -129,14 +129,12 @@ class PianoChromaProcessor extends AudioWorkletProcessor {
     this.fftInPlace();
 
     const chroma = new Float32Array(12);
-    let fluxSum = 0.0;
-    let activeBins = 0;
+    let weightedFlux = 0.0;
     const invNorm = 2.0 / N;
 
     for (let k = 1; k < this.halfBins; k++) {
       const pc = this.binPitchClass[k];
       if (pc < 0) continue;
-      activeBins++;
 
       const mag = Math.hypot(re[k], im[k]) * invNorm;
       const fl = this.noiseFloor[k];
@@ -150,7 +148,7 @@ class PianoChromaProcessor extends AudioWorkletProcessor {
 
       const posFlux = this.hasPrev ? Math.max(0.0, logMag - this.prevLogMag[k]) : 0.0;
       this.prevLogMag[k] = logMag;
-      fluxSum += posFlux;
+      weightedFlux += posFlux * this.binWeight[k];
 
       chroma[pc] += (0.75 * logMag + 0.25 * posFlux) * this.binWeight[k];
     }
@@ -170,8 +168,7 @@ class PianoChromaProcessor extends AudioWorkletProcessor {
     this.hopEnergySum = 0;
     this.hopEnergyCount = 0;
 
-    const meanFlux = activeBins > 0 ? fluxSum / activeBins : 0;
-    const onset = Math.min(1.0, Math.max(0.0, meanFlux * 16.0));
+    const onset = Math.min(1.0, Math.max(0.0, weightedFlux * 0.45));
 
     this.port.postMessage({
       rms: Number(rms.toFixed(5)),
@@ -492,13 +489,11 @@ export class MicrophoneAdapter {
 
       this.analyser.getFloatFrequencyData(freqDb);
       const chroma = new Array<number>(12).fill(0);
-      let fluxSum = 0;
-      let activeBins = 0;
+      let weightedFlux = 0;
 
       for (let k = 1; k < freqDb.length; k++) {
         const pc = binPitchClass[k];
         if (pc < 0) continue;
-        activeBins++;
 
         const db = freqDb[k];
         const mag = db > -110 ? Math.pow(10, db / 20) : 0;
@@ -512,7 +507,7 @@ export class MicrophoneAdapter {
         const logMag = Math.log1p(25 * cleanMag);
         const posFlux = hasPrev ? Math.max(0, logMag - prevLogMag[k]) : 0;
         prevLogMag[k] = logMag;
-        fluxSum += posFlux;
+        weightedFlux += posFlux * binWeight[k];
 
         chroma[pc] += (0.75 * logMag + 0.25 * posFlux) * binWeight[k];
       }
@@ -524,8 +519,7 @@ export class MicrophoneAdapter {
       const outChroma =
         cNorm > 1e-8 ? chroma.map((v) => Number((v / cNorm).toFixed(4))) : new Array<number>(12).fill(0);
 
-      const meanFlux = activeBins > 0 ? fluxSum / activeBins : 0;
-      const onset = Math.min(1, Math.max(0, meanFlux * 16));
+      const onset = Math.min(1, Math.max(0, weightedFlux * 0.45));
 
       onFrame({
         tsMs: Date.now(),

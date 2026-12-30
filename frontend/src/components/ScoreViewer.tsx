@@ -60,7 +60,7 @@ function getToneClasses(isFollowing: boolean, confidence: number, isPedalHeld: b
       cueBorder: 'border-slate-400/60',
     };
   }
-  if (isPedalHeld || confidence < 0.72) {
+  if (isPedalHeld || confidence < 0.62) {
     return {
       bandBg: 'rgba(251, 191, 36, 0.16)',
       bandBorder: 'rgba(245, 158, 11, 0.90)',

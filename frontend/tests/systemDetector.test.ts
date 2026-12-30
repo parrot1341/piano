@@ -353,3 +353,156 @@ test('projectToClipHalf and resolveVisualProgress respect dynamic splitRatio and
   assert.equal(vp.activeHalf, 'top');
   assert.ok(vp.systemBox.bottom > 0.38);
 });
+
+test('detectPageSystems extracts grand-staff barlines matching synthetic page geometry', () => {
+  const rgba = makeSyntheticPianoPage(600, 850);
+  const systems = detectPageSystems(rgba, 600, 850);
+  assert.equal(systems.length, 4);
+
+  // System 0: leftX=90 (0.15), rightX=552 (0.92), interior at 0.35 and 0.68 of span
+  const expected0 = [90 / 600, (90 + 462 * 0.35) / 600, (90 + 462 * 0.68) / 600, 552 / 600];
+  assert.ok(Array.isArray(systems[0].barlines), 'expected system 0 barlines array');
+  assert.equal(
+    systems[0].barlines!.length,
+    expected0.length,
+    `expected ${expected0.length} barlines on sys0, got ${JSON.stringify(systems[0].barlines)}`
+  );
+  for (let i = 0; i < expected0.length; i++) {
+    assert.ok(
+      Math.abs(systems[0].barlines![i] - expected0[i]) <= 0.025,
+      `sys0 barline[${i}] mismatch: got ${systems[0].barlines![i]}, expected ~${expected0[i].toFixed(4)}`
+    );
+  }
+
+  // System 1: leftX=44, rightX=552
+  const expected1 = [44 / 600, (44 + 508 * 0.35) / 600, (44 + 508 * 0.68) / 600, 552 / 600];
+  assert.ok(Array.isArray(systems[1].barlines), 'expected system 1 barlines array');
+  assert.equal(
+    systems[1].barlines!.length,
+    expected1.length,
+    `expected ${expected1.length} barlines on sys1, got ${JSON.stringify(systems[1].barlines)}`
+  );
+  for (let i = 0; i < expected1.length; i++) {
+    assert.ok(
+      Math.abs(systems[1].barlines![i] - expected1[i]) <= 0.025,
+      `sys1 barline[${i}] mismatch: got ${systems[1].barlines![i]}, expected ~${expected1[i].toFixed(4)}`
+    );
+  }
+});
+
+test('resolveVisualProgress maps playheadX piecewise across unequal barlines', () => {
+  // 1 system, 4 measures of 25 frames each (frames 0..99)
+  const frameMeasures = Array.from({ length: 100 }, (_, i) => 1 + Math.floor(i / 25));
+  const pack: AlignmentPack = {
+    version: 1,
+    score_id: 93,
+    source_type: 'musicxml',
+    hop_ms: 80,
+    total_frames: 100,
+    total_duration_sec: 8,
+    total_measures: 4,
+    page_count: 1,
+    page_anchors: [{ page: 1, start_frame: 0, end_frame: 100, start_measure: 1, end_measure: 4 }],
+    chroma_frames: Array.from({ length: 100 }, () => new Array<number>(12).fill(0)),
+    frame_measures: frameMeasures,
+    frame_beats: Array.from({ length: 100 }, () => 0),
+    frame_onsets: Array.from({ length: 100 }, () => 0),
+  };
+  const layoutByPage: Record<number, PageLayout> = {
+    1: {
+      page: 1,
+      source: 'detected',
+      systems: [
+        {
+          system_index: 0,
+          top: 0.14,
+          bottom: 0.30,
+          left: 0.10,
+          right: 0.90,
+          barlines: [0.10, 0.38, 0.58, 0.75, 0.90],
+        },
+      ],
+    },
+  };
+
+  const atM2 = resolveVisualProgress({
+    currentPage: 1,
+    totalPages: 1,
+    turnMode: 'single',
+    viewProgress: 0.25,
+    followMode: 'dtw',
+    pack,
+    cursorFrameFloat: 25,
+    layoutByPage,
+  });
+  const atM3 = resolveVisualProgress({
+    currentPage: 1,
+    totalPages: 1,
+    turnMode: 'single',
+    viewProgress: 0.5,
+    followMode: 'dtw',
+    pack,
+    cursorFrameFloat: 50,
+    layoutByPage,
+  });
+  const atM4 = resolveVisualProgress({
+    currentPage: 1,
+    totalPages: 1,
+    turnMode: 'single',
+    viewProgress: 0.75,
+    followMode: 'dtw',
+    pack,
+    cursorFrameFloat: 75,
+    layoutByPage,
+  });
+
+  assert.ok(Math.abs(atM2.playheadX - 0.384) < 0.005, `expected M2 start ~0.384, got ${atM2.playheadX}`);
+  assert.ok(Math.abs(atM3.playheadX - 0.584) < 0.005, `expected M3 start ~0.584, got ${atM3.playheadX}`);
+  assert.ok(Math.abs(atM4.playheadX - 0.754) < 0.005, `expected M4 start ~0.754, got ${atM4.playheadX}`);
+});
+
+test('resolveVisualProgress auto-derives unequal system measures (4+4+3=11) from barlines', () => {
+  const framesPerMeasure = 20;
+  const totalMeasures = 11;
+  const totalFrames = totalMeasures * framesPerMeasure;
+  const pack: AlignmentPack = {
+    version: 1,
+    score_id: 93,
+    source_type: 'musicxml',
+    hop_ms: 80,
+    total_frames: totalFrames,
+    total_duration_sec: totalFrames * 0.08,
+    total_measures: totalMeasures,
+    page_count: 1,
+    page_anchors: [{ page: 1, start_frame: 0, end_frame: totalFrames, start_measure: 1, end_measure: 11 }],
+    chroma_frames: Array.from({ length: totalFrames }, () => new Array<number>(12).fill(0)),
+    frame_measures: Array.from({ length: totalFrames }, (_, i) => 1 + Math.floor(i / framesPerMeasure)),
+    frame_beats: Array.from({ length: totalFrames }, () => 0),
+    frame_onsets: Array.from({ length: totalFrames }, () => 0),
+  };
+  const layoutByPage: Record<number, PageLayout> = {
+    1: {
+      page: 1,
+      source: 'detected',
+      systems: [
+        { system_index: 0, top: 0.12, bottom: 0.28, left: 0.10, right: 0.90, barlines: [0.10, 0.32, 0.52, 0.71, 0.90] },
+        { system_index: 1, top: 0.38, bottom: 0.54, left: 0.10, right: 0.90, barlines: [0.10, 0.30, 0.50, 0.70, 0.90] },
+        { system_index: 2, top: 0.64, bottom: 0.80, left: 0.10, right: 0.90, barlines: [0.10, 0.38, 0.64, 0.90] },
+      ],
+    },
+  };
+
+  // Measure 9 starts at frame 8 * 20 = 160 -> must land at start of system 2 (index 2)
+  const atM9 = resolveVisualProgress({
+    currentPage: 1,
+    totalPages: 1,
+    turnMode: 'single',
+    viewProgress: 160 / totalFrames,
+    followMode: 'dtw',
+    pack,
+    cursorFrameFloat: 160,
+    layoutByPage,
+  });
+  assert.equal(atM9.activeSystemIndex, 2, `expected M9 on system index 2, got ${atM9.activeSystemIndex}`);
+  assert.equal(atM9.withinSystemProgress, 0, `expected start of system 2, got ${atM9.withinSystemProgress}`);
+});

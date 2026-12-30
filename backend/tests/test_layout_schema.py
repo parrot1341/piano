@@ -35,6 +35,7 @@ class TestLayoutSchema(unittest.TestCase):
                             right=0.92,
                             start_measure=1,
                             end_measure=4,
+                            barlines=[0.12, 0.35, 0.56, 0.74, 0.92],
                         ),
                         SystemBoxSchema(
                             system_index=1,
@@ -50,14 +51,16 @@ class TestLayoutSchema(unittest.TestCase):
         self.assertEqual(payload.layout_version, 1)
         out = ScoreLayoutOut(
             score_id=42,
-            layout_version=2,
+            layout_version=3,
             page_count=payload.page_count,
             pages=payload.pages,
         )
         self.assertEqual(out.score_id, 42)
-        self.assertEqual(out.layout_version, 2)
+        self.assertEqual(out.layout_version, 3)
         self.assertEqual(out.pages[0].systems[0].start_measure, 1)
+        self.assertEqual(out.pages[0].systems[0].barlines, [0.12, 0.35, 0.56, 0.74, 0.92])
         self.assertIsNone(out.pages[0].systems[1].start_measure)
+        self.assertIsNone(out.pages[0].systems[1].barlines)
 
     def test_invalid_coordinates_rejected(self):
         with self.assertRaises(ValidationError):

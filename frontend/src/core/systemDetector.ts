@@ -98,6 +98,99 @@ function countVerticalBridges(
   return clusters;
 }
 
+function detectSystemBarlines(
+  isInk: Uint8Array,
+  width: number,
+  grp: RawStaff[],
+  leftPx: number,
+  rightPx: number,
+  smoothR: number
+): number[] | undefined {
+  const sysW = rightPx - leftPx;
+  if (sysW < 24 || grp.length === 0) return undefined;
+
+  const first = grp[0];
+  const last = grp[grp.length - 1];
+  const scanTop = Math.min(first.bottom, first.top + smoothR);
+  const scanBot = Math.max(last.top, last.bottom - smoothR);
+  const fullH = scanBot - scanTop + 1;
+  if (fullH < 8) return undefined;
+
+  const isMulti = grp.length >= 2;
+  const gapTop = isMulti ? Math.max(scanTop, first.bottom + 1) : 0;
+  const gapBot = isMulti ? Math.min(scanBot, last.top - 1) : -1;
+  const useGap = isMulti && gapBot - gapTop >= 4;
+  const gapH = useGap ? gapBot - gapTop + 1 : 0;
+
+  const startX = Math.max(0, Math.floor(leftPx));
+  const endX = Math.min(width - 1, Math.ceil(rightPx));
+  const candidateXs: number[] = [];
+
+  for (let x = startX; x <= endX; x++) {
+    let fullHits = 0;
+    for (let y = scanTop; y <= scanBot; y++) {
+      const rowBase = y * width;
+      const hit =
+        isInk[rowBase + x] ||
+        (x > 0 && isInk[rowBase + x - 1]) ||
+        (x + 1 < width && isInk[rowBase + x + 1]);
+      if (hit) fullHits++;
+    }
+    const fullRatio = fullHits / fullH;
+    if (isMulti) {
+      if (fullRatio < 0.74) continue;
+      if (useGap) {
+        let gapHits = 0;
+        for (let y = gapTop; y <= gapBot; y++) {
+          const rowBase = y * width;
+          const hit =
+            isInk[rowBase + x] ||
+            (x > 0 && isInk[rowBase + x - 1]) ||
+            (x + 1 < width && isInk[rowBase + x + 1]);
+          if (hit) gapHits++;
+        }
+        if (gapHits / gapH < 0.72) continue;
+      }
+      candidateXs.push(x);
+    } else if (fullRatio >= 0.85) {
+      candidateXs.push(x);
+    }
+  }
+
+  // Cluster adjacent candidate columns (collapses double barlines & repeat bars)
+  const mergeDist = Math.max(4, Math.round(sysW * 0.025));
+  const clustered: number[] = [];
+  let cStart = 0;
+  for (let i = 1; i <= candidateXs.length; i++) {
+    if (i === candidateXs.length || candidateXs[i] - candidateXs[i - 1] > mergeDist) {
+      if (i > cStart) {
+        let sum = 0;
+        for (let k = cStart; k < i; k++) sum += candidateXs[k];
+        clustered.push(sum / (i - cStart));
+      }
+      cStart = i;
+    }
+  }
+
+  // Filter interior barlines: ignore brace/clef near left edge and closing line near right edge
+  const minFromLeft = sysW * 0.07;
+  const minFromRight = sysW * 0.04;
+  const minSpacing = sysW * 0.06;
+  const interior: number[] = [];
+  for (const cx of clustered) {
+    if (cx - leftPx < minFromLeft || rightPx - cx < minFromRight) continue;
+    if (interior.length > 0 && cx - interior[interior.length - 1] < minSpacing) {
+      interior[interior.length - 1] = (interior[interior.length - 1] + cx) * 0.5;
+    } else {
+      interior.push(cx);
+    }
+  }
+
+  const bars = [leftPx, ...interior, rightPx];
+  if (bars.length < 2 || bars.length > 17) return undefined;
+  return bars.map((bx) => round4(bx / width));
+}
+
 /**
  * Pure, DOM-free grand-staff system detector (v2) using horizontal ink projections,
  * 5-line staff periodicity checks, vertical barline/brace bridging, and outlier filtering.
@@ -385,12 +478,14 @@ export function detectPageSystems(
     const bottomPx = Math.max(...grp.map((s) => s.bottom)) + vPad;
     const leftPx = Math.min(...grp.map((s) => s.left));
     const rightPx = Math.max(...grp.map((s) => s.right));
+    const barlines = detectSystemBarlines(isInk, width, grp, leftPx, rightPx, smoothR);
     return {
       system_index: idx,
       top: round4(topPx / height),
       bottom: round4(bottomPx / height),
       left: round4(leftPx / width),
       right: round4(rightPx / width),
+      ...(barlines ? { barlines } : {}),
     };
   });
 }

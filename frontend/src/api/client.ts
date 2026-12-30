@@ -532,7 +532,11 @@ export const api = {
       { timeoutMs: 6000 }
     ),
 
-  getPracticeSummary: (params?: { tzOffsetMinutes?: number; dailyGoalMinutes?: number }) => {
+  getPracticeSummary: (params?: {
+    tzOffsetMinutes?: number;
+    dailyGoalMinutes?: number;
+    userId?: number | null;
+  }) => {
     const tzOffsetMinutes =
       params?.tzOffsetMinutes ?? -new Date().getTimezoneOffset();
     const dailyGoalMinutes = params?.dailyGoalMinutes ?? 15;
@@ -540,6 +544,9 @@ export const api = {
       tz_offset_minutes: String(tzOffsetMinutes),
       daily_goal_minutes: String(dailyGoalMinutes),
     });
+    if (typeof params?.userId === 'number' && params.userId > 0) {
+      qs.set('user_id', String(params.userId));
+    }
     return request<PracticeSummary>(
       `/api/sessions/summary?${qs.toString()}`,
       { cache: 'no-store' },

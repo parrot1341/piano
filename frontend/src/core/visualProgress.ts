@@ -149,6 +149,17 @@ export interface ResolveVisualProgressParams {
   splitRatio?: number;
 }
 
+function getValidBarlines(sys: SystemBox): number[] | null {
+  const bars = sys.barlines;
+  if (!Array.isArray(bars) || bars.length < 2) return null;
+  for (let i = 0; i < bars.length; i++) {
+    const v = bars[i];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1) return null;
+    if (i > 0 && v < bars[i - 1]) return null;
+  }
+  return bars;
+}
+
 /**
  * Maps real-time score-following state onto normalized on-page system coordinates
  * for L1 edge rail + L2 grand-staff highlight band & horizontal playhead cursor.
@@ -177,6 +188,8 @@ export function resolveVisualProgress(
   let activePageProgress = clampedViewProgress;
   let pageStartFrame = 0;
   let pageEndFrame = 1;
+  let pageStartMeasure = 1;
+  let pageEndMeasure = 1;
   let hasPackAnchors = false;
 
   if (followMode === 'dtw' && pack && pack.total_frames > 0) {
@@ -197,6 +210,8 @@ export function resolveVisualProgress(
     activePage = matchedAnchor.page;
     pageStartFrame = matchedAnchor.start_frame;
     pageEndFrame = Math.max(pageStartFrame + 1, matchedAnchor.end_frame);
+    pageStartMeasure = matchedAnchor.start_measure;
+    pageEndMeasure = Math.max(pageStartMeasure, matchedAnchor.end_measure);
     activePageProgress = clamp01((frameClamped - pageStartFrame) / (pageEndFrame - pageStartFrame));
     hasPackAnchors = true;
   } else if (turnMode === 'spread' && clampedCurrentPage < safePages) {
@@ -216,6 +231,10 @@ export function resolveVisualProgress(
   // Check if systems carry valid monotonic start_measure calibration for DTW frame mapping
   let activeSystemIndex = 0;
   let withinSystemProgress = 0;
+  let segStartFrame = pageStartFrame;
+  let segEndFrame = pageEndFrame;
+  let activeSysStartMeasure: number | null = null;
+  let activeSysEndMeasure: number | null = null;
 
   const hasValidMeasureStarts =
     hasPackAnchors &&
@@ -226,7 +245,33 @@ export function resolveVisualProgress(
       (s, idx) => idx === 0 || (s.start_measure as number) >= (systems[idx - 1].start_measure as number)
     );
 
-  if (hasValidMeasureStarts && pack) {
+  // When not manually calibrated, try deriving system measure counts from detected barlines
+  const detectedBarArrays = systems.map((s) => getValidBarlines(s));
+  const detectedBarCounts = detectedBarArrays.map((b) => (b && b.length >= 2 ? b.length - 1 : 0));
+  const allHaveDetectedBars = systemCount >= 1 && detectedBarCounts.every((c) => c >= 1);
+  const totalDetectedBars = detectedBarCounts.reduce((acc, c) => acc + c, 0);
+  const pageMeasureCount = Math.max(1, pageEndMeasure - pageStartMeasure + 1);
+  const hasAutoMeasureStarts =
+    !hasValidMeasureStarts &&
+    hasPackAnchors &&
+    pack !== null &&
+    allHaveDetectedBars &&
+    totalDetectedBars === pageMeasureCount;
+
+  if ((hasValidMeasureStarts || hasAutoMeasureStarts) && pack) {
+    const sysStartMeasures: number[] = [];
+    if (hasValidMeasureStarts) {
+      for (let i = 0; i < systemCount; i++) {
+        sysStartMeasures.push(systems[i].start_measure as number);
+      }
+    } else {
+      let curM = pageStartMeasure;
+      for (let i = 0; i < systemCount; i++) {
+        sysStartMeasures.push(curM);
+        curM += detectedBarCounts[i];
+      }
+    }
+
     const frameClamped = Math.max(pageStartFrame, Math.min(pageEndFrame, cursorFrameFloat));
     const sysStartFrames: number[] = [];
     for (let i = 0; i < systemCount; i++) {
@@ -235,7 +280,7 @@ export function resolveVisualProgress(
       } else {
         const sf = firstFrameForMeasure(
           pack.frame_measures,
-          systems[i].start_measure as number,
+          sysStartMeasures[i],
           pageStartFrame,
           pageEndFrame
         );
@@ -247,15 +292,29 @@ export function resolveVisualProgress(
     for (let i = 0; i < systemCount; i++) {
       if (frameClamped >= sysStartFrames[i]) activeSystemIndex = i;
     }
-    const segStart = sysStartFrames[activeSystemIndex];
-    const segEnd =
+    segStartFrame = sysStartFrames[activeSystemIndex];
+    segEndFrame =
       activeSystemIndex + 1 < systemCount
         ? sysStartFrames[activeSystemIndex + 1]
         : pageEndFrame;
-    withinSystemProgress = clamp01((frameClamped - segStart) / Math.max(1, segEnd - segStart));
+    withinSystemProgress = clamp01(
+      (frameClamped - segStartFrame) / Math.max(1, segEndFrame - segStartFrame)
+    );
+    activeSysStartMeasure = sysStartMeasures[activeSystemIndex];
+    if (activeSystemIndex + 1 < systemCount) {
+      activeSysEndMeasure = Math.max(
+        activeSysStartMeasure,
+        sysStartMeasures[activeSystemIndex + 1] - 1
+      );
+    } else {
+      activeSysEndMeasure = Math.max(activeSysStartMeasure, pageEndMeasure);
+    }
   } else {
-    // Width-weighted proportional distribution across detected systems
-    const weights = systems.map((sys) => Math.max(0.15, sys.right - sys.left));
+    // Prefer detected barline counts as system weights when available, else visual widths
+    const weights =
+      allHaveDetectedBars && totalDetectedBars > 0
+        ? detectedBarCounts
+        : systems.map((sys) => Math.max(0.15, sys.right - sys.left));
     const totalW = weights.reduce((acc, w) => acc + w, 0) || 1;
     let cum = 0;
     activeSystemIndex = systemCount - 1;
@@ -274,9 +333,62 @@ export function resolveVisualProgress(
   const systemBox = systems[activeSystemIndex];
   const boxW = Math.max(0.05, systemBox.right - systemBox.left);
   const clefPad = Math.min(0.055, boxW * 0.08);
-  const playStart = systemBox.left + clefPad;
-  const playEnd = Math.max(playStart + 0.02, systemBox.right - 0.008);
-  const playheadX = Number((playStart + withinSystemProgress * (playEnd - playStart)).toFixed(4));
+  const activeBars = detectedBarArrays[activeSystemIndex];
+  let playheadX: number;
+
+  if (activeBars && activeBars.length >= 3) {
+    const barCount = activeBars.length - 1;
+    let barIdx = 0;
+    let inBarFrac = 0;
+
+    const sysMeasureCount =
+      activeSysStartMeasure !== null && activeSysEndMeasure !== null
+        ? activeSysEndMeasure - activeSysStartMeasure + 1
+        : 0;
+
+    if (
+      hasPackAnchors &&
+      pack &&
+      activeSysStartMeasure !== null &&
+      sysMeasureCount === barCount &&
+      segEndFrame > segStartFrame
+    ) {
+      const safeStart = Math.max(0, Math.min(pack.frame_measures.length - 1, segStartFrame));
+      const safeEnd = Math.max(safeStart, Math.min(pack.frame_measures.length - 1, segEndFrame - 1));
+      const curFrameIdx = Math.max(safeStart, Math.min(safeEnd, Math.floor(cursorFrameFloat)));
+      const curMeasure = pack.frame_measures[curFrameIdx] ?? activeSysStartMeasure;
+
+      let mStartF = curFrameIdx;
+      while (mStartF > safeStart && pack.frame_measures[mStartF - 1] === curMeasure) {
+        mStartF--;
+      }
+      let mEndF = curFrameIdx + 1;
+      while (mEndF <= safeEnd && pack.frame_measures[mEndF] === curMeasure) {
+        mEndF++;
+      }
+
+      barIdx = Math.max(0, Math.min(barCount - 1, curMeasure - activeSysStartMeasure));
+      inBarFrac = clamp01((cursorFrameFloat - mStartF) / Math.max(1, mEndF - mStartF));
+    } else {
+      const scaled = withinSystemProgress * barCount;
+      barIdx = Math.max(0, Math.min(barCount - 1, Math.floor(scaled)));
+      inBarFrac = clamp01(scaled - barIdx);
+    }
+
+    const rawL = activeBars[barIdx];
+    const rawR = activeBars[barIdx + 1];
+    const segSpan = Math.max(0.01, rawR - rawL);
+    const barStart =
+      barIdx === 0
+        ? Math.min(rawR - 0.008, rawL + Math.min(clefPad, segSpan * 0.35))
+        : Math.min(rawR - 0.006, rawL + 0.004);
+    const barEnd = Math.max(barStart + 0.006, rawR - 0.004);
+    playheadX = Number((barStart + inBarFrac * (barEnd - barStart)).toFixed(4));
+  } else {
+    const playStart = systemBox.left + clefPad;
+    const playEnd = Math.max(playStart + 0.02, systemBox.right - 0.008);
+    playheadX = Number((playStart + withinSystemProgress * (playEnd - playStart)).toFixed(4));
+  }
 
   let nextCue: { page: number; systemBox: SystemBox } | null = null;
   if (withinSystemProgress >= 0.8) {

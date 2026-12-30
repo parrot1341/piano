@@ -255,6 +255,12 @@ def compute_practice_summary(
         if started_iso and started_iso > entry["last_practiced_at"]:
             entry["last_practiced_at"] = started_iso
 
+        uid = row.get("user_id")
+        try:
+            norm_uid = int(uid) if uid is not None else None
+        except (TypeError, ValueError):
+            norm_uid = None
+
         normalized.append(
             {
                 "id": int(row.get("id") or 0),
@@ -266,6 +272,9 @@ def compute_practice_summary(
                 "duration_seconds": dur,
                 "xp": sess_xp,
                 "metrics": metrics,
+                "user_id": norm_uid,
+                "username": str(row.get("username") or ""),
+                "user_display_name": str(row.get("user_display_name") or ""),
                 "_sort_ts": started_dt.timestamp() if started_dt else 0.0,
             }
         )
@@ -512,6 +521,9 @@ def compute_practice_summary(
             "duration_seconds": item["duration_seconds"],
             "xp": item["xp"],
             "metrics": item["metrics"],
+            "user_id": item["user_id"],
+            "username": item["username"],
+            "user_display_name": item["user_display_name"],
         }
         for item in normalized[:30]
     ]
@@ -541,3 +553,73 @@ def compute_practice_summary(
         "top_scores": top_scores,
         "recent_sessions": recent_sessions,
     }
+
+
+def compute_users_practice_overview(
+    users_meta: list[dict[str, Any]],
+    session_rows: list[dict[str, Any]],
+    now_utc: datetime | None = None,
+    tz_offset_minutes: int = 0,
+    daily_goal_minutes: int = 15,
+) -> list[dict[str, Any]]:
+    """Build per-user practice overview cards for all non-admin accounts."""
+    non_admin_users = [u for u in users_meta if str(u.get("role") or "") != "admin"]
+    allowed_ids = {int(u["id"]) for u in non_admin_users}
+
+    rows_by_uid: dict[int, list[dict[str, Any]]] = {uid: [] for uid in allowed_ids}
+    for row in session_rows:
+        uid = row.get("user_id")
+        try:
+            uid_int = int(uid) if uid is not None else -1
+        except (TypeError, ValueError):
+            continue
+        if uid_int in rows_by_uid:
+            rows_by_uid[uid_int].append(row)
+
+    overview: list[dict[str, Any]] = []
+    for u in non_admin_users:
+        uid = int(u["id"])
+        u_rows = rows_by_uid.get(uid, [])
+        u_summary = compute_practice_summary(
+            u_rows,
+            now_utc=now_utc,
+            tz_offset_minutes=tz_offset_minutes,
+            daily_goal_minutes=daily_goal_minutes,
+            rest_weekdays=u.get("rest_weekdays"),
+            stored_frozen_dates=u.get("stored_frozen_dates"),
+        )
+        xp_info = u_summary.get("xp", {})
+        recent = u_summary.get("recent_sessions", [])
+        last_practiced_at = str(recent[0]["started_at"]) if recent else ""
+        overview.append(
+            {
+                "user_id": uid,
+                "username": str(u.get("username") or ""),
+                "display_name": str(u.get("display_name") or ""),
+                "is_active": bool(u.get("is_active", True)),
+                "total_sessions": int(u_summary["total_sessions"]),
+                "total_duration_seconds": int(u_summary["total_duration_seconds"]),
+                "today_duration_seconds": int(u_summary["today_duration_seconds"]),
+                "today_sessions": int(u_summary["today_sessions"]),
+                "last_7_days_duration_seconds": int(u_summary["last_7_days_duration_seconds"]),
+                "last_7_days_sessions": int(u_summary["last_7_days_sessions"]),
+                "streak_days": int(u_summary["streak_days"]),
+                "practiced_today": bool(u_summary["practiced_today"]),
+                "streak_status": str(u_summary["streak_status"]),
+                "level": int(xp_info.get("level", 1)),
+                "level_title": str(xp_info.get("level_title", "启蒙琴童")),
+                "total_xp": int(xp_info.get("total_xp", 0)),
+                "last_practiced_at": last_practiced_at,
+            }
+        )
+
+    overview.sort(
+        key=lambda item: (
+            item["today_duration_seconds"],
+            item["last_7_days_duration_seconds"],
+            item["total_duration_seconds"],
+            item["last_practiced_at"],
+        ),
+        reverse=True,
+    )
+    return overview

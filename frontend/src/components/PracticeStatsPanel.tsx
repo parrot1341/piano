@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import {
   Archive,
+  ArrowLeft,
   Award,
   Calendar,
   CheckCircle2,
@@ -17,6 +18,7 @@ import {
   TrendingUp,
   Trophy,
   Upload,
+  Users,
   Zap,
 } from 'lucide-react';
 import { api } from '../api/client';
@@ -32,6 +34,9 @@ interface PracticeStatsPanelProps {
   dailyGoalMinutes: number;
   scores: Score[];
   username?: string;
+  isAdminView?: boolean;
+  selectedUserId?: number | null;
+  onSelectUserId?: (userId: number | null) => void;
   onAfterPersonalRestore?: (restoredGoalMinutes?: number | null) => Promise<void>;
   onChangeDailyGoal: (minutes: number) => void;
   onRefresh: () => void;
@@ -106,6 +111,9 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
   dailyGoalMinutes,
   scores,
   username,
+  isAdminView = false,
+  selectedUserId = null,
+  onSelectUserId,
   onAfterPersonalRestore,
   onChangeDailyGoal,
   onRefresh,
@@ -122,7 +130,7 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleToggleRestDay = async (weekday: number) => {
-    if (isOffline || restSaving || !summary?.streak_protection) return;
+    if (isAdminView || isOffline || restSaving || !summary?.streak_protection) return;
     const current = summary.streak_protection.rest_weekdays;
     const maxDays = summary.streak_protection.max_rest_weekdays || 2;
     let next: number[];
@@ -273,19 +281,34 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
     );
   })();
 
+  const otherUsers = summary?.other_users ?? [];
+  const isAllOtherUsers = isAdminView && (selectedUserId === null || summary?.scope_mode === 'all_other_users');
+  const isSingleUserAdmin = isAdminView && !isAllOtherUsers && summary?.scope_mode === 'single_user';
+
   return (
     <div className="space-y-3.5">
       {/* Header */}
-      <div className="flex items-center justify-between">
-        <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
-          <Flame className="w-4 h-4 text-orange-400" />
-          练琴成长中心
-        </h3>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-200 truncate">
+            {isAdminView ? (
+              <Users className="w-4 h-4 text-sky-400 shrink-0" />
+            ) : (
+              <Flame className="w-4 h-4 text-orange-400 shrink-0" />
+            )}
+            <span>{isAdminView ? '其他用户练琴数据' : '练琴成长中心'}</span>
+          </h3>
+          {isAdminView && (
+            <span className="px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-sky-500/15 border border-sky-400/35 text-sky-200 shrink-0">
+              管理员只读视角
+            </span>
+          )}
+        </div>
         <button
           type="button"
           disabled={isOffline || loading}
           onClick={onRefresh}
-          className="inline-flex items-center gap-1 text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 disabled:opacity-40"
+          className="inline-flex items-center gap-1 text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 disabled:opacity-40 shrink-0"
         >
           {loading ? (
             <Loader2 className="w-3 h-3 animate-spin" />
@@ -295,6 +318,63 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
           刷新
         </button>
       </div>
+
+      {isAdminView && (
+        <div className="rounded-xl bg-sky-500/10 border border-sky-400/30 p-2.5 space-y-2">
+          <p className="text-[11px] text-sky-100/90 leading-relaxed">
+            管理员账号不记录个人练琴数据，此处汇总展示所有其他用户的演奏情况。
+          </p>
+          {otherUsers.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => onSelectUserId?.(null)}
+                className={`px-2.5 py-1 rounded-full text-[10px] font-medium transition-colors ${
+                  selectedUserId === null
+                    ? 'bg-sky-400 text-slate-950 font-semibold'
+                    : 'bg-slate-800/85 text-slate-300 hover:bg-slate-700'
+                }`}
+              >
+                全部用户 ({otherUsers.length})
+              </button>
+              {otherUsers.map((u) => {
+                const label = u.display_name || u.username;
+                const active = selectedUserId === u.user_id;
+                return (
+                  <button
+                    key={u.user_id}
+                    type="button"
+                    onClick={() => onSelectUserId?.(u.user_id)}
+                    className={`px-2.5 py-1 rounded-full text-[10px] font-medium transition-colors ${
+                      active
+                        ? 'bg-sky-400 text-slate-950 font-semibold'
+                        : 'bg-slate-800/85 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {isSingleUserAdmin && (
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-sky-400/20 text-[10px] text-sky-100">
+              <span className="truncate">
+                正在查看：{summary?.target_display_name || summary?.target_username}
+                {summary?.target_username ? ` (@${summary.target_username})` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={() => onSelectUserId?.(null)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800/90 text-sky-200 hover:bg-slate-700 shrink-0"
+              >
+                <ArrowLeft className="w-3 h-3" />
+                返回全部用户
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {isOffline && (
         <p className="text-xs text-amber-200/90 leading-relaxed rounded-xl bg-amber-500/10 border border-amber-500/30 p-3">
@@ -316,6 +396,65 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
         </div>
       ) : summary ? (
         <>
+          {/* Admin Member Practice Overview */}
+          {isAllOtherUsers && (
+            <div className="space-y-2">
+              <h4 className="text-[11px] font-semibold text-slate-300 inline-flex items-center gap-1">
+                <Users className="w-3.5 h-3.5 text-sky-300" />
+                成员练琴概览
+              </h4>
+              {otherUsers.length === 0 ? (
+                <p className="text-xs text-slate-400 py-4 px-3 text-center rounded-xl bg-slate-800/40 border border-slate-700/50">
+                  暂无其他普通用户账号。在「管理 → 用户管理」创建普通用户后，此处将自动汇总他们的练琴数据。
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {otherUsers.map((u) => {
+                    const displayName = u.display_name || u.username;
+                    return (
+                      <button
+                        key={u.user_id}
+                        type="button"
+                        onClick={() => onSelectUserId?.(u.user_id)}
+                        className="w-full text-left p-2.5 rounded-xl bg-slate-800/55 border border-slate-700/60 hover:bg-slate-800 hover:border-sky-400/40 transition-colors space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0 flex items-center gap-1.5">
+                            <span className="text-xs font-semibold text-slate-100 truncate">
+                              {displayName}
+                            </span>
+                            <span className="text-[10px] text-slate-400 truncate">
+                              @{u.username}
+                            </span>
+                            {!u.is_active && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-700 text-slate-400">
+                                已停用
+                              </span>
+                            )}
+                          </div>
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-orange-500/15 text-orange-300 border border-orange-400/35 tabular-nums shrink-0">
+                            <Flame
+                              className="w-3 h-3"
+                              fill={u.practiced_today ? 'currentColor' : 'none'}
+                            />
+                            {u.streak_days}天
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-[10px] text-slate-400 tabular-nums">
+                          <span>今日 {formatDurationHuman(u.today_duration_seconds)}</span>
+                          <span>近7天 {formatDurationHuman(u.last_7_days_duration_seconds)}</span>
+                          <span>
+                            累计 {formatDurationHuman(u.total_duration_seconds)} · {u.total_sessions}次
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Hero Streak & Daily Goal Ring Card */}
           <div className="rounded-2xl bg-gradient-to-br from-orange-500/15 via-slate-800/90 to-emerald-500/10 border border-orange-400/30 p-3.5 space-y-3 shadow-lg">
             <div className="flex items-center justify-between gap-3">
@@ -467,7 +606,7 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
             </div>
 
             {/* Option C Streak Protection: Freeze Cards + Fixed Weekly Rest Days */}
-            {protection && (
+            {protection && !isAllOtherUsers && (
               <div className="pt-2 border-t border-slate-700/60 space-y-2">
                 <div className="flex items-center justify-between gap-2 text-[10px]">
                   <span className="inline-flex items-center gap-1 text-sky-200 font-medium">
@@ -496,14 +635,20 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
                         <button
                           key={w.day}
                           type="button"
-                          disabled={isOffline || restSaving}
+                          disabled={isAdminView || isOffline || restSaving}
                           onClick={() => void handleToggleRestDay(w.day)}
                           className={`w-6 h-5 rounded-md text-[10px] font-medium transition-colors disabled:opacity-40 ${
                             selected
                               ? 'bg-indigo-500 text-white'
                               : 'bg-slate-800/80 text-slate-400 hover:bg-slate-700 hover:text-slate-200'
                           }`}
-                          title={selected ? `取消周${w.label}休息日` : `设周${w.label}为固定休息日`}
+                          title={
+                            isAdminView
+                              ? `周${w.label}${selected ? '（已设固定休息日）' : ''}`
+                              : selected
+                                ? `取消周${w.label}休息日`
+                                : `设周${w.label}为固定休息日`
+                          }
                         >
                           {w.label}
                         </button>
@@ -813,6 +958,11 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
                       <div className="min-w-0">
                         <p className="text-xs text-slate-100 truncate">{sess.score_title}</p>
                         <p className="text-[10px] text-slate-400 flex items-center gap-1.5 mt-0.5 flex-wrap">
+                          {(sess.user_display_name || sess.username) && (
+                            <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/30 text-sky-200 font-medium leading-none">
+                              {sess.user_display_name || sess.username}
+                            </span>
+                          )}
                           <span>{dateText}</span>
                           <span>{mode}</span>
                           {avgConf !== null && avgConf > 0 && (
@@ -845,7 +995,7 @@ export const PracticeStatsPanel: React.FC<PracticeStatsPanelProps> = ({
         </>
       ) : null}
 
-      {!isOffline && (
+      {!isOffline && !isAdminView && (
         <div className="rounded-2xl bg-slate-800/55 border border-slate-700/70 p-3 space-y-2">
           <div className="flex items-center justify-between gap-2">
             <h4 className="text-[11px] font-semibold text-slate-200 inline-flex items-center gap-1.5">

@@ -113,6 +113,7 @@ from .omr_worker import (
 )
 from .practice_stats import (
     compute_practice_summary,
+    compute_users_practice_overview,
     normalize_frozen_dates,
     normalize_rest_weekdays,
 )
@@ -922,7 +923,7 @@ def get_score_layout(
 
     return ScoreLayoutOut(
         score_id=score.id,
-        layout_version=2,
+        layout_version=3,
         page_count=max(1, score.page_count or 1),
         pages=[],
     )
@@ -951,6 +952,13 @@ def update_score_layout(
                     status_code=400,
                     detail=f"第 {page_item.page} 页第 {sys_box.system_index + 1} 行坐标无效：right 必须大于 left",
                 )
+            if sys_box.barlines is not None:
+                for bx in sys_box.barlines:
+                    if not (0.0 <= bx <= 1.0):
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"第 {page_item.page} 页第 {sys_box.system_index + 1} 行小节线坐标无效：必须在 0..1 之间",
+                        )
 
     sorted_pages = []
     for page_item in sorted(payload.pages, key=lambda p: p.page):
@@ -2580,6 +2588,18 @@ def create_practice_session(
     if not score or not _can_view_score(score, current_user):
         raise HTTPException(status_code=404, detail="乐谱不存在或无权访问")
 
+    if current_user.role == "admin":
+        now = datetime.now(timezone.utc)
+        return PracticeSessionOut(
+            id=0,
+            score_id=payload.score_id,
+            user_id=current_user.id,
+            started_at=now,
+            ended_at=now,
+            duration_seconds=0,
+            metrics_json="{}",
+        )
+
     session = PracticeSession(
         user_id=current_user.id,
         score_id=payload.score_id,
@@ -2601,13 +2621,23 @@ def list_my_sessions(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    rows = (
-        db.query(PracticeSession)
-        .filter(PracticeSession.user_id == current_user.id)
-        .order_by(PracticeSession.started_at.desc())
-        .limit(50)
-        .all()
-    )
+    if current_user.role == "admin":
+        rows = (
+            db.query(PracticeSession)
+            .join(User, User.id == PracticeSession.user_id)
+            .filter(User.role != "admin")
+            .order_by(PracticeSession.started_at.desc())
+            .limit(50)
+            .all()
+        )
+    else:
+        rows = (
+            db.query(PracticeSession)
+            .filter(PracticeSession.user_id == current_user.id)
+            .order_by(PracticeSession.started_at.desc())
+            .limit(50)
+            .all()
+        )
     return [PracticeSessionOut.model_validate(r) for r in rows]
 
 
@@ -2615,9 +2645,114 @@ def list_my_sessions(
 def get_my_sessions_summary(
     tz_offset_minutes: int = Query(default=480, ge=-720, le=840),
     daily_goal_minutes: int = Query(default=15, ge=5, le=180),
+    user_id: int | None = Query(default=None, ge=1),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    if current_user.role == "admin":
+        non_admin_users = (
+            db.query(User)
+            .filter(User.role != "admin")
+            .order_by(User.created_at.asc())
+            .all()
+        )
+        users_by_id = {u.id: u for u in non_admin_users}
+        non_admin_ids = list(users_by_id.keys())
+
+        streak_by_uid: dict[int, UserStreakSetting] = {}
+        if non_admin_ids:
+            streak_rows = (
+                db.query(UserStreakSetting)
+                .filter(UserStreakSetting.user_id.in_(non_admin_ids))
+                .all()
+            )
+            streak_by_uid = {sr.user_id: sr for sr in streak_rows}
+
+        all_other_rows: list[dict] = []
+        if non_admin_ids:
+            raw_rows = (
+                db.query(PracticeSession, Score.title, Score.composer)
+                .outerjoin(Score, Score.id == PracticeSession.score_id)
+                .filter(PracticeSession.user_id.in_(non_admin_ids))
+                .order_by(PracticeSession.started_at.desc())
+                .limit(1000)
+                .all()
+            )
+            for sess, title, composer in raw_rows:
+                owner = users_by_id.get(sess.user_id)
+                all_other_rows.append(
+                    {
+                        "id": sess.id,
+                        "score_id": sess.score_id,
+                        "score_title": title or f"乐谱 #{sess.score_id}",
+                        "composer": composer or "",
+                        "started_at": sess.started_at,
+                        "ended_at": sess.ended_at,
+                        "duration_seconds": sess.duration_seconds,
+                        "metrics_json": sess.metrics_json,
+                        "user_id": sess.user_id,
+                        "username": owner.username if owner else "",
+                        "user_display_name": (owner.display_name or owner.username) if owner else "",
+                    }
+                )
+
+        users_meta = [
+            {
+                "id": u.id,
+                "username": u.username,
+                "display_name": u.display_name or u.username,
+                "role": u.role,
+                "is_active": u.is_active,
+                "rest_weekdays": normalize_rest_weekdays(
+                    streak_by_uid[u.id].rest_weekdays_json if u.id in streak_by_uid else []
+                ),
+                "stored_frozen_dates": normalize_frozen_dates(
+                    streak_by_uid[u.id].frozen_dates_json if u.id in streak_by_uid else []
+                ),
+            }
+            for u in non_admin_users
+        ]
+        other_users = compute_users_practice_overview(
+            users_meta,
+            all_other_rows,
+            tz_offset_minutes=tz_offset_minutes,
+            daily_goal_minutes=daily_goal_minutes,
+        )
+
+        if user_id is not None:
+            target = users_by_id.get(user_id)
+            if not target:
+                raise HTTPException(status_code=404, detail="未找到该普通用户")
+            target_rows = [r for r in all_other_rows if r["user_id"] == user_id]
+            sr = streak_by_uid.get(user_id)
+            summary = compute_practice_summary(
+                target_rows,
+                tz_offset_minutes=tz_offset_minutes,
+                daily_goal_minutes=daily_goal_minutes,
+                rest_weekdays=normalize_rest_weekdays(sr.rest_weekdays_json if sr else []),
+                stored_frozen_dates=normalize_frozen_dates(sr.frozen_dates_json if sr else []),
+            )
+            summary["scope_mode"] = "single_user"
+            summary["target_user_id"] = target.id
+            summary["target_username"] = target.username
+            summary["target_display_name"] = target.display_name or target.username
+            summary["other_users"] = other_users
+            return PracticeSummaryOut.model_validate(summary)
+
+        summary = compute_practice_summary(
+            all_other_rows,
+            tz_offset_minutes=tz_offset_minutes,
+            daily_goal_minutes=daily_goal_minutes,
+            rest_weekdays=[],
+            stored_frozen_dates=[],
+        )
+        summary["scope_mode"] = "all_other_users"
+        summary["other_users"] = other_users
+        return PracticeSummaryOut.model_validate(summary)
+
+    if user_id is not None and user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="无权查看其他用户的练琴数据")
+
     rows = (
         db.query(PracticeSession, Score.title, Score.composer)
         .outerjoin(Score, Score.id == PracticeSession.score_id)
@@ -2655,6 +2790,7 @@ def get_my_sessions_summary(
         rest_weekdays=rest_weekdays,
         stored_frozen_dates=stored_frozen,
     )
+    summary["scope_mode"] = "self"
 
     computed_frozen = summary.get("streak_protection", {}).get("frozen_dates", [])
     if computed_frozen != stored_frozen:
@@ -2678,6 +2814,9 @@ def update_my_streak_settings(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    if current_user.role == "admin":
+        raise HTTPException(status_code=400, detail="管理员账号不统计个人练琴记录，无需设置休息日")
+
     cleaned = normalize_rest_weekdays(payload.rest_weekdays)
     row = (
         db.query(UserStreakSetting)

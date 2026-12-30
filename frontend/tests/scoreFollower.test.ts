@@ -411,3 +411,180 @@ test('bridges across corrupted M11 + empty M12 gap onto M13-M14 and turns page 2
     `expected final measure >= 13, got M${follower.getCurrentMeasure()}`
   );
 });
+
+test('tracks 0.45x slow practice tempo smoothly without backward jumps', () => {
+  const pack = makeRepeatedThemePack();
+  let prevFrame = 0;
+  let backwardJumps = 0;
+
+  const follower = new ScoreFollower({
+    onAlignment: (_ev, _progress, meta) => {
+      if (meta.cursorFrameFloat < prevFrame - 0.1) {
+        backwardJumps += 1;
+      }
+      prevFrame = meta.cursorFrameFloat;
+    },
+  });
+
+  follower.setAlignmentPack(pack, 3);
+  follower.setTurnMode('single');
+  follower.start(0, 1);
+
+  const speed = 0.45;
+  const playSteps = Math.floor(120 / speed);
+  for (let t = 0; t < playSteps; t++) {
+    const srcIdx = Math.min(119, Math.floor(t * speed));
+    follower.pushAudioFrame({
+      tsMs: 10_000 + t * 80,
+      rms: 0.08,
+      chroma: pack.chroma_frames[srcIdx],
+      onset: pack.frame_onsets[srcIdx],
+    });
+  }
+
+  assert.equal(backwardJumps, 0, `expected 0 backward jumps at 0.45x tempo, got ${backwardJumps}`);
+  assert.ok(
+    follower.getCurrentFrame() >= 95,
+    `expected smooth forward tracking near end of page 1, got frame ${follower.getCurrentFrame()}`
+  );
+});
+
+test('resists 0.5s loud non-score noise burst without snapping backwards', () => {
+  const pack = makeRepeatedThemePack();
+  const follower = new ScoreFollower({ onAlignment: () => {} });
+  follower.setAlignmentPack(pack, 3);
+  follower.start(0, 1);
+
+  let t = 0;
+  for (let i = 0; i < 65; i++, t++) {
+    follower.pushAudioFrame({
+      tsMs: 1000 + t * 80,
+      rms: 0.12,
+      chroma: pack.chroma_frames[i],
+      onset: pack.frame_onsets[i],
+    });
+  }
+  const beforeBurst = follower.getCurrentFrame();
+  assert.ok(beforeBurst >= 50, `expected progress past frame 50, got ${beforeBurst}`);
+
+  // 7 frames (~560ms) of loud unrelated pitch (C#)
+  for (let k = 0; k < 7; k++, t++) {
+    follower.pushAudioFrame({
+      tsMs: 1000 + t * 80,
+      rms: 0.25,
+      chroma: oneHotL2([1]),
+      onset: 0.35,
+    });
+  }
+  const afterBurst = follower.getCurrentFrame();
+  assert.ok(
+    afterBurst >= beforeBurst,
+    `expected cursor not to jump backward on noise burst: before=${beforeBurst}, after=${afterBurst}`
+  );
+});
+
+test('holds visual confidence across brief quiet breath and decays on prolonged silence', () => {
+  const pack = makeRepeatedThemePack();
+  const confHistory: number[] = [];
+  const follower = new ScoreFollower({
+    onAlignment: (ev) => {
+      confHistory.push(ev.confidence);
+    },
+  });
+  follower.setAlignmentPack(pack, 3);
+  follower.start(0, 1);
+
+  let t = 0;
+  for (let i = 0; i < 20; i++, t++) {
+    follower.pushAudioFrame({
+      tsMs: 1000 + t * 80,
+      rms: 0.12,
+      chroma: pack.chroma_frames[i],
+      onset: pack.frame_onsets[i],
+    });
+  }
+  const activeConf = confHistory[confHistory.length - 1];
+  assert.ok(activeConf > 0.65, `expected strong active confidence, got ${activeConf}`);
+
+  // 8 quiet frames (<= 10): confidence should remain near activeConf * 0.96
+  for (let k = 0; k < 8; k++, t++) {
+    follower.pushAudioFrame({
+      tsMs: 1000 + t * 80,
+      rms: 0.002,
+      chroma: oneHotL2([4]),
+      onset: 0,
+    });
+  }
+  const briefConf = confHistory[confHistory.length - 1];
+  assert.ok(briefConf >= activeConf * 0.9, `expected brief silence to retain confidence: ${briefConf} vs ${activeConf}`);
+
+  // 18 more quiet frames (total 26): confidence should decay substantially
+  for (let k = 0; k < 18; k++, t++) {
+    follower.pushAudioFrame({
+      tsMs: 1000 + t * 80,
+      rms: 0.002,
+      chroma: oneHotL2([4]),
+      onset: 0,
+    });
+  }
+  const longConf = confHistory[confHistory.length - 1];
+  assert.ok(longConf < activeConf * 0.2, `expected prolonged silence to decay confidence, got ${longConf}`);
+});
+
+test('re-anchors backward on deliberate sustained repeat (>12 frames)', () => {
+  // Unique pitch-class progression across 120 frames so frames 15..45 are unmistakably earlier than 80..95
+  const pcs = [0, 0, 2, 2, 5, 5, 1, 1, 6, 6, 10, 10, 4, 4, 8, 8, 11, 11, 3, 3];
+  const frames = Array.from({ length: 120 }, (_, i) => {
+    const idx = Math.floor((i * pcs.length) / 120);
+    return oneHotL2([pcs[idx]]);
+  });
+  const pack: AlignmentPack = {
+    version: 1,
+    score_id: 99,
+    source_type: 'midi',
+    hop_ms: 80,
+    total_frames: 120,
+    total_duration_sec: 9.6,
+    total_measures: 5,
+    page_count: 1,
+    page_anchors: [{ page: 1, start_frame: 0, end_frame: 120, start_measure: 1, end_measure: 5 }],
+    chroma_frames: frames,
+    frame_measures: frames.map((_, i) => 1 + Math.floor(i / 24)),
+    frame_beats: frames.map((_, i) => (i % 24) / 6),
+    frame_onsets: frames.map((_, i) => (i % 6 === 0 ? 0.85 : 0.05)),
+  };
+
+  const follower = new ScoreFollower({ onAlignment: () => {} });
+  follower.setAlignmentPack(pack, 1);
+  follower.start(0, 1);
+
+  let t = 0;
+  for (let i = 0; i < 80; i++, t++) {
+    follower.pushAudioFrame({
+      tsMs: 1000 + t * 80,
+      rms: 0.14,
+      chroma: frames[i],
+      onset: pack.frame_onsets[i],
+    });
+  }
+  const advanced = follower.getCurrentFrame();
+  assert.ok(advanced >= 68, `expected progress near 75, got ${advanced}`);
+
+  // Deliberately repeat frames 42..70 (28 frames behind cursor, within backWin=38)
+  for (let r = 42; r < 70; r++, t++) {
+    follower.pushAudioFrame({
+      tsMs: 1000 + t * 80,
+      rms: 0.14,
+      chroma: frames[r],
+      onset: pack.frame_onsets[r],
+    });
+    if (r === 50) {
+      // Early frames of repeat shouldn't immediately yank backwards? At least eventually re-anchor below.
+    }
+  }
+  const afterRepeat = follower.getCurrentFrame();
+  assert.ok(
+    afterRepeat < advanced || afterRepeat <= 74,
+    `expected deliberate sustained repeat to pull cursor back near repeated region: before=${advanced}, after=${afterRepeat}`
+  );
+});

@@ -111,6 +111,7 @@ class SystemBoxSchema(BaseModel):
     right: float = Field(default=0.94, ge=0.0, le=1.0)
     start_measure: int | None = Field(default=None, ge=1)
     end_measure: int | None = Field(default=None, ge=1)
+    barlines: list[float] | None = None
 
 
 class PageLayoutSchema(BaseModel):
@@ -420,6 +421,29 @@ class PracticeRecentSessionOut(BaseModel):
     duration_seconds: int = 0
     xp: int = 0
     metrics: dict = Field(default_factory=dict)
+    user_id: int | None = None
+    username: str = ""
+    user_display_name: str = ""
+
+
+class PracticeUserOverviewOut(BaseModel):
+    user_id: int
+    username: str
+    display_name: str = ""
+    is_active: bool = True
+    total_sessions: int = 0
+    total_duration_seconds: int = 0
+    today_duration_seconds: int = 0
+    today_sessions: int = 0
+    last_7_days_duration_seconds: int = 0
+    last_7_days_sessions: int = 0
+    streak_days: int = 0
+    practiced_today: bool = False
+    streak_status: Literal["active_today", "rest_today", "at_risk", "broken"] = "broken"
+    level: int = 1
+    level_title: str = "启蒙琴童"
+    total_xp: int = 0
+    last_practiced_at: str = ""
 
 
 class PracticeDayBucketOut(BaseModel):
@@ -502,6 +526,11 @@ class PracticeAchievementOut(BaseModel):
 
 
 class PracticeSummaryOut(BaseModel):
+    scope_mode: Literal["self", "all_other_users", "single_user"] = "self"
+    target_user_id: int | None = None
+    target_username: str = ""
+    target_display_name: str = ""
+    other_users: list[PracticeUserOverviewOut] = Field(default_factory=list)
     total_sessions: int = 0
     total_duration_seconds: int = 0
     unique_scores_count: int = 0

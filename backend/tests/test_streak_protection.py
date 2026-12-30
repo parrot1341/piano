@@ -3,13 +3,24 @@ from datetime import datetime, timedelta, timezone
 
 from app.practice_stats import (
     compute_practice_summary,
+    compute_users_practice_overview,
     normalize_frozen_dates,
     normalize_rest_weekdays,
 )
+from app.schemas import PracticeSummaryOut
 
 
-def _session(sid: int, day_iso: str, duration_seconds: int = 1200, follow_mode: str = "dtw", conf: float = 0.85):
-    return {
+def _session(
+    sid: int,
+    day_iso: str,
+    duration_seconds: int = 1200,
+    follow_mode: str = "dtw",
+    conf: float = 0.85,
+    user_id: int | None = None,
+    username: str = "",
+    user_display_name: str = "",
+):
+    row = {
         "id": sid,
         "score_id": 1,
         "score_title": "BWV 846",
@@ -19,6 +30,11 @@ def _session(sid: int, day_iso: str, duration_seconds: int = 1200, follow_mode: 
         "duration_seconds": duration_seconds,
         "metrics_json": f'{{"follow_mode":"{follow_mode}","avg_confidence":{conf}}}',
     }
+    if user_id is not None:
+        row["user_id"] = user_id
+        row["username"] = username
+        row["user_display_name"] = user_display_name
+    return row
 
 
 class TestStreakProtectionOptionC(unittest.TestCase):
@@ -86,6 +102,40 @@ class TestStreakProtectionOptionC(unittest.TestCase):
         self.assertEqual(summary["streak_days"], 14)
         self.assertEqual(summary["streak_protection"]["freeze_cards_available"], 2)
         self.assertEqual(summary["streak_protection"]["xp_to_next_freeze_card"], 0)
+
+    def test_admin_overview_excludes_admin_and_validates_schema(self):
+        now_utc = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+        users_meta = [
+            {"id": 1, "username": "admin", "display_name": "管理员", "role": "admin", "is_active": True},
+            {"id": 2, "username": "alice", "display_name": "小明", "role": "user", "is_active": True},
+            {"id": 3, "username": "bob", "display_name": "小红", "role": "user", "is_active": True},
+        ]
+        rows = [
+            _session(1, "2026-12-30", duration_seconds=3600, user_id=1, username="admin", user_display_name="管理员"),
+            _session(2, "2026-12-29", duration_seconds=600, user_id=2, username="alice", user_display_name="小明"),
+            _session(3, "2026-12-30", duration_seconds=1200, user_id=3, username="bob", user_display_name="小红"),
+        ]
+        overview = compute_users_practice_overview(
+            users_meta, rows, now_utc=now_utc, tz_offset_minutes=0, daily_goal_minutes=15
+        )
+        self.assertEqual([u["username"] for u in overview], ["bob", "alice"])
+        self.assertEqual(overview[0]["today_duration_seconds"], 1200)
+        self.assertEqual(overview[0]["streak_days"], 1)
+        self.assertEqual(overview[1]["total_duration_seconds"], 600)
+
+        non_admin_rows = [r for r in rows if r["user_id"] != 1]
+        summary = compute_practice_summary(
+            non_admin_rows, now_utc=now_utc, tz_offset_minutes=0, daily_goal_minutes=15
+        )
+        self.assertEqual(summary["recent_sessions"][0]["user_id"], 3)
+        self.assertEqual(summary["recent_sessions"][0]["username"], "bob")
+        self.assertEqual(summary["recent_sessions"][0]["user_display_name"], "小红")
+        summary["scope_mode"] = "all_other_users"
+        summary["other_users"] = overview
+        validated = PracticeSummaryOut.model_validate(summary)
+        self.assertEqual(validated.scope_mode, "all_other_users")
+        self.assertEqual(len(validated.other_users), 2)
+        self.assertEqual(validated.other_users[0].username, "bob")
 
 
 if __name__ == "__main__":

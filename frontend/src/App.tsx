@@ -293,6 +293,9 @@ export default function App() {
         try {
           if (item.kind === 'library_pref') {
             await api.updateLibraryPref(item.score_id, item.patch);
+          } else if (userRef.current?.role === 'admin') {
+            remaining.shift();
+            continue;
           } else {
             await api.savePracticeSession(item.payload);
           }
@@ -1110,7 +1113,8 @@ export default function App() {
     await releaseWakeLock();
 
     // Save practice session event log (or queue offline for automatic sync on reconnect)
-    if (user && activeScore && sessionStartRef.current) {
+    // Admin accounts do not track personal practice sessions
+    if (user && user.role !== 'admin' && activeScore && sessionStartRef.current) {
       const duration = Math.round((Date.now() - sessionStartRef.current) / 1000);
       const events = eventsBufferRef.current;
       if (events.length > 0 || duration >= 5) {
@@ -1280,7 +1284,7 @@ export default function App() {
   toggleMetronomeFnRef.current = toggleMetronome;
 
   const confDotClass =
-    confidence >= 0.72
+    confidence >= 0.62
       ? 'bg-emerald-400'
       : confidence >= 0.5
       ? 'bg-amber-400'

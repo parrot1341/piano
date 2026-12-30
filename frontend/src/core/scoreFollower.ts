@@ -27,19 +27,19 @@ export interface ScoreFollowerListener {
 }
 
 const SENSITIVITY_RMS_GATE: Record<MicSensitivity, number> = {
-  high: 0.003,
-  normal: 0.008,
-  low: 0.020,
+  high: 0.0025,
+  normal: 0.005,
+  low: 0.015,
 };
 
 const GAMMA = 0.90;
-const TRANS_PENALTY = [0.012, 0.0, 0.018, 0.045] as const;
+const TRANS_PENALTY = [0.0015, 0.0, 0.014, 0.042] as const;
 const NORMAL_BACK_WIN = 38; // ~3.0s at 80ms hop
 const NORMAL_FWD_WIN = 95;  // ~7.6s at 80ms hop (<120 frames/page to avoid rondo teleport)
 const RECOVERY_BACK_WIN = 75;
 const RECOVERY_FWD_WIN = 150;
 const LOW_CONF_RECOVERY_FRAMES = 28; // ~2.2s mismatch before widening local window
-const PEDAL_HOLD_MIN_FRAMES = 6;     // ~480ms sustained decay without onset
+const PEDAL_HOLD_MIN_FRAMES = 7;     // ~560ms sustained decay without onset
 
 function l2Normalize(vec: number[]): number[] {
   let sumSq = 0;
@@ -132,6 +132,9 @@ export class ScoreFollower {
   private stagnantActiveFrames = 0;
   private stagnantAnchorFrame = 0;
   private ambientFloor = 0.003;
+  private lastActiveConfidence = 0;
+  private quietFrames = 0;
+  private backwardIntentFrames = 0;
 
   // Sustain-pedal decay guard
   private prevRms = 0;
@@ -195,6 +198,9 @@ export class ScoreFollower {
       this.cursorFrame = 0;
       this.stagnantActiveFrames = 0;
       this.stagnantAnchorFrame = 0;
+      this.lastActiveConfidence = 0;
+      this.quietFrames = 0;
+      this.backwardIntentFrames = 0;
       return;
     }
 
@@ -245,6 +251,9 @@ export class ScoreFollower {
     this.lowConfFrames = 0;
     this.stagnantActiveFrames = 0;
     this.stagnantAnchorFrame = this.cursorFrame;
+    this.lastActiveConfidence = 0;
+    this.quietFrames = 0;
+    this.backwardIntentFrames = 0;
     this.prevRms = 0;
     this.prevChroma = new Array<number>(12).fill(0);
   }
@@ -261,6 +270,9 @@ export class ScoreFollower {
     this.lowConfFrames = 0;
     this.stagnantActiveFrames = 0;
     this.stagnantAnchorFrame = 0;
+    this.lastActiveConfidence = 0;
+    this.quietFrames = 0;
+    this.backwardIntentFrames = 0;
     if (this.pack && this.pack.total_frames > 0) {
       this.seedPriorAtPage(this.currentPage);
     } else {
@@ -274,6 +286,9 @@ export class ScoreFollower {
     this.decayHoldFrames = 0;
     this.lowConfFrames = 0;
     this.stagnantActiveFrames = 0;
+    this.lastActiveConfidence = 0;
+    this.quietFrames = 0;
+    this.backwardIntentFrames = 0;
     if (this.pack && this.pack.total_frames > 0) {
       this.seedPriorAtPage(this.currentPage);
     }
@@ -359,23 +374,29 @@ export class ScoreFollower {
     }
     const effectiveGate = Math.max(baseGate, this.ambientFloor * 1.8);
 
-    const isQuiet = frame.rms < effectiveGate && liveOnset < 0.08;
+    const isQuiet = frame.rms < effectiveGate && liveOnset < 0.12;
     const chromaDiffSim = dot12(this.prevChroma, liveChroma);
 
     if (isQuiet) {
-      // Hold cursor position during pauses/silences
+      // Hold cursor position and softly preserve visual confidence during brief musical breaths
+      this.quietFrames += 1;
       this.decayHoldFrames = 0;
       this.prevRms = frame.rms;
-      this.emitDtw(frame.tsMs, liveChroma, 0.0, false, false, pack);
+      const heldConf =
+        this.quietFrames <= 10
+          ? this.lastActiveConfidence * 0.96
+          : this.lastActiveConfidence * Math.pow(0.85, this.quietFrames - 10);
+      this.emitDtw(frame.tsMs, liveChroma, clamp01(heldConf), false, false, pack);
       return;
     }
+    this.quietFrames = 0;
 
     // Sustain-pedal decay guard: decaying loudness + unchanging harmony + no new attack
     const isDecayingSameHarmony =
-      liveOnset < 0.09 &&
+      liveOnset < 0.11 &&
       this.prevRms > 0 &&
       frame.rms <= this.prevRms * 1.04 &&
-      chromaDiffSim > 0.94;
+      chromaDiffSim > 0.95;
 
     if (isDecayingSameHarmony) {
       this.decayHoldFrames += 1;
@@ -447,10 +468,12 @@ export class ScoreFollower {
       }
 
       if (j < center) {
-        const backDist = center - j;
-        if (backDist >= 4 && backDist <= 40) {
-          const skipCand = peakPrevScore - (0.22 + 0.003 * backDist);
-          if (skipCand > bestPrev) bestPrev = skipCand;
+        if (inRecovery) {
+          const backDist = center - j;
+          if (backDist >= 4 && backDist <= 40) {
+            const skipCand = peakPrevScore - (0.22 + 0.003 * backDist);
+            if (skipCand > bestPrev) bestPrev = skipCand;
+          }
         }
       } else if (j > center) {
         const fwdDist = j - center;
@@ -470,7 +493,7 @@ export class ScoreFollower {
         sim = j >= center && j <= center + 4 ? 0.54 : 0.45;
       } else {
         const rawDot = dot12(this.refChroma[j], liveChroma);
-        sim = clamp01(rawDot + 0.08 * Math.min(liveOnset, this.refOnsets[j]));
+        sim = clamp01(rawDot + 0.14 * Math.min(liveOnset, this.refOnsets[j]));
       }
       let nextScore = GAMMA * bestPrev + (1 - GAMMA) * sim;
       if (applyPinDecay && j <= center + 2) {
@@ -478,7 +501,8 @@ export class ScoreFollower {
       }
       this.scratchScores[j] = nextScore;
 
-      const penalized = nextScore - 0.0004 * Math.abs(j - this.cursorFrame);
+      const backExtra = !inRecovery && j < this.cursorFrame ? 0.004 * (this.cursorFrame - j) : 0;
+      const penalized = nextScore - 0.00045 * Math.abs(j - this.cursorFrame) - backExtra;
       if (penalized > bestPenalized) {
         bestPenalized = penalized;
         bestFrame = j;
@@ -502,14 +526,32 @@ export class ScoreFollower {
 
     if (canAdvance) {
       this.lowConfFrames = 0;
+      this.lastActiveConfidence = confidence;
       const delta = bestFrame - this.cursorFrame;
+      let effectiveDelta = delta;
+      if (!inRecovery && delta < -1.5) {
+        this.backwardIntentFrames += 1;
+        if (this.backwardIntentFrames >= 12) {
+          this.backwardIntentFrames = 0;
+          effectiveDelta = delta;
+        } else {
+          effectiveDelta = 0;
+        }
+      } else if (!inRecovery && delta < 0) {
+        effectiveDelta = 0;
+      } else {
+        this.backwardIntentFrames = 0;
+      }
       // Allow crisp forward catch-up across empty/missed measures while damping backward spikes
       const maxFwdDelta = nearEmptyGap || inRecovery ? 72 : 32;
-      const boundedDelta = Math.max(-22, Math.min(maxFwdDelta, delta));
+      const boundedDelta = Math.max(-22, Math.min(maxFwdDelta, effectiveDelta));
       const smoothing = Math.abs(boundedDelta) <= 4 ? 0.85 : 0.65;
       this.cursorFrame = Math.max(0, Math.min(n - 1, this.cursorFrame + boundedDelta * smoothing));
     } else {
       this.lowConfFrames += 1;
+      if (this.lowConfFrames >= LOW_CONF_RECOVERY_FRAMES) {
+        this.lastActiveConfidence = confidence;
+      }
     }
 
     this.emitDtw(frame.tsMs, liveChroma, confidence, true, false, pack);

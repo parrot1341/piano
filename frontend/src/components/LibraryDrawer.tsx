@@ -221,6 +221,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const [practiceSummary, setPracticeSummary] = useState<PracticeSummary | null>(null);
   const [practiceLoading, setPracticeLoading] = useState(false);
   const [practiceError, setPracticeError] = useState<string | null>(null);
+  const [selectedPracticeUserId, setSelectedPracticeUserId] = useState<number | null>(null);
   const [dailyGoalMinutes, setDailyGoalMinutes] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem('piano_daily_goal_min_v1'));
@@ -361,11 +362,17 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
     }
   };
 
-  const loadPracticeSummary = async (goalMin = dailyGoalMinutes) => {
+  const loadPracticeSummary = async (
+    goalMin = dailyGoalMinutes,
+    targetUserId: number | null = selectedPracticeUserId
+  ) => {
     setPracticeLoading(true);
     setPracticeError(null);
     try {
-      const data = await api.getPracticeSummary({ dailyGoalMinutes: goalMin });
+      const data = await api.getPracticeSummary({
+        dailyGoalMinutes: goalMin,
+        userId: user?.role === 'admin' ? targetUserId : undefined,
+      });
       setPracticeSummary(data);
     } catch (err) {
       setPracticeError(err instanceof Error ? err.message : '读取练琴统计失败');
@@ -396,11 +403,12 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
 
   useEffect(() => {
     if (open && tab === 'practice' && user && !isOffline) {
-      void loadPracticeSummary(dailyGoalMinutes);
+      void loadPracticeSummary(dailyGoalMinutes, selectedPracticeUserId);
     }
-  }, [open, tab, user, isOffline, dailyGoalMinutes]);
+  }, [open, tab, user, isOffline, dailyGoalMinutes, selectedPracticeUserId]);
 
   useEffect(() => {
+    setSelectedPracticeUserId(null);
     if (!user && (tab === 'practice' || tab === 'import' || tab === 'admin')) {
       setTab('library');
       setPwFormOpen(false);
@@ -1810,6 +1818,9 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
               dailyGoalMinutes={dailyGoalMinutes}
               scores={scores}
               username={user.username}
+              isAdminView={user.role === 'admin'}
+              selectedUserId={selectedPracticeUserId}
+              onSelectUserId={(uid) => setSelectedPracticeUserId(uid)}
               onAfterPersonalRestore={async (restoredGoalMinutes) => {
                 let targetGoal = dailyGoalMinutes;
                 if (typeof restoredGoalMinutes === 'number' && restoredGoalMinutes >= 5 && restoredGoalMinutes <= 180) {
@@ -1817,10 +1828,10 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                   handleChangeDailyGoal(restoredGoalMinutes);
                 }
                 await onRefreshScores();
-                await loadPracticeSummary(targetGoal);
+                await loadPracticeSummary(targetGoal, selectedPracticeUserId);
               }}
               onChangeDailyGoal={handleChangeDailyGoal}
-              onRefresh={() => void loadPracticeSummary(dailyGoalMinutes)}
+              onRefresh={() => void loadPracticeSummary(dailyGoalMinutes, selectedPracticeUserId)}
               onSelectScore={onSelectScore}
               onClose={onClose}
             />

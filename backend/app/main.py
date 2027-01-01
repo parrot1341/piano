@@ -923,7 +923,7 @@ def get_score_layout(
 
     return ScoreLayoutOut(
         score_id=score.id,
-        layout_version=3,
+        layout_version=4,
         page_count=max(1, score.page_count or 1),
         pages=[],
     )

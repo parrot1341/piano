@@ -865,6 +865,49 @@ def _compute_page_anchors(
     return anchors
 
 
+def _build_discrete_note_events(
+    parsed: ParsedScore, trim_offset: float, total_frames: int
+) -> list[dict[str, Any]]:
+    """Cluster nearly simultaneous note onsets (<= 35 ms) into symbolic chord events."""
+    sorted_notes = sorted(parsed.notes, key=lambda n: (n.start_sec, n.pitch))
+    events: list[dict[str, Any]] = []
+    cluster: list[NoteEvent] = []
+    cluster_start = 0.0
+
+    def flush_cluster() -> None:
+        if not cluster:
+            return
+        pitches = sorted({int(n.pitch) for n in cluster if 0 <= int(n.pitch) <= 127})
+        if not pitches:
+            return
+        first = cluster[0]
+        frame = max(
+            0,
+            min(total_frames - 1, int(round(max(0.0, cluster_start - trim_offset) / HOP_SEC))),
+        )
+        events.append(
+            {
+                "frame": frame,
+                "beat": round(max(0.0, float(first.beat)), 2),
+                "measure": max(1, int(first.measure)),
+                "pitches": pitches,
+            }
+        )
+
+    for note in sorted_notes:
+        if not cluster:
+            cluster = [note]
+            cluster_start = note.start_sec
+        elif note.start_sec - cluster_start <= 0.035:
+            cluster.append(note)
+        else:
+            flush_cluster()
+            cluster = [note]
+            cluster_start = note.start_sec
+    flush_cluster()
+    return events
+
+
 def _synthesize_pack(
     parsed: ParsedScore,
     score_id: int,
@@ -965,6 +1008,7 @@ def _synthesize_pack(
         page_count=page_count,
         page_start_measures=chosen_starts,
     )
+    events = _build_discrete_note_events(parsed, trim_offset, total_frames)
 
     return {
         "version": 1,
@@ -980,6 +1024,7 @@ def _synthesize_pack(
         "frame_measures": frame_measures,
         "frame_beats": frame_beats,
         "frame_onsets": frame_onsets,
+        "events": events,
     }
 
 
@@ -1043,7 +1088,7 @@ def _validate_and_normalize_json_pack(
     else:
         page_anchors = _compute_page_anchors(frame_measures, total_measures, pages, None)
 
-    return {
+    out: dict[str, Any] = {
         "version": 1,
         "score_id": int(score_id),
         "source_type": "json",
@@ -1058,6 +1103,33 @@ def _validate_and_normalize_json_pack(
         "frame_beats": frame_beats,
         "frame_onsets": frame_onsets,
     }
+    raw_events = raw.get("events")
+    if isinstance(raw_events, list):
+        norm_events: list[dict[str, Any]] = []
+        for ev in raw_events:
+            if not isinstance(ev, dict):
+                continue
+            pitches_raw = ev.get("pitches")
+            if not isinstance(pitches_raw, list):
+                continue
+            try:
+                pitches = sorted({int(p) for p in pitches_raw if 0 <= int(p) <= 127})
+                if not pitches:
+                    continue
+                norm_events.append(
+                    {
+                        "frame": max(0, min(total_frames - 1, int(ev.get("frame", 0)))),
+                        "beat": round(max(0.0, float(ev.get("beat", 0.0))), 2),
+                        "measure": max(1, int(ev.get("measure", 1))),
+                        "pitches": pitches,
+                    }
+                )
+            except (TypeError, ValueError):
+                continue
+        if norm_events:
+            norm_events.sort(key=lambda e: (e["frame"], e["measure"], e["beat"]))
+            out["events"] = norm_events
+    return out
 
 
 def build_alignment_pack(

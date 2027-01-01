@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Columns2,
+  Gauge,
   Library,
   Mic,
   MicOff,
@@ -21,6 +22,7 @@ import {
   setStoredToken,
 } from './api/client';
 import { AlignCalibratorModal } from './components/AlignCalibratorModal';
+import { AudioLabModal } from './components/AudioLabModal';
 import { BatchImportModal } from './components/BatchImportModal';
 import { BookSplitterModal } from './components/BookSplitterModal';
 import { LibraryDrawer } from './components/LibraryDrawer';
@@ -29,6 +31,7 @@ import { ScoreViewer } from './components/ScoreViewer';
 import { resolveKeyboardAction, shouldAcceptPedalTurn } from './core/keyboardControl';
 import { classifySyncError, countCachedScoresByScope, filterCachedScores } from './core/offlineLogic';
 import { PageTurner } from './core/pageTurner';
+import { loadStoredTuningCents, saveStoredTuningCents } from './core/pitchCalibration';
 import { ScoreFollower } from './core/scoreFollower';
 import {
   AlignmentEvent,
@@ -152,6 +155,8 @@ export default function App() {
   const [alignLoading, setAlignLoading] = useState(false);
   const [alignError, setAlignError] = useState<string | null>(null);
   const [calibratorOpen, setCalibratorOpen] = useState(false);
+  const [audioLabOpen, setAudioLabOpen] = useState(false);
+  const [tuningCents, setTuningCents] = useState<number>(() => loadStoredTuningCents());
   const [bookAnalysis, setBookAnalysis] = useState<BookAnalyzeResponse | null>(null);
   const [batchAnalysis, setBatchAnalysis] = useState<BatchAnalyzeResponse | null>(null);
 
@@ -250,7 +255,9 @@ export default function App() {
   spaceModeRef.current = spaceMode;
   metronomeSettingRef.current = metronomeSetting;
   metronomeRunningRef.current = metronomeRunning;
-  modalOpenRef.current = Boolean(drawerOpen || calibratorOpen || bookAnalysis || batchAnalysis);
+  modalOpenRef.current = Boolean(
+    drawerOpen || calibratorOpen || audioLabOpen || bookAnalysis || batchAnalysis
+  );
 
   const canEditActiveScore = Boolean(
     user && activeScore && user.role === 'admin'
@@ -1058,6 +1065,12 @@ export default function App() {
     });
   };
 
+  const handleChangeTuningCents = useCallback((next: number) => {
+    const saved = saveStoredTuningCents(next);
+    setTuningCents(saved);
+    micRef.current?.setTuningCents(saved);
+  }, []);
+
   const handleBookCommitted = async (res: BookCommitResponse) => {
     setBookAnalysis(null);
     await refreshScores();
@@ -1221,6 +1234,7 @@ export default function App() {
         },
         {
           initialGain: computeMicGain(sensitivity),
+          initialTuningCents: tuningCents,
           onEngineChange: setAudioEngine,
         }
       );
@@ -1350,6 +1364,20 @@ export default function App() {
               {followError || alignError}
             </span>
           )}
+          <button
+            type="button"
+            onClick={() => setAudioLabOpen(true)}
+            title="中央 C 钢琴校音与 iPad AI 算力测速"
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900/85 backdrop-blur border border-slate-700/80 text-slate-200 text-xs sm:text-sm font-medium shadow-lg hover:bg-slate-800 whitespace-nowrap"
+          >
+            <Gauge className="w-4 h-4 text-sky-400" />
+            <span>调音/测速</span>
+            {tuningCents !== 0 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-[10px] font-semibold tabular-nums">
+                {tuningCents > 0 ? `+${tuningCents}` : tuningCents}¢
+              </span>
+            )}
+          </button>
         </div>
       </header>
 
@@ -1634,6 +1662,16 @@ export default function App() {
         layoutByPage={layoutByPage}
         onSave={handleSaveAnchors}
         onSaveLayout={handleSaveLayout}
+      />
+
+      {/* Central-C Piano Tuner & iPad AI Compute Probe Modal */}
+      <AudioLabModal
+        open={audioLabOpen}
+        onClose={() => setAudioLabOpen(false)}
+        tuningCents={tuningCents}
+        onChangeTuningCents={handleChangeTuningCents}
+        isFollowing={isFollowing}
+        onStopFollowing={stopFollowing}
       />
     </div>
   );

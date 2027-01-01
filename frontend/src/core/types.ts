@@ -48,6 +48,13 @@ export interface PageAnchor {
   end_measure: number;
 }
 
+export interface AlignmentNoteEvent {
+  frame: number;
+  beat: number;
+  measure: number;
+  pitches: number[];
+}
+
 export interface AlignmentPack {
   version: number;
   score_id: number;
@@ -62,6 +69,7 @@ export interface AlignmentPack {
   frame_measures: number[];
   frame_beats: number[];
   frame_onsets: number[];
+  events?: AlignmentNoteEvent[] | null;
 }
 
 export interface SystemBox {
@@ -81,7 +89,7 @@ export interface PageLayout {
   systems: SystemBox[];
 }
 
-export const CURRENT_LAYOUT_VERSION = 3;
+export const CURRENT_LAYOUT_VERSION = 4;
 
 export interface ScoreLayout {
   score_id: number;

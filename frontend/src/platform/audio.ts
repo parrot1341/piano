@@ -1,18 +1,19 @@
+import { estimatePitchHps } from '../core/pitchCalibration';
 import { AudioFrame } from '../core/types';
 
 /**
  * Self-contained AudioWorkletProcessor code (plain JS, zero external deps).
  * Performs 5-tap anti-aliasing low-pass filtering + 4x downsampling (e.g. 48k -> 12k),
- * 2048-point Radix-2 FFT (~5.86 Hz/bin), per-bin noise-floor subtraction,
+ * 4096-point Radix-2 FFT (~2.93 Hz/bin at 48 kHz), per-bin noise-floor subtraction,
  * CLP log compression, half-wave rectified spectral flux onset detection,
- * and 12-dim L2-normalized Chroma output every ~80 ms.
+ * live A4 tuning compensation (cents), and 12-dim L2-normalized Chroma output every ~80 ms.
  */
 const WORKLET_SOURCE = `
 class PianoChromaProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
-    this.fftSize = 2048;
-    this.halfBins = 1024;
+    this.fftSize = 4096;
+    this.halfBins = 2048;
     this.downsampleFactor = 4;
     this.downSampleRate = sampleRate / this.downsampleFactor;
     this.hopSamples = Math.max(128, Math.round(this.downSampleRate * 0.08));
@@ -31,7 +32,7 @@ class PianoChromaProcessor extends AudioWorkletProcessor {
     this.hopEnergySum = 0;
     this.hopEnergyCount = 0;
 
-    // Precompute Hann window & FFT tables
+    // Precompute Hann window & FFT tables (4096 = 2^12)
     this.window = new Float32Array(this.fftSize);
     for (let i = 0; i < this.fftSize; i++) {
       this.window[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (this.fftSize - 1)));
@@ -42,7 +43,7 @@ class PianoChromaProcessor extends AudioWorkletProcessor {
     for (let i = 0; i < this.fftSize; i++) {
       let x = i;
       let r = 0;
-      for (let b = 0; b < 11; b++) {
+      for (let b = 0; b < 12; b++) {
         r = (r << 1) | (x & 1);
         x >>= 1;
       }
@@ -53,15 +54,37 @@ class PianoChromaProcessor extends AudioWorkletProcessor {
     this.noiseFloor = new Float32Array(this.halfBins);
     this.prevLogMag = new Float32Array(this.halfBins);
     this.binPitchClass = new Int8Array(this.halfBins);
-    this.binPitchClass.fill(-1);
     this.binWeight = new Float32Array(this.halfBins);
+    this.hasPrev = false;
+
+    const initCents =
+      options &&
+      options.processorOptions &&
+      typeof options.processorOptions.tuningCents === 'number'
+        ? options.processorOptions.tuningCents
+        : 0;
+    this.rebuildBinTables(initCents);
+
+    this.port.onmessage = (ev) => {
+      const data = ev && ev.data;
+      if (data && data.type === 'setTuning' && typeof data.cents === 'number') {
+        this.rebuildBinTables(data.cents);
+      }
+    };
+  }
+
+  rebuildBinTables(cents) {
+    const clamped = Math.max(-100, Math.min(100, Number.isFinite(cents) ? cents : 0));
+    const a4Hz = 440 * Math.pow(2, clamped / 1200);
+    this.binPitchClass.fill(-1);
+    this.binWeight.fill(0);
     const binMidi = new Int16Array(this.halfBins);
     binMidi.fill(-1);
     const semitoneCount = new Uint16Array(128);
     for (let k = 1; k < this.halfBins; k++) {
       const hz = k * this.binHz;
       if (hz >= 55 && hz <= 4200) {
-        const midi = Math.max(33, Math.min(108, Math.round(69 + 12 * Math.log2(hz / 440))));
+        const midi = Math.max(33, Math.min(108, Math.round(69 + 12 * Math.log2(hz / a4Hz))));
         binMidi[k] = midi;
         semitoneCount[midi]++;
         this.binPitchClass[k] = ((midi % 12) + 12) % 12;
@@ -78,7 +101,6 @@ class PianoChromaProcessor extends AudioWorkletProcessor {
       }
       this.binWeight[k] = regWeight / Math.max(1, semitoneCount[midi]);
     }
-    this.hasPrev = false;
   }
 
   fftInPlace() {
@@ -222,7 +244,7 @@ registerProcessor('piano-chroma-processor', PianoChromaProcessor);
 
 /**
  * Platform adapter for microphone capture on iPad Safari PWA.
- * Uses AudioWorklet (4x downsampled 2048-pt FFT, CLP log-chroma + spectral flux onset),
+ * Uses AudioWorklet (4x downsampled 4096-pt FFT, CLP log-chroma + spectral flux onset),
  * falling back automatically to high-resolution AnalyserNode (fftSize=16384).
  * Can be swapped with a native AVAudioEngine adapter when migrating to iOS/Capacitor.
  */
@@ -239,6 +261,8 @@ export class MicrophoneAdapter {
   private blobUrl: string | null = null;
   private isStopped = false;
   private gainValue = 1.0;
+  private tuningCents = 0;
+  private analyserRetune: ((cents: number) => void) | null = null;
   private activeEngine: 'worklet' | 'analyser' = 'worklet';
 
   public setGain(gain: number): void {
@@ -248,18 +272,43 @@ export class MicrophoneAdapter {
     }
   }
 
+  public setTuningCents(cents: number): void {
+    const clamped = Math.max(-100, Math.min(100, Number.isFinite(cents) ? cents : 0));
+    this.tuningCents = clamped;
+    if (this.workletNode) {
+      try {
+        this.workletNode.port.postMessage({ type: 'setTuning', cents: clamped });
+      } catch {
+        // ignore if port already closed
+      }
+    }
+    if (this.analyserRetune) {
+      this.analyserRetune(clamped);
+    }
+  }
+
   public getActiveEngine(): 'worklet' | 'analyser' {
     return this.activeEngine;
   }
 
   public async start(
     onFrame: (frame: AudioFrame) => void,
-    options?: { initialGain?: number; onEngineChange?: (engine: 'worklet' | 'analyser') => void }
+    options?: {
+      initialGain?: number;
+      initialTuningCents?: number;
+      onEngineChange?: (engine: 'worklet' | 'analyser') => void;
+    }
   ): Promise<void> {
     if (this.ctx) return;
     this.isStopped = false;
     if (options?.initialGain !== undefined) {
       this.gainValue = Math.max(0.5, Math.min(20, options.initialGain));
+    }
+    if (options?.initialTuningCents !== undefined) {
+      this.tuningCents = Math.max(
+        -100,
+        Math.min(100, Number.isFinite(options.initialTuningCents) ? options.initialTuningCents : 0)
+      );
     }
 
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
@@ -350,7 +399,9 @@ export class MicrophoneAdapter {
         if (this.isStopped) return;
 
         let receivedWorkletFrame = false;
-        const node = new AudioWorkletNode(ctx, 'piano-chroma-processor');
+        const node = new AudioWorkletNode(ctx, 'piano-chroma-processor', {
+          processorOptions: { tuningCents: this.tuningCents },
+        });
         node.port.onmessage = (event: MessageEvent<{ rms: number; chroma: number[]; onset: number }>) => {
           receivedWorkletFrame = true;
           if (this.watchdogId !== null) {
@@ -448,31 +499,40 @@ export class MicrophoneAdapter {
 
     const binHz = ctx.sampleRate / analyser.fftSize;
     const binPitchClass = new Int8Array(analyser.frequencyBinCount);
-    binPitchClass.fill(-1);
     const binWeight = new Float32Array(analyser.frequencyBinCount);
-    const binMidi = new Int16Array(analyser.frequencyBinCount);
-    binMidi.fill(-1);
-    const semitoneCount = new Uint16Array(128);
-    for (let k = 1; k < analyser.frequencyBinCount; k++) {
-      const hz = k * binHz;
-      if (hz >= 55 && hz <= 4200) {
-        const midi = Math.max(33, Math.min(108, Math.round(69 + 12 * Math.log2(hz / 440))));
-        binMidi[k] = midi;
-        semitoneCount[midi]++;
-        binPitchClass[k] = ((midi % 12) + 12) % 12;
+
+    const rebuildAnalyserBins = (cents: number) => {
+      const clamped = Math.max(-100, Math.min(100, Number.isFinite(cents) ? cents : 0));
+      const a4Hz = 440 * Math.pow(2, clamped / 1200);
+      binPitchClass.fill(-1);
+      binWeight.fill(0);
+      const binMidi = new Int16Array(analyser.frequencyBinCount);
+      binMidi.fill(-1);
+      const semitoneCount = new Uint16Array(128);
+      for (let k = 1; k < analyser.frequencyBinCount; k++) {
+        const hz = k * binHz;
+        if (hz >= 55 && hz <= 4200) {
+          const midi = Math.max(33, Math.min(108, Math.round(69 + 12 * Math.log2(hz / a4Hz))));
+          binMidi[k] = midi;
+          semitoneCount[midi]++;
+          binPitchClass[k] = ((midi % 12) + 12) % 12;
+        }
       }
-    }
-    for (let k = 1; k < analyser.frequencyBinCount; k++) {
-      const midi = binMidi[k];
-      if (midi < 0) continue;
-      let regWeight = 1.0;
-      if (midi < 36) {
-        regWeight = 0.75;
-      } else if (midi > 84) {
-        regWeight = Math.max(0.45, 1.0 - ((midi - 84) / 24) * 0.55);
+      for (let k = 1; k < analyser.frequencyBinCount; k++) {
+        const midi = binMidi[k];
+        if (midi < 0) continue;
+        let regWeight = 1.0;
+        if (midi < 36) {
+          regWeight = 0.75;
+        } else if (midi > 84) {
+          regWeight = Math.max(0.45, 1.0 - ((midi - 84) / 24) * 0.55);
+        }
+        binWeight[k] = regWeight / Math.max(1, semitoneCount[midi]);
       }
-      binWeight[k] = regWeight / Math.max(1, semitoneCount[midi]);
-    }
+    };
+
+    rebuildAnalyserBins(this.tuningCents);
+    this.analyserRetune = rebuildAnalyserBins;
 
     this.timerId = window.setInterval(() => {
       if (!this.analyser || !this.ctx) return;
@@ -532,6 +592,7 @@ export class MicrophoneAdapter {
 
   public stop(): void {
     this.isStopped = true;
+    this.analyserRetune = null;
     if (this.timerId !== null) {
       window.clearInterval(this.timerId);
       this.timerId = null;
@@ -570,5 +631,174 @@ export class MicrophoneAdapter {
       this.ctx = null;
     }
     this.analyser = null;
+  }
+}
+
+export interface PitchProbeReading {
+  rms: number;
+  levelDb: number;
+  frequencyHz: number;
+  confidence: number;
+  sampleRate: number;
+}
+
+/**
+ * Lightweight microphone pitch probe for Central-C piano calibration.
+ * Reuses iPadOS-safe synchronous AudioContext creation inside tap gestures.
+ */
+export class PitchProbeAdapter {
+  private stream: MediaStream | null = null;
+  private ctx: AudioContext | null = null;
+  private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private analyser: AnalyserNode | null = null;
+  private muteGain: GainNode | null = null;
+  private timerId: number | null = null;
+  private isStopped = false;
+
+  public async start(onReading: (reading: PitchProbeReading) => void): Promise<void> {
+    if (this.ctx) return;
+    this.isStopped = false;
+
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+      throw new Error('无法访问麦克风：请使用受信任的 HTTPS 地址打开');
+    }
+
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    this.ctx = ctx;
+    if (ctx.state !== 'running') {
+      ctx.resume().catch(() => {});
+    }
+
+    let stream: MediaStream;
+    try {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+          video: false,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      }
+    } catch (err) {
+      this.stop();
+      throw err;
+    }
+
+    if (this.isStopped) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+
+    if (ctx.state !== 'running') {
+      try {
+        await ctx.resume();
+      } catch {
+        // ignore
+      }
+    }
+
+    this.stream = stream;
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    try {
+      analyser.fftSize = 16384;
+    } catch {
+      analyser.fftSize = 8192;
+    }
+    analyser.smoothingTimeConstant = 0.15;
+
+    // Silent sink pulls audio graph reliably on WebKit
+    const muteGain = ctx.createGain();
+    muteGain.gain.value = 0;
+
+    source.connect(analyser);
+    analyser.connect(muteGain);
+    muteGain.connect(ctx.destination);
+
+    this.sourceNode = source;
+    this.analyser = analyser;
+    this.muteGain = muteGain;
+
+    const timeData = new Float32Array(analyser.fftSize);
+    const freqDb = new Float32Array(analyser.frequencyBinCount);
+    const magBuf = new Float32Array(analyser.frequencyBinCount);
+
+    this.timerId = window.setInterval(() => {
+      if (!this.analyser || !this.ctx || this.isStopped) return;
+      if (this.ctx.state !== 'running') {
+        this.ctx.resume().catch(() => {});
+      }
+
+      this.analyser.getFloatTimeDomainData(timeData);
+      const rmsStart = Math.max(0, timeData.length - 2048);
+      let sumSq = 0;
+      for (let i = rmsStart; i < timeData.length; i++) {
+        sumSq += timeData[i] * timeData[i];
+      }
+      const rms = Math.sqrt(sumSq / (timeData.length - rmsStart));
+      const levelDb = 20 * Math.log10(Math.max(1e-7, rms));
+
+      this.analyser.getFloatFrequencyData(freqDb);
+      for (let k = 0; k < freqDb.length; k++) {
+        const db = freqDb[k];
+        magBuf[k] = db > -110 ? Math.pow(10, db / 20) : 0;
+      }
+
+      const estimate = estimatePitchHps(magBuf, this.ctx.sampleRate, this.analyser.fftSize);
+      onReading({
+        rms,
+        levelDb,
+        frequencyHz: estimate.frequencyHz,
+        confidence: estimate.confidence,
+        sampleRate: this.ctx.sampleRate,
+      });
+    }, 80);
+  }
+
+  public stop(): void {
+    this.isStopped = true;
+    if (this.timerId !== null) {
+      window.clearInterval(this.timerId);
+      this.timerId = null;
+    }
+    if (this.muteGain) {
+      try {
+        this.muteGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.muteGain = null;
+    }
+    if (this.analyser) {
+      try {
+        this.analyser.disconnect();
+      } catch {
+        // ignore
+      }
+      this.analyser = null;
+    }
+    if (this.sourceNode) {
+      try {
+        this.sourceNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.sourceNode = null;
+    }
+    if (this.stream) {
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+    }
+    if (this.ctx) {
+      this.ctx.close().catch(() => {});
+      this.ctx = null;
+    }
   }
 }

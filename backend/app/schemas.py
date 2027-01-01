@@ -83,6 +83,13 @@ class PageAnchorSchema(BaseModel):
     end_measure: int
 
 
+class AlignmentNoteEventSchema(BaseModel):
+    frame: int = Field(..., ge=0)
+    beat: float = Field(..., ge=0.0)
+    measure: int = Field(..., ge=1)
+    pitches: list[int] = Field(default_factory=list)
+
+
 class AlignmentPackOut(BaseModel):
     version: int
     score_id: int
@@ -97,6 +104,7 @@ class AlignmentPackOut(BaseModel):
     frame_measures: list[int]
     frame_beats: list[float]
     frame_onsets: list[float]
+    events: list[AlignmentNoteEventSchema] | None = None
 
 
 class AlignAnchorsUpdate(BaseModel):

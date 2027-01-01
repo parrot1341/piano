@@ -35,7 +35,7 @@ const SENSITIVITY_RMS_GATE: Record<MicSensitivity, number> = {
 const GAMMA = 0.90;
 const TRANS_PENALTY = [0.0015, 0.0, 0.014, 0.042] as const;
 const NORMAL_BACK_WIN = 38; // ~3.0s at 80ms hop
-const NORMAL_FWD_WIN = 95;  // ~7.6s at 80ms hop (<120 frames/page to avoid rondo teleport)
+const NORMAL_FWD_WIN = 48;  // ~3.8s at 80ms hop (~1.9 measures, avoids rondo teleport)
 const RECOVERY_BACK_WIN = 75;
 const RECOVERY_FWD_WIN = 150;
 const LOW_CONF_RECOVERY_FRAMES = 28; // ~2.2s mismatch before widening local window
@@ -124,6 +124,7 @@ export class ScoreFollower {
   private sensitivity: MicSensitivity = 'normal';
 
   // DTW / Viterbi state
+  private refSupport: Float32Array[] = [];
   private refIsSilent: Uint8Array = new Uint8Array(0);
   private scores: Float64Array = new Float64Array(0);
   private scratchScores: Float64Array = new Float64Array(0);
@@ -135,6 +136,8 @@ export class ScoreFollower {
   private lastActiveConfidence = 0;
   private quietFrames = 0;
   private backwardIntentFrames = 0;
+  private pendingFwdTarget = -1;
+  private pendingFwdFrames = 0;
 
   // Sustain-pedal decay guard
   private prevRms = 0;
@@ -190,6 +193,7 @@ export class ScoreFollower {
     this.pack = pack;
     if (!pack || pack.total_frames <= 0 || pack.chroma_frames.length === 0) {
       this.refChroma = [];
+      this.refSupport = [];
       this.refOnsets = new Float32Array(0);
       this.refIsSilent = new Uint8Array(0);
       this.anchors = [];
@@ -201,11 +205,14 @@ export class ScoreFollower {
       this.lastActiveConfidence = 0;
       this.quietFrames = 0;
       this.backwardIntentFrames = 0;
+      this.pendingFwdTarget = -1;
+      this.pendingFwdFrames = 0;
       return;
     }
 
     const n = pack.chroma_frames.length;
     this.refIsSilent = new Uint8Array(n);
+    this.refSupport = new Array<Float32Array>(n);
     this.refChroma = pack.chroma_frames.map((row, idx) => {
       let sumSq = 0;
       for (let k = 0; k < 12; k++) {
@@ -214,9 +221,15 @@ export class ScoreFollower {
       }
       if (Math.sqrt(sumSq) <= 1e-4) {
         this.refIsSilent[idx] = 1;
+        this.refSupport[idx] = new Float32Array(12);
         return new Float32Array(12);
       }
       const norm = l2Normalize(row);
+      const sup = new Float32Array(12);
+      for (let k = 0; k < 12; k++) {
+        sup[k] = Math.min(1, (norm[k] || 0) / 0.42);
+      }
+      this.refSupport[idx] = sup;
       return Float32Array.from(norm);
     });
     this.refOnsets = new Float32Array(n);
@@ -254,6 +267,8 @@ export class ScoreFollower {
     this.lastActiveConfidence = 0;
     this.quietFrames = 0;
     this.backwardIntentFrames = 0;
+    this.pendingFwdTarget = -1;
+    this.pendingFwdFrames = 0;
     this.prevRms = 0;
     this.prevChroma = new Array<number>(12).fill(0);
   }
@@ -273,6 +288,8 @@ export class ScoreFollower {
     this.lastActiveConfidence = 0;
     this.quietFrames = 0;
     this.backwardIntentFrames = 0;
+    this.pendingFwdTarget = -1;
+    this.pendingFwdFrames = 0;
     if (this.pack && this.pack.total_frames > 0) {
       this.seedPriorAtPage(this.currentPage);
     } else {
@@ -289,6 +306,8 @@ export class ScoreFollower {
     this.lastActiveConfidence = 0;
     this.quietFrames = 0;
     this.backwardIntentFrames = 0;
+    this.pendingFwdTarget = -1;
+    this.pendingFwdFrames = 0;
     if (this.pack && this.pack.total_frames > 0) {
       this.seedPriorAtPage(this.currentPage);
     }
@@ -358,6 +377,8 @@ export class ScoreFollower {
     this.lowConfFrames = 0;
     this.stagnantActiveFrames = 0;
     this.stagnantAnchorFrame = clamped;
+    this.pendingFwdTarget = -1;
+    this.pendingFwdFrames = 0;
   }
 
   private processDtwFrame(frame: AudioFrame, pack: AlignmentPack): void {
@@ -425,15 +446,18 @@ export class ScoreFollower {
     }
     const nearEmptyGap = silentAheadCount >= 8;
 
-    // Track active stagnation so repeated chords before a bad/empty gap cannot pin the cursor forever
-    if (Math.abs(this.cursorFrame - this.stagnantAnchorFrame) <= 8) {
+    // Only accumulate stagnation when near an empty gap, in recovery, or confidence is weak (< 0.62)
+    if (
+      (nearEmptyGap || inRecovery || this.lastActiveConfidence < 0.62) &&
+      Math.abs(this.cursorFrame - this.stagnantAnchorFrame) <= 8
+    ) {
       this.stagnantActiveFrames += 1;
     } else {
       this.stagnantAnchorFrame = this.cursorFrame;
       this.stagnantActiveFrames = 0;
     }
     const allowBridge = nearEmptyGap || inRecovery || this.stagnantActiveFrames >= 24;
-    const maxFwdBridge = nearEmptyGap ? 90 : 115;
+    const maxFwdBridge = nearEmptyGap ? 90 : 110;
     const bridgeDiscount = Math.min(0.08, Math.max(0, this.stagnantActiveFrames - 24) * 0.004);
     const applyPinDecay = this.stagnantActiveFrames >= 24 && (nearEmptyGap || inRecovery);
     const pinDecay = applyPinDecay ? Math.min(0.18, (this.stagnantActiveFrames - 23) * 0.008) : 0;
@@ -452,6 +476,20 @@ export class ScoreFollower {
     for (let k = winStart; k <= winEnd; k++) {
       if (this.scores[k] > peakPrevScore) peakPrevScore = this.scores[k];
     }
+
+    const computeBaseSim = (idx: number): number => {
+      const rawDot = dot12(this.refChroma[idx], liveChroma);
+      const supRow = this.refSupport[idx];
+      let support = 0;
+      for (let k = 0; k < 12; k++) {
+        const lv = liveChroma[k] || 0;
+        support += lv * lv * (supRow[k] || 0);
+      }
+      return 0.65 * rawDot + 0.35 * support;
+    };
+
+    const localCursorSim = this.refIsSilent[center] === 1 ? 0.45 : computeBaseSim(center);
+    const allowShortSkip = inRecovery || nearEmptyGap || localCursorSim < 0.40;
 
     let bestFrame = center;
     let bestPenalized = -Infinity;
@@ -477,8 +515,8 @@ export class ScoreFollower {
         }
       } else if (j > center) {
         const fwdDist = j - center;
-        if (fwdDist >= 4 && fwdDist <= 40) {
-          const skipCand = peakPrevScore - (0.22 + 0.003 * fwdDist);
+        if (allowShortSkip && fwdDist >= 4 && fwdDist <= 28) {
+          const skipCand = peakPrevScore - (0.24 + 0.004 * fwdDist);
           if (skipCand > bestPrev) bestPrev = skipCand;
         }
         if (allowBridge && this.refIsSilent[j] === 0 && fwdDist >= 4 && fwdDist <= maxFwdBridge) {
@@ -492,8 +530,8 @@ export class ScoreFollower {
       if (this.refIsSilent[j] === 1) {
         sim = j >= center && j <= center + 4 ? 0.54 : 0.45;
       } else {
-        const rawDot = dot12(this.refChroma[j], liveChroma);
-        sim = clamp01(rawDot + 0.14 * Math.min(liveOnset, this.refOnsets[j]));
+        const baseSim = computeBaseSim(j);
+        sim = clamp01(baseSim + 0.14 * Math.min(liveOnset, this.refOnsets[j]));
       }
       let nextScore = GAMMA * bestPrev + (1 - GAMMA) * sim;
       if (applyPinDecay && j <= center + 2) {
@@ -529,8 +567,12 @@ export class ScoreFollower {
       this.lastActiveConfidence = confidence;
       const delta = bestFrame - this.cursorFrame;
       let effectiveDelta = delta;
+      let maxFwdDelta = nearEmptyGap || inRecovery ? 72 : 10;
+
       if (!inRecovery && delta < -1.5) {
         this.backwardIntentFrames += 1;
+        this.pendingFwdTarget = -1;
+        this.pendingFwdFrames = 0;
         if (this.backwardIntentFrames >= 12) {
           this.backwardIntentFrames = 0;
           effectiveDelta = delta;
@@ -538,12 +580,32 @@ export class ScoreFollower {
           effectiveDelta = 0;
         }
       } else if (!inRecovery && delta < 0) {
+        this.pendingFwdTarget = -1;
+        this.pendingFwdFrames = 0;
         effectiveDelta = 0;
       } else {
         this.backwardIntentFrames = 0;
+        // Disruptive forward jump confirmation guard (inspired by PianoScoreFollower-Web)
+        if (!nearEmptyGap && !inRecovery && delta > 14) {
+          if (this.pendingFwdTarget >= 0 && Math.abs(bestFrame - this.pendingFwdTarget) <= 10) {
+            this.pendingFwdFrames += 1;
+          } else {
+            this.pendingFwdTarget = bestFrame;
+            this.pendingFwdFrames = 1;
+          }
+          if (this.pendingFwdFrames < 3) {
+            effectiveDelta = 0;
+          } else {
+            this.pendingFwdTarget = -1;
+            this.pendingFwdFrames = 0;
+            maxFwdDelta = 28;
+          }
+        } else {
+          this.pendingFwdTarget = -1;
+          this.pendingFwdFrames = 0;
+        }
       }
-      // Allow crisp forward catch-up across empty/missed measures while damping backward spikes
-      const maxFwdDelta = nearEmptyGap || inRecovery ? 72 : 32;
+      // Allow crisp forward catch-up across empty/missed measures while damping spikes
       const boundedDelta = Math.max(-22, Math.min(maxFwdDelta, effectiveDelta));
       const smoothing = Math.abs(boundedDelta) <= 4 ? 0.85 : 0.65;
       this.cursorFrame = Math.max(0, Math.min(n - 1, this.cursorFrame + boundedDelta * smoothing));

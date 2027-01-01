@@ -160,6 +160,28 @@ function getValidBarlines(sys: SystemBox): number[] | null {
   return bars;
 }
 
+function areBarCountsPlausible(systems: SystemBox[], barCounts: number[]): boolean {
+  if (barCounts.length === 0 || barCounts.some((c) => c < 1)) return false;
+  if (systems.length >= 2) {
+    const widths = systems.map((s) => Math.max(0.15, s.right - s.left));
+    const maxW = Math.max(...widths);
+    const fullDensities: number[] = [];
+    for (let i = 0; i < systems.length; i++) {
+      if (widths[i] >= maxW * 0.75) {
+        fullDensities.push(barCounts[i] / widths[i]);
+      }
+    }
+    if (fullDensities.length >= 2) {
+      const minD = Math.min(...fullDensities);
+      const maxD = Math.max(...fullDensities);
+      if (minD > 0 && maxD / minD > 2.0) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 /**
  * Maps real-time score-following state onto normalized on-page system coordinates
  * for L1 edge rail + L2 grand-staff highlight band & horizontal playhead cursor.
@@ -249,13 +271,15 @@ export function resolveVisualProgress(
   const detectedBarArrays = systems.map((s) => getValidBarlines(s));
   const detectedBarCounts = detectedBarArrays.map((b) => (b && b.length >= 2 ? b.length - 1 : 0));
   const allHaveDetectedBars = systemCount >= 1 && detectedBarCounts.every((c) => c >= 1);
+  const plausibleBars =
+    allHaveDetectedBars && areBarCountsPlausible(systems, detectedBarCounts);
   const totalDetectedBars = detectedBarCounts.reduce((acc, c) => acc + c, 0);
   const pageMeasureCount = Math.max(1, pageEndMeasure - pageStartMeasure + 1);
   const hasAutoMeasureStarts =
     !hasValidMeasureStarts &&
     hasPackAnchors &&
     pack !== null &&
-    allHaveDetectedBars &&
+    plausibleBars &&
     totalDetectedBars === pageMeasureCount;
 
   if ((hasValidMeasureStarts || hasAutoMeasureStarts) && pack) {
@@ -310,9 +334,9 @@ export function resolveVisualProgress(
       activeSysEndMeasure = Math.max(activeSysStartMeasure, pageEndMeasure);
     }
   } else {
-    // Prefer detected barline counts as system weights when available, else visual widths
+    // Prefer plausible detected barline counts as system weights, else visual widths
     const weights =
-      allHaveDetectedBars && totalDetectedBars > 0
+      plausibleBars && totalDetectedBars > 0
         ? detectedBarCounts
         : systems.map((sys) => Math.max(0.15, sys.right - sys.left));
     const totalW = weights.reduce((acc, w) => acc + w, 0) || 1;

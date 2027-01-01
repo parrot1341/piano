@@ -38,8 +38,36 @@ export function buildFallbackSystems(count = 4): SystemBox[] {
 interface RawStaff {
   top: number;
   bottom: number;
+  staffTop: number;
+  staffBottom: number;
   left: number;
   right: number;
+}
+
+interface StaffLinePeak {
+  y: number;
+  density: number;
+}
+
+function extractStaffLinePeaks(
+  rowDensity: Float32Array,
+  top: number,
+  bottom: number,
+  minPeakDist: number
+): StaffLinePeak[] {
+  const peaks: StaffLinePeak[] = [];
+  let lastPeakY = -99999;
+  for (let y = top; y <= bottom; y++) {
+    const d = rowDensity[y];
+    if (d < 0.22) continue;
+    const prev = y > 0 ? rowDensity[y - 1] : 0;
+    const next = y + 1 < rowDensity.length ? rowDensity[y + 1] : 0;
+    if (d >= prev && d >= next && y - lastPeakY >= minPeakDist) {
+      peaks.push({ y, density: d });
+      lastPeakY = y;
+    }
+  }
+  return peaks;
 }
 
 function countStaffLinePeaks(
@@ -48,19 +76,75 @@ function countStaffLinePeaks(
   bottom: number,
   minPeakDist: number
 ): number {
-  let peaks = 0;
-  let lastPeakY = -99999;
-  for (let y = top; y <= bottom; y++) {
-    const d = rowDensity[y];
-    if (d < 0.22) continue;
-    const prev = y > 0 ? rowDensity[y - 1] : 0;
-    const next = y + 1 < rowDensity.length ? rowDensity[y + 1] : 0;
-    if (d >= prev && d >= next && y - lastPeakY >= minPeakDist) {
-      peaks++;
-      lastPeakY = y;
-    }
+  return extractStaffLinePeaks(rowDensity, top, bottom, minPeakDist).length;
+}
+
+function findTightStaffLineSpan(
+  rowDensity: Float32Array,
+  top: number,
+  bottom: number,
+  minPeakDist: number,
+  height: number
+): { staffTop: number; staffBottom: number } {
+  const allPeaks = extractStaffLinePeaks(rowDensity, top, bottom, minPeakDist);
+  if (allPeaks.length < 4) {
+    return { staffTop: top, staffBottom: bottom };
   }
-  return peaks;
+
+  let maxPeak = 0;
+  for (const p of allPeaks) {
+    if (p.density > maxPeak) maxPeak = p.density;
+  }
+  const strongThreshold = Math.max(0.28, maxPeak * 0.55);
+  const strong = allPeaks.filter((p) => p.density >= strongThreshold);
+
+  const searchWindow = (
+    peaks: StaffLinePeak[],
+    winSize: number,
+    maxGapRatio: number
+  ): { staffTop: number; staffBottom: number } | null => {
+    if (peaks.length < winSize) return null;
+    const minGapPx = height * 0.003;
+    const maxSpanPx = height * 0.075;
+    let bestScore = -Infinity;
+    let best: { staffTop: number; staffBottom: number } | null = null;
+
+    for (let i = 0; i <= peaks.length - winSize; i++) {
+      const startY = peaks[i].y;
+      const endY = peaks[i + winSize - 1].y;
+      if (endY - startY > maxSpanPx) continue;
+
+      let minGap = Infinity;
+      let maxGap = 0;
+      let valid = true;
+      let densitySum = 0;
+      for (let k = 0; k < winSize; k++) {
+        densitySum += peaks[i + k].density;
+        if (k + 1 < winSize) {
+          const g = peaks[i + k + 1].y - peaks[i + k].y;
+          if (g < minGapPx) {
+            valid = false;
+            break;
+          }
+          if (g < minGap) minGap = g;
+          if (g > maxGap) maxGap = g;
+        }
+      }
+      if (!valid || maxGap > minGap * maxGapRatio) continue;
+      const meanDensity = densitySum / winSize;
+      const score = meanDensity - 0.12 * ((maxGap - minGap) / Math.max(1, minGap));
+      if (score > bestScore) {
+        bestScore = score;
+        best = { staffTop: startY, staffBottom: endY };
+      }
+    }
+    return best;
+  };
+
+  return (
+    searchWindow(strong, 5, 1.85) ||
+    searchWindow(strong, 4, 2.2) || { staffTop: top, staffBottom: bottom }
+  );
 }
 
 function countVerticalBridges(
@@ -103,22 +187,21 @@ function detectSystemBarlines(
   width: number,
   grp: RawStaff[],
   leftPx: number,
-  rightPx: number,
-  smoothR: number
+  rightPx: number
 ): number[] | undefined {
   const sysW = rightPx - leftPx;
   if (sysW < 24 || grp.length === 0) return undefined;
 
   const first = grp[0];
   const last = grp[grp.length - 1];
-  const scanTop = Math.min(first.bottom, first.top + smoothR);
-  const scanBot = Math.max(last.top, last.bottom - smoothR);
+  const scanTop = first.staffTop;
+  const scanBot = last.staffBottom;
   const fullH = scanBot - scanTop + 1;
   if (fullH < 8) return undefined;
 
   const isMulti = grp.length >= 2;
-  const gapTop = isMulti ? Math.max(scanTop, first.bottom + 1) : 0;
-  const gapBot = isMulti ? Math.min(scanBot, last.top - 1) : -1;
+  const gapTop = isMulti ? Math.max(scanTop, first.staffBottom + 1) : 0;
+  const gapBot = isMulti ? Math.min(scanBot, last.staffTop - 1) : -1;
   const useGap = isMulti && gapBot - gapTop >= 4;
   const gapH = useGap ? gapBot - gapTop + 1 : 0;
 
@@ -138,7 +221,7 @@ function detectSystemBarlines(
     }
     const fullRatio = fullHits / fullH;
     if (isMulti) {
-      if (fullRatio < 0.74) continue;
+      if (fullRatio < 0.78) continue;
       if (useGap) {
         let gapHits = 0;
         for (let y = gapTop; y <= gapBot; y++) {
@@ -149,7 +232,7 @@ function detectSystemBarlines(
             (x + 1 < width && isInk[rowBase + x + 1]);
           if (hit) gapHits++;
         }
-        if (gapHits / gapH < 0.72) continue;
+        if (gapHits / gapH < 0.80) continue;
       }
       candidateXs.push(x);
     } else if (fullRatio >= 0.85) {
@@ -172,13 +255,23 @@ function detectSystemBarlines(
     }
   }
 
-  // Filter interior barlines: ignore brace/clef near left edge and closing line near right edge
-  const minFromLeft = sysW * 0.07;
-  const minFromRight = sysW * 0.04;
-  const minSpacing = sysW * 0.06;
+  // Anchor opening system barline past left-margin "Piano"/"Pno." label & brace if detected
+  let barOriginX = leftPx;
+  for (const cx of clustered) {
+    if (cx >= leftPx && cx <= leftPx + sysW * 0.14) {
+      barOriginX = cx;
+      break;
+    }
+  }
+  const barSpan = Math.max(1, rightPx - barOriginX);
+
+  // Filter interior barlines: ignore brace/clef near opening line and closing line near right edge
+  const minFromLeft = barSpan * 0.08;
+  const minFromRight = barSpan * 0.04;
+  const minSpacing = barSpan * 0.06;
   const interior: number[] = [];
   for (const cx of clustered) {
-    if (cx - leftPx < minFromLeft || rightPx - cx < minFromRight) continue;
+    if (cx - barOriginX < minFromLeft || rightPx - cx < minFromRight) continue;
     if (interior.length > 0 && cx - interior[interior.length - 1] < minSpacing) {
       interior[interior.length - 1] = (interior[interior.length - 1] + cx) * 0.5;
     } else {
@@ -186,7 +279,7 @@ function detectSystemBarlines(
     }
   }
 
-  const bars = [leftPx, ...interior, rightPx];
+  const bars = [barOriginX, ...interior, rightPx];
   if (bars.length < 2 || bars.length > 17) return undefined;
   return bars.map((bx) => round4(bx / width));
 }
@@ -343,11 +436,19 @@ export function detectPageSystems(
       continue;
     }
 
-    // Scan horizontal column dark pixel counts inside staff band
+    const { staffTop, staffBottom } = findTightStaffLineSpan(
+      rowDensity,
+      iv.top,
+      iv.bottom,
+      minPeakDist,
+      height
+    );
+
+    // Scan horizontal column dark pixel counts strictly inside trimmed staff-line band
     const colActive = new Uint8Array(width);
     for (let x = xMin; x < xMax; x++) {
       let dark = 0;
-      for (let y = iv.top; y <= iv.bottom; y++) {
+      for (let y = staffTop; y <= staffBottom; y++) {
         dark += isInk[y * width + x];
       }
       if (dark >= 3) colActive[x] = 1;
@@ -387,7 +488,14 @@ export function detectPageSystems(
     // Reject narrow centered blocks (titles/subtitles)
     if (sLeft > width * 0.22 && sRight < width * 0.80) continue;
 
-    staves.push({ top: iv.top, bottom: iv.bottom, left: sLeft, right: sRight });
+    staves.push({
+      top: staffTop,
+      bottom: staffBottom,
+      staffTop,
+      staffBottom,
+      left: sLeft,
+      right: sRight,
+    });
   }
 
   if (staves.length === 0) return [];
@@ -478,7 +586,7 @@ export function detectPageSystems(
     const bottomPx = Math.max(...grp.map((s) => s.bottom)) + vPad;
     const leftPx = Math.min(...grp.map((s) => s.left));
     const rightPx = Math.max(...grp.map((s) => s.right));
-    const barlines = detectSystemBarlines(isInk, width, grp, leftPx, rightPx, smoothR);
+    const barlines = detectSystemBarlines(isInk, width, grp, leftPx, rightPx);
     return {
       system_index: idx,
       top: round4(topPx / height),

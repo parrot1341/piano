@@ -506,3 +506,122 @@ test('resolveVisualProgress auto-derives unequal system measures (4+4+3=11) from
   assert.equal(atM9.activeSystemIndex, 2, `expected M9 on system index 2, got ${atM9.activeSystemIndex}`);
   assert.equal(atM9.withinSystemProgress, 0, `expected start of system 2, got ${atM9.withinSystemProgress}`);
 });
+
+test('detectPageSystems trims commentary text above System 1 and ignores Piano label before opening barline', () => {
+  const width = 600;
+  const height = 850;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  rgba.fill(250);
+  for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255;
+
+  // Two dense full-width commentary text rows directly above System 1 (y=108..126)
+  for (let x = 76; x < 548; x += 5) {
+    fillRect(rgba, width, height, x, 108, x + 3, 114, 65);
+    fillRect(rgba, width, height, x + 1, 119, x + 4, 125, 65);
+  }
+
+  // 3 grand-staff systems with "Piano"/"Pno." ink block to the left of each opening barline
+  const systemsMeta = [
+    { topY: 132, labelLeft: 42, openBarX: 88, rightX: 550 },
+    { topY: 360, labelLeft: 42, openBarX: 82, rightX: 550 },
+    { topY: 590, labelLeft: 42, openBarX: 82, rightX: 550 },
+  ];
+  const lineSpacing = 6;
+  const interStaffGap = 38;
+  for (const sys of systemsMeta) {
+    const trebleBottom = sys.topY + 4 * lineSpacing + 1;
+    const bassTop = trebleBottom + interStaffGap;
+    const bassBottom = bassTop + 4 * lineSpacing + 1;
+
+    // 5 treble lines and 5 bass lines
+    for (let l = 0; l < 5; l++) {
+      fillRect(rgba, width, height, sys.openBarX, sys.topY + l * lineSpacing, sys.rightX, sys.topY + l * lineSpacing + 1, 20);
+      fillRect(rgba, width, height, sys.openBarX, bassTop + l * lineSpacing, sys.rightX, bassTop + l * lineSpacing + 1, 20);
+    }
+
+    // Left-margin "Piano" / "Pno." label & brace ink block (must not become a phantom barline)
+    fillRect(rgba, width, height, sys.labelLeft, sys.topY + 26, sys.openBarX - 10, bassTop + 10, 45);
+    // Faint tie connecting label region at staff heights so sLeft includes labelLeft
+    fillRect(rgba, width, height, sys.labelLeft, sys.topY, sys.openBarX, sys.topY + 1, 60);
+    fillRect(rgba, width, height, sys.labelLeft, sys.topY + 6, sys.openBarX, sys.topY + 7, 60);
+    fillRect(rgba, width, height, sys.labelLeft, sys.topY + 12, sys.openBarX, sys.topY + 13, 60);
+
+    // 4 measures -> 5 barlines: opening + 3 interior + closing
+    const span = sys.rightX - sys.openBarX;
+    const barXs = [
+      sys.openBarX,
+      Math.round(sys.openBarX + span * 0.25),
+      Math.round(sys.openBarX + span * 0.5),
+      Math.round(sys.openBarX + span * 0.75),
+      sys.rightX,
+    ];
+    for (const bx of barXs) {
+      fillRect(rgba, width, height, bx, sys.topY, bx + 1, bassBottom, 20);
+    }
+  }
+
+  const systems = detectPageSystems(rgba, width, height);
+  assert.equal(systems.length, 3, `expected 3 systems, got ${systems.length}`);
+
+  // System 0 top must stay tight to y=132 (~0.155) rather than swallowing commentary at y=108 (~0.127)
+  assert.ok(
+    systems[0].top >= 0.138 && systems[0].top <= 0.165,
+    `expected sys0 top trimmed close to staff (~0.145), got ${systems[0].top}`
+  );
+  for (let i = 0; i < 3; i++) {
+    assert.ok(Array.isArray(systems[i].barlines), `sys${i} missing barlines`);
+    assert.equal(
+      systems[i].barlines!.length,
+      5,
+      `sys${i} expected 5 barlines (4 measures), got ${JSON.stringify(systems[i].barlines)}`
+    );
+  }
+});
+
+test('resolveVisualProgress rejects implausible 2+5+5=12 barline split across equal-width systems', () => {
+  const totalFrames = 293;
+  // 12 measures (~24..25 frames each)
+  const frameMeasures = Array.from({ length: totalFrames }, (_, i) =>
+    Math.min(12, 1 + Math.floor((i * 12) / totalFrames))
+  );
+  const pack: AlignmentPack = {
+    version: 1,
+    score_id: 93,
+    source_type: 'musicxml',
+    hop_ms: 80,
+    total_frames: totalFrames,
+    total_duration_sec: totalFrames * 0.08,
+    total_measures: 12,
+    page_count: 1,
+    page_anchors: [{ page: 1, start_frame: 0, end_frame: totalFrames, start_measure: 1, end_measure: 12 }],
+    chroma_frames: Array.from({ length: totalFrames }, () => new Array<number>(12).fill(0)),
+    frame_measures: frameMeasures,
+    frame_beats: Array.from({ length: totalFrames }, () => 0),
+    frame_onsets: Array.from({ length: totalFrames }, () => 0),
+  };
+  const layoutByPage: Record<number, PageLayout> = {
+    1: {
+      page: 1,
+      source: 'detected',
+      systems: [
+        { system_index: 0, top: 0.15, bottom: 0.31, left: 0.11, right: 0.90, barlines: [0.11, 0.50, 0.90] }, // 2 bars
+        { system_index: 1, top: 0.41, bottom: 0.55, left: 0.11, right: 0.90, barlines: [0.11, 0.27, 0.43, 0.59, 0.74, 0.90] }, // 5 bars
+        { system_index: 2, top: 0.67, bottom: 0.80, left: 0.11, right: 0.90, barlines: [0.11, 0.27, 0.43, 0.59, 0.74, 0.90] }, // 5 bars
+      ],
+    },
+  };
+
+  // Frame 55/293 (~18.8%) is Measure 3 -> MUST stay on System 0 (index 0), NOT jump to System 1!
+  const atM3 = resolveVisualProgress({
+    currentPage: 1,
+    totalPages: 1,
+    turnMode: 'single',
+    viewProgress: 55 / totalFrames,
+    followMode: 'dtw',
+    pack,
+    cursorFrameFloat: 55,
+    layoutByPage,
+  });
+  assert.equal(atM3.activeSystemIndex, 0, `expected M3 on system 0 despite 2+5+5 barlines, got ${atM3.activeSystemIndex}`);
+});
+

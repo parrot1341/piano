@@ -183,9 +183,21 @@ class TestAlignBuilder(unittest.TestCase):
             self.assertEqual(mxl_pack["total_measures"], 4)
             self.assertEqual(mxl_pack["page_anchors"][1]["start_measure"], 3)
 
+            # Verify Stage B discrete note events export & chord clustering
+            events = mxl_pack.get("events")
+            self.assertIsInstance(events, list)
+            self.assertGreater(len(events), 0)
+            frames = [ev["frame"] for ev in events]
+            self.assertEqual(frames, sorted(frames))
+            # Measure 1 starts with simultaneous C3 (48), C4 (60), E4 (64)
+            m1_events = [ev for ev in events if ev["measure"] == 1]
+            self.assertGreaterEqual(len(m1_events), 2)
+            self.assertEqual(m1_events[0]["pitches"], [48, 60, 64])
+
             # Reanchor to page 2 starting at measure 2 without reparsing
             reanchored = reanchor_alignment_pack(mxl_pack, page_count=2, page_start_measures=[1, 2])
             self.assertEqual(reanchored["page_anchors"][1]["start_measure"], 2)
+            self.assertEqual(reanchored["events"], events)
             self.assertLess(
                 reanchored["page_anchors"][1]["start_frame"],
                 mxl_pack["page_anchors"][1]["start_frame"],

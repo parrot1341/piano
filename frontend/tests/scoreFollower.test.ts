@@ -588,3 +588,134 @@ test('re-anchors backward on deliberate sustained repeat (>12 frames)', () => {
     `expected deliberate sustained repeat to pull cursor back near repeated region: before=${advanced}, after=${afterRepeat}`
   );
 });
+
+test('stays locked on M3 when only bass D3 is audible after slow M2 despite identical Dm harmony in M7', () => {
+  const zero = new Array<number>(12).fill(0);
+  const chroma_frames: number[][] = [];
+  const frame_measures: number[] = [];
+  const frame_beats: number[] = [];
+  const frame_onsets: number[] = [];
+
+  const pushFrame = (vec: number[], m: number, b: number, onset = 0.08) => {
+    chroma_frames.push(vec);
+    frame_measures.push(m);
+    frame_beats.push(b);
+    frame_onsets.push(onset);
+  };
+
+  // M1 (12 frames): pickup E-C-B
+  for (let i = 0; i < 12; i++) pushFrame(oneHotL2([4, 0, 11]), 1, (i / 12) * 4, i % 4 === 0 ? 0.8 : 0.05);
+  // M2 (25 frames): Am (A-E-C-B)
+  for (let i = 0; i < 25; i++) pushFrame(oneHotL2([9, 4, 0, 11]), 2, (i / 25) * 4, i % 6 === 0 ? 0.8 : 0.05);
+  // M3 (25 frames): RH C6 held over LH D3-A3-D4-E4-F4
+  for (let i = 0; i < 25; i++) {
+    if (i < 4) pushFrame(oneHotL2([0, 0, 2]), 3, (i / 25) * 4, i === 0 ? 0.9 : 0.08);
+    else if (i < 8) pushFrame(oneHotL2([0, 9]), 3, (i / 25) * 4, i === 4 ? 0.7 : 0.05);
+    else if (i < 12) pushFrame(oneHotL2([0, 2]), 3, (i / 25) * 4, i === 8 ? 0.7 : 0.05);
+    else if (i < 16) pushFrame(oneHotL2([0, 4]), 3, (i / 25) * 4, i === 12 ? 0.7 : 0.05);
+    else pushFrame(oneHotL2([5, 2, 0]), 3, (i / 25) * 4, i === 16 ? 0.8 : 0.05);
+  }
+  // M4 (25 frames): G major with D pedal
+  for (let i = 0; i < 25; i++) pushFrame(oneHotL2([7, 11, 2, 2]), 4, (i / 25) * 4, i % 6 === 0 ? 0.8 : 0.05);
+  // M5 (25 frames): C/E
+  for (let i = 0; i < 25; i++) pushFrame(oneHotL2([0, 4, 7]), 5, (i / 25) * 4, i % 6 === 0 ? 0.8 : 0.05);
+  // M6 (25 frames): Am
+  for (let i = 0; i < 25; i++) pushFrame(oneHotL2([9, 0, 4, 11]), 6, (i / 25) * 4, i % 6 === 0 ? 0.8 : 0.05);
+  // M7 (31 frames): heavy Dm (D-F-A) mirroring M3
+  for (let i = 0; i < 31; i++) pushFrame(oneHotL2([2, 2, 5, 9]), 7, (i / 31) * 4, i % 6 === 0 ? 0.8 : 0.05);
+  // M8 (25 frames): E major
+  for (let i = 0; i < 25; i++) pushFrame(oneHotL2([4, 8, 11]), 8, (i / 25) * 4, i % 6 === 0 ? 0.8 : 0.05);
+  void zero;
+
+  const pack: AlignmentPack = {
+    version: 1,
+    score_id: 93,
+    source_type: 'musicxml',
+    hop_ms: 80,
+    total_frames: chroma_frames.length,
+    total_duration_sec: chroma_frames.length * 0.08,
+    total_measures: 8,
+    page_count: 1,
+    page_anchors: [{ page: 1, start_frame: 0, end_frame: chroma_frames.length, start_measure: 1, end_measure: 8 }],
+    chroma_frames,
+    frame_measures,
+    frame_beats,
+    frame_onsets,
+  };
+
+  const follower = new ScoreFollower({ onAlignment: () => {} });
+  follower.setAlignmentPack(pack, 1);
+  follower.start(0, 1);
+
+  let t = 0;
+  // Play slow M1->M2 (~45 frames spanning frames 12..36)
+  for (let i = 0; i < 45; i++, t++) {
+    const src = 12 + Math.floor((i * 25) / 45);
+    follower.pushAudioFrame({
+      tsMs: 1000 + t * 80,
+      rms: 0.08,
+      chroma: chroma_frames[src],
+      onset: i % 6 === 0 ? 0.5 : 0.03,
+    });
+  }
+  assert.equal(follower.getCurrentMeasure(), 2);
+
+  // Play M3 slowly with pure bass D3 (no C6!) followed by A3, D4, E4, F4
+  const m3Played: Array<[number, number]> = [[2, 10], [9, 8], [2, 8], [4, 8], [5, 11]];
+  for (const [pc, count] of m3Played) {
+    for (let k = 0; k < count; k++, t++) {
+      follower.pushAudioFrame({
+        tsMs: 1000 + t * 80,
+        rms: 0.08,
+        chroma: oneHotL2([pc]),
+        onset: k === 0 ? 0.85 : 0.02,
+      });
+      assert.ok(
+        follower.getCurrentMeasure() <= 3,
+        `expected cursor not to teleport past M3 (to M${follower.getCurrentMeasure()}) at step t=${t}`
+      );
+    }
+  }
+  assert.equal(follower.getCurrentMeasure(), 3, `expected final measure M3, got M${follower.getCurrentMeasure()}`);
+});
+
+test('disruptive forward jump guard blocks 1-2 frame transient bursts matching a distant chord', () => {
+  const pcs = [0, 2, 4, 5, 7, 9, 11, 1, 3, 6];
+  const frames = Array.from({ length: 120 }, (_, i) => oneHotL2([pcs[Math.floor((i * pcs.length) / 120)]]));
+  const pack: AlignmentPack = {
+    version: 1,
+    score_id: 101,
+    source_type: 'midi',
+    hop_ms: 80,
+    total_frames: 120,
+    total_duration_sec: 9.6,
+    total_measures: 10,
+    page_count: 1,
+    page_anchors: [{ page: 1, start_frame: 0, end_frame: 120, start_measure: 1, end_measure: 10 }],
+    chroma_frames: frames,
+    frame_measures: frames.map((_, i) => 1 + Math.floor(i / 12)),
+    frame_beats: frames.map((_, i) => (i % 12) / 3),
+    frame_onsets: frames.map((_, i) => (i % 6 === 0 ? 0.85 : 0.05)),
+  };
+
+  const follower = new ScoreFollower({ onAlignment: () => {} });
+  follower.setAlignmentPack(pack, 1);
+  follower.start(0, 1);
+
+  let t = 0;
+  for (let i = 0; i < 32; i++, t++) {
+    follower.pushAudioFrame({ tsMs: 1000 + t * 80, rms: 0.14, chroma: frames[i], onset: pack.frame_onsets[i] });
+  }
+  const before = follower.getCurrentFrame();
+
+  // Inject 2-frame transient burst matching chord 28+ frames ahead (frame ~64)
+  for (let k = 0; k < 2; k++, t++) {
+    follower.pushAudioFrame({ tsMs: 1000 + t * 80, rms: 0.22, chroma: frames[64], onset: 0.9 });
+  }
+  const after = follower.getCurrentFrame();
+  assert.ok(
+    after - before <= 10,
+    `expected transient 2-frame distant burst to be blocked: before=${before}, after=${after}`
+  );
+});
+

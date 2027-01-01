@@ -103,11 +103,17 @@ export function normalizeAnchorsForPageCount(
   return anchors;
 }
 
+interface RefPitchFrame88 {
+  keys: Uint8Array;
+  weights: Float32Array;
+  norm: number;
+}
+
 /**
  * Real-time acoustic piano score follower (pure TS, zero DOM/React imports).
  *
- * - `dtw` mode: Uses 12-dim L2-normalized Chroma + Onset Discounted Forward Viterbi
- *   with causal windowing, silence gate, and sustain-pedal decay hold guard.
+ * - `dtw` mode: Uses 88-key neural events (JIT-MPE) fused with 12-dim L2-normalized Chroma + Onset
+ *   Discounted Forward Viterbi with causal windowing, silence gate, and sustain-pedal decay hold guard.
  * - `energy_fallback` mode: Preserves Phase 1 volume-based progression for PDF-only scores.
  */
 export class ScoreFollower {
@@ -126,6 +132,9 @@ export class ScoreFollower {
   // DTW / Viterbi state
   private refSupport: Float32Array[] = [];
   private refIsSilent: Uint8Array = new Uint8Array(0);
+  private refPitch88: Array<RefPitchFrame88 | null> = [];
+  private refOnset88: Uint8Array[] = [];
+  private hasRefPitch88 = false;
   private scores: Float64Array = new Float64Array(0);
   private scratchScores: Float64Array = new Float64Array(0);
   private cursorFrame = 0;
@@ -194,6 +203,9 @@ export class ScoreFollower {
     if (!pack || pack.total_frames <= 0 || pack.chroma_frames.length === 0) {
       this.refChroma = [];
       this.refSupport = [];
+      this.refPitch88 = [];
+      this.refOnset88 = [];
+      this.hasRefPitch88 = false;
       this.refOnsets = new Float32Array(0);
       this.refIsSilent = new Uint8Array(0);
       this.anchors = [];
@@ -235,6 +247,88 @@ export class ScoreFollower {
     this.refOnsets = new Float32Array(n);
     for (let i = 0; i < n; i++) {
       this.refOnsets[i] = clamp01(pack.frame_onsets[i] ?? 0);
+    }
+
+    // Build sparse 88-key MIDI 21..108 reference pitch & onset maps from discrete events
+    this.refPitch88 = new Array<RefPitchFrame88 | null>(n).fill(null);
+    this.refOnset88 = new Array<Uint8Array>(n);
+    for (let i = 0; i < n; i++) {
+      this.refOnset88[i] = new Uint8Array(0);
+    }
+    this.hasRefPitch88 = false;
+    if (Array.isArray(pack.events) && pack.events.length > 0) {
+      const sortedEvents = pack.events
+        .slice()
+        .filter((ev) => ev && Array.isArray(ev.pitches) && ev.pitches.length > 0)
+        .sort((a, b) => a.frame - b.frame);
+      const pitchMaps: Array<Map<number, number> | null> = new Array(n).fill(null);
+      const onsetSets: Array<Set<number> | null> = new Array(n).fill(null);
+
+      for (let ei = 0; ei < sortedEvents.length; ei++) {
+        const ev = sortedEvents[ei];
+        const fStart = Math.max(0, Math.min(n - 1, Math.round(ev.frame)));
+        let nextEvFrame = n - 1;
+        for (let ej = ei + 1; ej < sortedEvents.length; ej++) {
+          if (sortedEvents[ej].frame > ev.frame) {
+            nextEvFrame = Math.min(n - 1, Math.round(sortedEvents[ej].frame));
+            break;
+          }
+        }
+        const fEnd = Math.min(n - 1, fStart + 16, Math.max(fStart, nextEvFrame) + 1);
+        const validKeys: number[] = [];
+        for (const p of ev.pitches) {
+          if (p >= 21 && p <= 108) validKeys.push(p - 21);
+        }
+        if (validKeys.length === 0) continue;
+        this.hasRefPitch88 = true;
+
+        for (let f = fStart; f <= fEnd; f++) {
+          const decay = Math.pow(0.92, f - fStart);
+          let map = pitchMaps[f];
+          if (!map) {
+            map = new Map<number, number>();
+            pitchMaps[f] = map;
+          }
+          for (const k of validKeys) {
+            const prev = map.get(k) ?? 0;
+            if (decay > prev) map.set(k, decay);
+          }
+        }
+
+        for (let f = fStart; f <= Math.min(n - 1, fStart + 1); f++) {
+          let s = onsetSets[f];
+          if (!s) {
+            s = new Set<number>();
+            onsetSets[f] = s;
+          }
+          for (const k of validKeys) s.add(k);
+        }
+      }
+
+      for (let f = 0; f < n; f++) {
+        const map = pitchMaps[f];
+        if (map && map.size > 0) {
+          const keys = new Uint8Array(map.size);
+          const weights = new Float32Array(map.size);
+          let sumSq = 0;
+          let idx = 0;
+          for (const [k, w] of map.entries()) {
+            keys[idx] = k;
+            weights[idx] = w;
+            sumSq += w * w;
+            idx += 1;
+          }
+          this.refPitch88[f] = {
+            keys,
+            weights,
+            norm: Math.max(1e-6, Math.sqrt(sumSq)),
+          };
+        }
+        const os = onsetSets[f];
+        if (os && os.size > 0) {
+          this.refOnset88[f] = Uint8Array.from(os);
+        }
+      }
     }
 
     this.totalPages = Math.max(1, actualTotalPages ?? pack.page_count ?? 1);
@@ -383,9 +477,37 @@ export class ScoreFollower {
 
   private processDtwFrame(frame: AudioFrame, pack: AlignmentPack): void {
     const n = pack.total_frames;
+    const hopMs = Math.max(20, Math.min(160, frame.hopMs ?? 80));
+    const rateScale = 80 / hopMs;
+    const gammaEff = Math.pow(GAMMA, hopMs / 80);
+    const transPenalty = hopMs < 80 ? ([0.0004, 0.0, 0.011, 0.036] as const) : TRANS_PENALTY;
+    const pedalHoldMin = Math.round(PEDAL_HOLD_MIN_FRAMES * rateScale);
+    const lowConfRecoveryMin = Math.round(LOW_CONF_RECOVERY_FRAMES * rateScale);
+    const stagnantMin = Math.round(24 * rateScale);
+    const backwardMin = Math.round(12 * rateScale);
+    const pendingFwdMin = Math.max(2, Math.round(3 * rateScale));
+    const quietHoldMin = Math.round(10 * rateScale);
+
     const liveOnset = clamp01(frame.onset ?? 0);
     const liveChroma = l2Normalize(frame.chroma);
     const baseGate = SENSITIVITY_RMS_GATE[this.sensitivity];
+
+    const livePitch88 = frame.pitchProbs && frame.pitchProbs.length === 88 ? frame.pitchProbs : null;
+    const liveOnset88 = frame.onsetProbs && frame.onsetProbs.length === 88 ? frame.onsetProbs : null;
+    const useNeural88 = Boolean(this.hasRefPitch88 && livePitch88);
+    let liveNorm88 = 0;
+    let liveSum88 = 0;
+    if (useNeural88 && livePitch88) {
+      let sq = 0;
+      let sum = 0;
+      for (let k = 0; k < 88; k++) {
+        const v = livePitch88[k] || 0;
+        if (v > 0.05) sq += v * v;
+        if (v > 0.12) sum += v;
+      }
+      liveNorm88 = Math.sqrt(sq);
+      liveSum88 = sum;
+    }
 
     // Adapt ambient noise floor slowly downward and very slowly upward during quiet moments
     if (frame.rms < this.ambientFloor) {
@@ -395,7 +517,7 @@ export class ScoreFollower {
     }
     const effectiveGate = Math.max(baseGate, this.ambientFloor * 1.8);
 
-    const isQuiet = frame.rms < effectiveGate && liveOnset < 0.12;
+    const isQuiet = frame.rms < effectiveGate && liveOnset < 0.12 && (!useNeural88 || liveSum88 < 0.25);
     const chromaDiffSim = dot12(this.prevChroma, liveChroma);
 
     if (isQuiet) {
@@ -404,9 +526,9 @@ export class ScoreFollower {
       this.decayHoldFrames = 0;
       this.prevRms = frame.rms;
       const heldConf =
-        this.quietFrames <= 10
-          ? this.lastActiveConfidence * 0.96
-          : this.lastActiveConfidence * Math.pow(0.85, this.quietFrames - 10);
+        this.quietFrames <= quietHoldMin
+          ? this.lastActiveConfidence * Math.pow(0.96, hopMs / 80)
+          : this.lastActiveConfidence * Math.pow(0.85, (this.quietFrames - quietHoldMin) * (hopMs / 80));
       this.emitDtw(frame.tsMs, liveChroma, clamp01(heldConf), false, false, pack);
       return;
     }
@@ -428,14 +550,14 @@ export class ScoreFollower {
     this.prevRms = frame.rms;
     this.prevChroma = liveChroma;
 
-    if (this.decayHoldFrames >= PEDAL_HOLD_MIN_FRAMES) {
+    if (this.decayHoldFrames >= pedalHoldMin) {
       // Freeze forward transitions while piano sustain pedal rings out
       const holdSim = dot12(this.refChroma[Math.round(this.cursorFrame)], liveChroma);
       this.emitDtw(frame.tsMs, liveChroma, clamp01(holdSim), true, true, pack);
       return;
     }
 
-    const inRecovery = this.lowConfFrames >= LOW_CONF_RECOVERY_FRAMES;
+    const inRecovery = this.lowConfFrames >= lowConfRecoveryMin;
     const center = Math.round(this.cursorFrame);
 
     // Detect upcoming empty/OMR-missed reference frames (e.g., missing treble staff measures)
@@ -456,11 +578,16 @@ export class ScoreFollower {
       this.stagnantAnchorFrame = this.cursorFrame;
       this.stagnantActiveFrames = 0;
     }
-    const allowBridge = nearEmptyGap || inRecovery || this.stagnantActiveFrames >= 24;
+    const allowBridge = nearEmptyGap || inRecovery || this.stagnantActiveFrames >= stagnantMin;
     const maxFwdBridge = nearEmptyGap ? 90 : 110;
-    const bridgeDiscount = Math.min(0.08, Math.max(0, this.stagnantActiveFrames - 24) * 0.004);
-    const applyPinDecay = this.stagnantActiveFrames >= 24 && (nearEmptyGap || inRecovery);
-    const pinDecay = applyPinDecay ? Math.min(0.18, (this.stagnantActiveFrames - 23) * 0.008) : 0;
+    const bridgeDiscount = Math.min(
+      0.08,
+      Math.max(0, (this.stagnantActiveFrames - stagnantMin) / rateScale) * 0.004
+    );
+    const applyPinDecay = this.stagnantActiveFrames >= stagnantMin && (nearEmptyGap || inRecovery);
+    const pinDecay = applyPinDecay
+      ? Math.min(0.18, ((this.stagnantActiveFrames - stagnantMin) / rateScale + 1) * 0.008)
+      : 0;
 
     const backWin = inRecovery ? RECOVERY_BACK_WIN : NORMAL_BACK_WIN;
     const fwdWin = inRecovery
@@ -477,7 +604,7 @@ export class ScoreFollower {
       if (this.scores[k] > peakPrevScore) peakPrevScore = this.scores[k];
     }
 
-    const computeBaseSim = (idx: number): number => {
+    const computeChromaSim = (idx: number): number => {
       const rawDot = dot12(this.refChroma[idx], liveChroma);
       const supRow = this.refSupport[idx];
       let support = 0;
@@ -486,6 +613,42 @@ export class ScoreFollower {
         support += lv * lv * (supRow[k] || 0);
       }
       return 0.65 * rawDot + 0.35 * support;
+    };
+
+    const computeBaseSim = (idx: number): number => {
+      const chromaBase = computeChromaSim(idx);
+      if (!useNeural88 || !livePitch88 || liveNorm88 <= 1e-4) {
+        return chromaBase;
+      }
+      const ref = this.refPitch88[idx];
+      if (!ref) {
+        return chromaBase;
+      }
+      let exactDot = 0;
+      let hitEnergy = 0;
+      const keys = ref.keys;
+      const weights = ref.weights;
+      for (let t = 0; t < keys.length; t++) {
+        const k = keys[t];
+        const w = weights[t];
+        const lv = livePitch88[k] || 0;
+        exactDot += lv * w;
+        if (lv > 0.12) {
+          hitEnergy += lv * Math.min(1, w / 0.5);
+        }
+        // Gentle ±12 octave leakage tolerance for acoustic piano overtones
+        if (k >= 12) {
+          const lo = livePitch88[k - 12] || 0;
+          if (lo > 0.12) hitEnergy += 0.15 * lo;
+        }
+        if (k + 12 < 88) {
+          const hi = livePitch88[k + 12] || 0;
+          if (hi > 0.12) hitEnergy += 0.15 * hi;
+        }
+      }
+      const cosine88 = clamp01(exactDot / (ref.norm * liveNorm88));
+      const subsetSupport88 = liveSum88 > 1e-4 ? clamp01(hitEnergy / liveSum88) : cosine88;
+      return 0.72 * (0.55 * cosine88 + 0.45 * subsetSupport88) + 0.28 * chromaBase;
     };
 
     const localCursorSim = this.refIsSilent[center] === 1 ? 0.45 : computeBaseSim(center);
@@ -498,10 +661,10 @@ export class ScoreFollower {
 
     for (let j = winStart; j <= winEnd; j++) {
       let bestPrev = 0;
-      for (let d = 0; d < TRANS_PENALTY.length; d++) {
+      for (let d = 0; d < transPenalty.length; d++) {
         const prevIdx = j - d;
         if (prevIdx < winStart) continue;
-        const cand = this.scores[prevIdx] - TRANS_PENALTY[d];
+        const cand = this.scores[prevIdx] - transPenalty[d];
         if (cand > bestPrev) bestPrev = cand;
       }
 
@@ -531,9 +694,24 @@ export class ScoreFollower {
         sim = j >= center && j <= center + 4 ? 0.54 : 0.45;
       } else {
         const baseSim = computeBaseSim(j);
-        sim = clamp01(baseSim + 0.14 * Math.min(liveOnset, this.refOnsets[j]));
+        let onsetBonus = 0.14 * Math.min(liveOnset, this.refOnsets[j]);
+        if (useNeural88 && liveOnset88) {
+          const refOnKeys = this.refOnset88[j];
+          if (refOnKeys.length > 0) {
+            let maxHit = 0;
+            for (let t = 0; t < refOnKeys.length; t++) {
+              const op = liveOnset88[refOnKeys[t]] || 0;
+              if (op > maxHit) maxHit = op;
+            }
+            onsetBonus =
+              maxHit > 0.08
+                ? 0.20 * maxHit
+                : 0.04 * Math.min(liveOnset, this.refOnsets[j]);
+          }
+        }
+        sim = clamp01(baseSim + onsetBonus);
       }
-      let nextScore = GAMMA * bestPrev + (1 - GAMMA) * sim;
+      let nextScore = gammaEff * bestPrev + (1 - gammaEff) * sim;
       if (applyPinDecay && j <= center + 2) {
         nextScore = Math.max(0, nextScore - pinDecay);
       }
@@ -573,7 +751,7 @@ export class ScoreFollower {
         this.backwardIntentFrames += 1;
         this.pendingFwdTarget = -1;
         this.pendingFwdFrames = 0;
-        if (this.backwardIntentFrames >= 12) {
+        if (this.backwardIntentFrames >= backwardMin) {
           this.backwardIntentFrames = 0;
           effectiveDelta = delta;
         } else {
@@ -593,7 +771,7 @@ export class ScoreFollower {
             this.pendingFwdTarget = bestFrame;
             this.pendingFwdFrames = 1;
           }
-          if (this.pendingFwdFrames < 3) {
+          if (this.pendingFwdFrames < pendingFwdMin) {
             effectiveDelta = 0;
           } else {
             this.pendingFwdTarget = -1;
@@ -607,11 +785,22 @@ export class ScoreFollower {
       }
       // Allow crisp forward catch-up across empty/missed measures while damping spikes
       const boundedDelta = Math.max(-22, Math.min(maxFwdDelta, effectiveDelta));
-      const smoothing = Math.abs(boundedDelta) <= 4 ? 0.85 : 0.65;
+      const hasNeuralOnset = useNeural88 && liveOnset >= 0.35;
+      const smoothing = useNeural88
+        ? Math.abs(boundedDelta) <= 4
+          ? hasNeuralOnset
+            ? 0.94
+            : 0.88
+          : hasNeuralOnset
+            ? 0.78
+            : 0.68
+        : Math.abs(boundedDelta) <= 4
+          ? 0.85
+          : 0.65;
       this.cursorFrame = Math.max(0, Math.min(n - 1, this.cursorFrame + boundedDelta * smoothing));
     } else {
       this.lowConfFrames += 1;
-      if (this.lowConfFrames >= LOW_CONF_RECOVERY_FRAMES) {
+      if (this.lowConfFrames >= lowConfRecoveryMin) {
         this.lastActiveConfidence = confidence;
       }
     }

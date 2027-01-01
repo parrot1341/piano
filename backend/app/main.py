@@ -25,7 +25,12 @@ from pypdf import PdfReader
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from .align_builder import build_alignment_pack, reanchor_alignment_pack
+from .align_builder import (
+    build_alignment_pack,
+    reanchor_alignment_pack,
+    upgrade_legacy_align_pack_if_needed,
+)
+from .omr_scan import select_unscanned_scores
 from .auth import (
     create_access_token,
     get_current_user,
@@ -134,6 +139,7 @@ from .schemas import (
     BatchDirectoryInfoOut,
     BatchLibraryActionRequest,
     BatchOmrRetryRequest,
+    ScanUnscannedOmrRequest,
     BatchScoreActionResponse,
     BatchScoreIdsRequest,
     BatchScoreSkippedOut,
@@ -701,6 +707,74 @@ def batch_retry_omr(
     return BatchScoreActionResponse(succeeded_ids=succeeded_ids, skipped=skipped, message=msg)
 
 
+@app.post("/api/omr/scan-unscanned", response_model=BatchScoreActionResponse, tags=["omr"])
+def scan_unscanned_omr(
+    payload: ScanUnscannedOmrRequest,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    all_scores = db.query(Score).order_by(Score.id.asc()).all()
+    lib_ids = (
+        {
+            row[0]
+            for row in db.query(UserLibrary.score_id)
+            .filter(UserLibrary.user_id == admin.id)
+            .all()
+        }
+        if payload.scope == "mine"
+        else set()
+    )
+    active_job_score_ids = {
+        row[0]
+        for row in db.query(OMRJob.score_id)
+        .filter(OMRJob.status.in_(["pending", "processing"]))
+        .all()
+    }
+
+    candidates, skipped_pairs = select_unscanned_scores(
+        all_scores,
+        scope=payload.scope,
+        library_score_ids=lib_ids,
+        include_failed=payload.include_failed,
+        active_job_score_ids=active_job_score_ids,
+        pdf_exists=lambda fname: (settings.pdf_dir / fname).exists(),
+    )
+
+    engine_choice = payload.engine
+    engine_label = {"auto": "自动对比", "homr": "Homr", "audiveris": "Audiveris"}.get(
+        engine_choice, engine_choice
+    )
+    job_engine = f"retry:{engine_choice}"
+
+    succeeded_ids: list[int] = []
+    skipped = [
+        BatchScoreSkippedOut(score_id=sid, reason=reason) for sid, reason in skipped_pairs
+    ]
+    created_jobs: list[OMRJob] = []
+
+    for score in candidates:
+        score.omr_status = "pending"
+        score.omr_message = f"已加入一键扫描队列（{engine_label}）"
+        job = OMRJob(score_id=score.id, status="pending", progress=0, engine=job_engine)
+        db.add(job)
+        created_jobs.append(job)
+        succeeded_ids.append(score.id)
+
+    if created_jobs:
+        db.commit()
+        for job in created_jobs:
+            db.refresh(job)
+        enqueue_omr_jobs([job.id for job in created_jobs])
+
+    if not succeeded_ids:
+        msg = "当前没有剩余未扫描的乐谱"
+    else:
+        msg = f"已将 {len(succeeded_ids)} 首未扫描乐谱加入串行识别队列（{engine_label}）"
+    if skipped:
+        msg += f"，跳过 {len(skipped)} 首"
+    return BatchScoreActionResponse(succeeded_ids=succeeded_ids, skipped=skipped, message=msg)
+
+
 @app.post("/api/scores/batch/delete", response_model=BatchScoreActionResponse, tags=["scores"])
 def batch_delete_scores(
     payload: BatchScoreIdsRequest,
@@ -764,6 +838,15 @@ def _load_or_build_align_pack(score: Score, db: Session) -> dict:
         except json.JSONDecodeError:
             pack = None
         if isinstance(pack, dict) and pack.get("chroma_frames"):
+            source_path = (
+                settings.align_dir / score.align_filename if score.align_filename else None
+            )
+            upgraded = upgrade_legacy_align_pack_if_needed(
+                pack, source_path, score_id=score.id, page_count=target_pages
+            )
+            if upgraded is not None:
+                pack_path.write_text(json.dumps(upgraded, ensure_ascii=False), encoding="utf-8")
+                return upgraded
             if int(pack.get("page_count", 0)) != target_pages:
                 pack = reanchor_alignment_pack(pack, target_pages)
                 pack_path.write_text(json.dumps(pack, ensure_ascii=False), encoding="utf-8")

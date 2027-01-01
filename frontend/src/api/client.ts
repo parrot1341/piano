@@ -760,6 +760,20 @@ export const api = {
       body: JSON.stringify({ score_ids: scoreIds, engine }),
     }),
 
+  scanUnscannedOmr: (options?: {
+    engine?: OmrEngineChoice;
+    scope?: 'all' | 'mine' | 'public';
+    include_failed?: boolean;
+  }) =>
+    request<BatchScoreActionResponse>('/api/omr/scan-unscanned', {
+      method: 'POST',
+      body: JSON.stringify({
+        engine: options?.engine ?? 'auto',
+        scope: options?.scope ?? 'all',
+        include_failed: options?.include_failed ?? true,
+      }),
+    }),
+
   batchDeleteScores: (scoreIds: number[]) =>
     request<BatchScoreActionResponse>('/api/scores/batch/delete', {
       method: 'POST',

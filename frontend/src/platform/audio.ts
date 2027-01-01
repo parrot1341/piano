@@ -1,5 +1,7 @@
 import { estimatePitchHps } from '../core/pitchCalibration';
-import { AudioFrame } from '../core/types';
+import { AudioEngineKind, AudioFrame, FollowEnginePreference } from '../core/types';
+
+export type AudioEngineType = AudioEngineKind;
 
 /**
  * Self-contained AudioWorkletProcessor code (plain JS, zero external deps).
@@ -240,13 +242,51 @@ class PianoChromaProcessor extends AudioWorkletProcessor {
 }
 
 registerProcessor('piano-chroma-processor', PianoChromaProcessor);
+
+/**
+ * Lightweight 20 ms mono PCM forwarder for off-thread JIT-MPE neural inference.
+ */
+class PianoPcmProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.chunkLen = Math.max(128, Math.round(sampleRate * 0.020));
+    this.buf = new Float32Array(this.chunkLen);
+    this.pos = 0;
+  }
+
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || input.length === 0) return true;
+    const ch0 = input[0];
+    if (!ch0 || ch0.length === 0) return true;
+    const ch1 = input.length > 1 ? input[1] : null;
+    for (let i = 0; i < ch0.length; i++) {
+      this.buf[this.pos++] = ch1 ? 0.5 * (ch0[i] + ch1[i]) : ch0[i];
+      if (this.pos >= this.chunkLen) {
+        const out = this.buf;
+        this.port.postMessage(out, [out.buffer]);
+        this.buf = new Float32Array(this.chunkLen);
+        this.pos = 0;
+      }
+    }
+    return true;
+  }
+}
+
+registerProcessor('piano-pcm-processor', PianoPcmProcessor);
 `;
+
+export interface NeuralEngineStatus {
+  state: 'loading' | 'ready' | 'fallback';
+  backend?: 'wasm-simd' | 'js';
+  detail?: string;
+}
 
 /**
  * Platform adapter for microphone capture on iPad Safari PWA.
- * Uses AudioWorklet (4x downsampled 4096-pt FFT, CLP log-chroma + spectral flux onset),
- * falling back automatically to high-resolution AnalyserNode (fftSize=16384).
- * Can be swapped with a native AVAudioEngine adapter when migrating to iOS/Capacitor.
+ * Primary (default): JIT-MPE System S 88-key streaming neural engine in Web Worker (WASM SIMD + JS fallback).
+ * Fallback 1: AudioWorklet (4x downsampled 4096-pt FFT, CLP log-chroma + spectral flux onset).
+ * Fallback 2: High-resolution AnalyserNode (fftSize=16384).
  */
 export class MicrophoneAdapter {
   private stream: MediaStream | null = null;
@@ -254,16 +294,18 @@ export class MicrophoneAdapter {
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private preampNode: GainNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
+  private neuralWorker: Worker | null = null;
   private muteGain: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
   private timerId: number | null = null;
   private watchdogId: number | null = null;
   private blobUrl: string | null = null;
+  private workletModuleLoaded = false;
   private isStopped = false;
   private gainValue = 1.0;
   private tuningCents = 0;
   private analyserRetune: ((cents: number) => void) | null = null;
-  private activeEngine: 'worklet' | 'analyser' = 'worklet';
+  private activeEngine: AudioEngineType = 'worklet';
 
   public setGain(gain: number): void {
     this.gainValue = Math.max(0.5, Math.min(20, gain));
@@ -275,7 +317,14 @@ export class MicrophoneAdapter {
   public setTuningCents(cents: number): void {
     const clamped = Math.max(-100, Math.min(100, Number.isFinite(cents) ? cents : 0));
     this.tuningCents = clamped;
-    if (this.workletNode) {
+    if (this.neuralWorker) {
+      try {
+        this.neuralWorker.postMessage({ type: 'setTuning', tuningCents: clamped });
+      } catch {
+        // ignore if terminated
+      }
+    }
+    if (this.workletNode && this.activeEngine === 'worklet') {
       try {
         this.workletNode.port.postMessage({ type: 'setTuning', cents: clamped });
       } catch {
@@ -287,7 +336,7 @@ export class MicrophoneAdapter {
     }
   }
 
-  public getActiveEngine(): 'worklet' | 'analyser' {
+  public getActiveEngine(): AudioEngineType {
     return this.activeEngine;
   }
 
@@ -296,11 +345,15 @@ export class MicrophoneAdapter {
     options?: {
       initialGain?: number;
       initialTuningCents?: number;
-      onEngineChange?: (engine: 'worklet' | 'analyser') => void;
+      enginePreference?: FollowEnginePreference;
+      onEngineChange?: (engine: AudioEngineType) => void;
+      onNeuralStatus?: (status: NeuralEngineStatus) => void;
     }
   ): Promise<void> {
     if (this.ctx) return;
     this.isStopped = false;
+    this.workletModuleLoaded = false;
+    const enginePreference: FollowEnginePreference = options?.enginePreference ?? 'jit_mpe';
     if (options?.initialGain !== undefined) {
       this.gainValue = Math.max(0.5, Math.min(20, options.initialGain));
     }
@@ -386,8 +439,9 @@ export class MicrophoneAdapter {
     source.connect(preamp);
     this.preampNode = preamp;
 
-    // Primary path: AudioWorklet DSP pipeline with 1.2s silent-callback watchdog
-    if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+    const ensureWorkletModule = async (): Promise<boolean> => {
+      if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') return false;
+      if (this.workletModuleLoaded) return true;
       try {
         const blob = new Blob([WORKLET_SOURCE], { type: 'application/javascript' });
         const url = URL.createObjectURL(blob);
@@ -395,62 +449,239 @@ export class MicrophoneAdapter {
         await ctx.audioWorklet.addModule(url);
         URL.revokeObjectURL(url);
         this.blobUrl = null;
-
-        if (this.isStopped) return;
-
-        let receivedWorkletFrame = false;
-        const node = new AudioWorkletNode(ctx, 'piano-chroma-processor', {
-          processorOptions: { tuningCents: this.tuningCents },
-        });
-        node.port.onmessage = (event: MessageEvent<{ rms: number; chroma: number[]; onset: number }>) => {
-          receivedWorkletFrame = true;
-          if (this.watchdogId !== null) {
-            window.clearTimeout(this.watchdogId);
-            this.watchdogId = null;
-          }
-          onFrame({
-            tsMs: Date.now(),
-            rms: event.data.rms,
-            chroma: event.data.chroma,
-            onset: event.data.onset,
-          });
-        };
-
-        // Route through silent gain node so WebKit pulls the audio graph without feedback
-        const muteGain = ctx.createGain();
-        muteGain.gain.value = 0;
-        preamp.connect(node);
-        node.connect(muteGain);
-        muteGain.connect(ctx.destination);
-
-        this.workletNode = node;
-        this.muteGain = muteGain;
-        this.activeEngine = 'worklet';
-        options?.onEngineChange?.('worklet');
-
-        // If iPadOS loads the worklet without error yet emits 0 frames, switch to AnalyserNode automatically
-        this.watchdogId = window.setTimeout(() => {
-          this.watchdogId = null;
-          if (this.isStopped || receivedWorkletFrame || !this.ctx || !this.preampNode) return;
-          this.teardownWorklet();
-          this.ctx.resume().catch(() => {});
-          this.activeEngine = 'analyser';
-          options?.onEngineChange?.('analyser');
-          this.startAnalyserFallback(this.ctx, this.preampNode, onFrame);
-        }, 1200);
-        return;
+        this.workletModuleLoaded = true;
+        return !this.isStopped;
       } catch {
         if (this.blobUrl) {
           URL.revokeObjectURL(this.blobUrl);
           this.blobUrl = null;
         }
-        this.teardownWorklet();
+        return false;
+      }
+    };
+
+    const startChromaOrAnalyser = async (): Promise<void> => {
+      if (this.isStopped || !this.ctx || !this.preampNode) return;
+      const hasWorklet = await ensureWorkletModule();
+      if (this.isStopped || !this.ctx || !this.preampNode) return;
+      if (hasWorklet) {
+        try {
+          let receivedWorkletFrame = false;
+          const node = new AudioWorkletNode(this.ctx, 'piano-chroma-processor', {
+            processorOptions: { tuningCents: this.tuningCents },
+          });
+          node.port.onmessage = (
+            event: MessageEvent<{ rms: number; chroma: number[]; onset: number }>
+          ) => {
+            receivedWorkletFrame = true;
+            if (this.watchdogId !== null) {
+              window.clearTimeout(this.watchdogId);
+              this.watchdogId = null;
+            }
+            onFrame({
+              tsMs: Date.now(),
+              rms: event.data.rms,
+              chroma: event.data.chroma,
+              onset: event.data.onset,
+              hopMs: 80,
+            });
+          };
+
+          const muteGain = this.ctx.createGain();
+          muteGain.gain.value = 0;
+          this.preampNode.connect(node);
+          node.connect(muteGain);
+          muteGain.connect(this.ctx.destination);
+
+          this.workletNode = node;
+          this.muteGain = muteGain;
+          this.activeEngine = 'worklet';
+          options?.onEngineChange?.('worklet');
+
+          this.watchdogId = window.setTimeout(() => {
+            this.watchdogId = null;
+            if (this.isStopped || receivedWorkletFrame || !this.ctx || !this.preampNode) return;
+            this.teardownWorklet();
+            this.ctx.resume().catch(() => {});
+            this.activeEngine = 'analyser';
+            options?.onEngineChange?.('analyser');
+            this.startAnalyserFallback(this.ctx, this.preampNode, onFrame);
+          }, 1200);
+          return;
+        } catch {
+          this.teardownWorklet();
+        }
+      }
+
+      this.activeEngine = 'analyser';
+      options?.onEngineChange?.('analyser');
+      this.startAnalyserFallback(this.ctx, this.preampNode, onFrame);
+    };
+
+    // Primary neural path: JIT-MPE System S in Web Worker fed by zero-copy 20 ms PCM AudioWorklet
+    if (enginePreference === 'jit_mpe' && typeof Worker !== 'undefined') {
+      const hasWorklet = await ensureWorkletModule();
+      if (this.isStopped) return;
+      if (hasWorklet) {
+        options?.onNeuralStatus?.({ state: 'loading', detail: '正在加载 JIT-MPE 88 键模型…' });
+        const workerReady = await new Promise<{
+          ok: boolean;
+          backend?: 'wasm-simd' | 'js';
+          error?: string;
+        }>((resolve) => {
+          let settled = false;
+          const finish = (res: { ok: boolean; backend?: 'wasm-simd' | 'js'; error?: string }) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(initTimer);
+            resolve(res);
+          };
+          let worker: Worker;
+          try {
+            worker = new Worker(new URL('./jitMpeWorker.ts', import.meta.url), { type: 'module' });
+          } catch (err) {
+            finish({ ok: false, error: err instanceof Error ? err.message : 'Worker 创建失败' });
+            return;
+          }
+          this.neuralWorker = worker;
+          const initTimer = window.setTimeout(() => {
+            finish({ ok: false, error: 'JIT-MPE 模型初始化超时' });
+          }, 8000);
+
+          worker.onerror = (ev) => {
+            finish({ ok: false, error: ev.message || 'JIT-MPE Worker 运行出错' });
+          };
+          worker.onmessage = (
+            ev: MessageEvent<
+              | { type: 'ready'; loadMs: number; backend: 'wasm-simd' | 'js' }
+              | { type: 'error'; message: string }
+              | {
+                  type: 'frame';
+                  rms: number;
+                  chroma: number[];
+                  onset: number;
+                  pitchProbs: number[];
+                  onsetProbs: number[];
+                  hopMs: number;
+                  inferMs: number;
+                }
+            >
+          ) => {
+            const data = ev.data;
+            if (!data) return;
+            if (data.type === 'ready') {
+              finish({ ok: true, backend: data.backend });
+              return;
+            }
+            if (data.type === 'error') {
+              finish({ ok: false, error: data.message });
+              return;
+            }
+            if (data.type === 'frame' && !this.isStopped) {
+              onFrame({
+                tsMs: Date.now(),
+                rms: data.rms,
+                chroma: data.chroma,
+                onset: data.onset,
+                pitchProbs: data.pitchProbs,
+                onsetProbs: data.onsetProbs,
+                hopMs: data.hopMs,
+                inferMs: data.inferMs,
+              });
+            }
+          };
+
+          const origin = window.location.origin;
+          worker.postMessage({
+            type: 'init',
+            modelUrl: new URL('/models/jit-mpe-s1.safetensors', origin).href,
+            calibrationUrl: new URL('/models/jit-mpe-s1.calibration.json', origin).href,
+            wasmUrl: new URL('/models/jit-mpe-kernel.wasm', origin).href,
+            sampleRate: ctx.sampleRate,
+            tuningCents: this.tuningCents,
+          });
+        });
+
+        if (this.isStopped) {
+          this.teardownWorker();
+          return;
+        }
+
+        if (workerReady.ok && this.neuralWorker) {
+          try {
+            let receivedPcm = false;
+            const node = new AudioWorkletNode(ctx, 'piano-pcm-processor');
+            node.port.onmessage = (event: MessageEvent<Float32Array>) => {
+              receivedPcm = true;
+              if (this.watchdogId !== null) {
+                window.clearTimeout(this.watchdogId);
+                this.watchdogId = null;
+              }
+              const chunk = event.data;
+              if (this.neuralWorker && chunk instanceof Float32Array) {
+                this.neuralWorker.postMessage({ type: 'pcm', samples: chunk }, [chunk.buffer]);
+              }
+            };
+
+            const muteGain = ctx.createGain();
+            muteGain.gain.value = 0;
+            preamp.connect(node);
+            node.connect(muteGain);
+            muteGain.connect(ctx.destination);
+
+            this.workletNode = node;
+            this.muteGain = muteGain;
+            this.activeEngine = 'jit_mpe';
+            options?.onEngineChange?.('jit_mpe');
+            options?.onNeuralStatus?.({ state: 'ready', backend: workerReady.backend });
+
+            // 1.2s silent-callback watchdog auto-falls back if iPadOS stops pulling the worklet
+            this.watchdogId = window.setTimeout(() => {
+              this.watchdogId = null;
+              if (this.isStopped || receivedPcm || !this.ctx || !this.preampNode) return;
+              this.teardownWorklet();
+              this.teardownWorker();
+              options?.onNeuralStatus?.({ state: 'fallback', detail: '音频回调无响应，已回退 Chroma' });
+              this.ctx.resume().catch(() => {});
+              this.activeEngine = 'analyser';
+              options?.onEngineChange?.('analyser');
+              this.startAnalyserFallback(this.ctx, this.preampNode, onFrame);
+            }, 1200);
+            return;
+          } catch (err) {
+            this.teardownWorklet();
+            this.teardownWorker();
+            options?.onNeuralStatus?.({
+              state: 'fallback',
+              detail: err instanceof Error ? err.message : '回退 Chroma',
+            });
+          }
+        } else {
+          this.teardownWorker();
+          options?.onNeuralStatus?.({
+            state: 'fallback',
+            detail: workerReady.error || '回退 Chroma',
+          });
+        }
+      } else {
+        options?.onNeuralStatus?.({ state: 'fallback', detail: '不支持 AudioWorklet，已回退' });
       }
     }
 
-    this.activeEngine = 'analyser';
-    options?.onEngineChange?.('analyser');
-    this.startAnalyserFallback(ctx, preamp, onFrame);
+    await startChromaOrAnalyser();
+  }
+
+  private teardownWorker(): void {
+    if (this.neuralWorker) {
+      this.neuralWorker.onmessage = null;
+      this.neuralWorker.onerror = null;
+      try {
+        this.neuralWorker.terminate();
+      } catch {
+        // ignore
+      }
+      this.neuralWorker = null;
+    }
   }
 
   private teardownWorklet(): void {
@@ -598,6 +829,7 @@ export class MicrophoneAdapter {
       this.timerId = null;
     }
     this.teardownWorklet();
+    this.teardownWorker();
     if (this.blobUrl) {
       URL.revokeObjectURL(this.blobUrl);
       this.blobUrl = null;
@@ -650,14 +882,19 @@ export class PitchProbeAdapter {
   private stream: MediaStream | null = null;
   private ctx: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private preampNode: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
   private muteGain: GainNode | null = null;
   private timerId: number | null = null;
   private isStopped = false;
 
-  public async start(onReading: (reading: PitchProbeReading) => void): Promise<void> {
+  public async start(
+    onReading: (reading: PitchProbeReading) => void,
+    options?: { initialGain?: number }
+  ): Promise<void> {
     if (this.ctx) return;
     this.isStopped = false;
+    const gainValue = Math.max(0.5, Math.min(20, options?.initialGain ?? 1.0));
 
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
       throw new Error('无法访问麦克风：请使用受信任的 HTTPS 地址打开');
@@ -706,6 +943,8 @@ export class PitchProbeAdapter {
 
     this.stream = stream;
     const source = ctx.createMediaStreamSource(stream);
+    const preamp = ctx.createGain();
+    preamp.gain.value = gainValue;
     const analyser = ctx.createAnalyser();
     try {
       analyser.fftSize = 16384;
@@ -718,11 +957,13 @@ export class PitchProbeAdapter {
     const muteGain = ctx.createGain();
     muteGain.gain.value = 0;
 
-    source.connect(analyser);
+    source.connect(preamp);
+    preamp.connect(analyser);
     analyser.connect(muteGain);
     muteGain.connect(ctx.destination);
 
     this.sourceNode = source;
+    this.preampNode = preamp;
     this.analyser = analyser;
     this.muteGain = muteGain;
 
@@ -783,6 +1024,14 @@ export class PitchProbeAdapter {
         // ignore
       }
       this.analyser = null;
+    }
+    if (this.preampNode) {
+      try {
+        this.preampNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.preampNode = null;
     }
     if (this.sourceNode) {
       try {

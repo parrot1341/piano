@@ -123,11 +123,18 @@ export interface AlignmentEvent {
   matched_page?: number;
 }
 
+export type FollowEnginePreference = 'jit_mpe' | 'chroma';
+export type AudioEngineKind = 'jit_mpe' | 'worklet' | 'analyser';
+
 export interface AudioFrame {
   tsMs: number;
   rms: number;
   chroma: number[]; // length 12, pitch classes C..B normalized to 0..1 (L2)
-  onset?: number;   // normalized spectral flux attack weight [0, 1]
+  onset?: number;   // normalized spectral flux or neural onset weight [0, 1]
+  pitchProbs?: number[]; // optional 88-key MIDI 21..108 presence probs [0, 1]
+  onsetProbs?: number[]; // optional 88-key MIDI 21..108 onset probs [0, 1]
+  hopMs?: number;        // hop interval in ms (80 for chroma, 40 for JIT-MPE)
+  inferMs?: number;      // per-hop neural inference wall time in ms
 }
 
 export interface HalfPageView {

@@ -221,6 +221,33 @@ class TestAlignBuilder(unittest.TestCase):
             norm = math.sqrt(sum(v * v for v in pack["chroma_frames"][0]))
             self.assertAlmostEqual(norm, 1.0, delta=0.02)
 
+    def test_upgrade_legacy_align_pack_preserves_custom_anchors(self):
+        from app.align_builder import upgrade_legacy_align_pack_if_needed
+
+        with tempfile.TemporaryDirectory() as tmp:
+            xml_path = Path(tmp) / "legacy.musicxml"
+            xml_path.write_text(SAMPLE_MUSICXML, encoding="utf-8")
+            full_pack = build_alignment_pack(xml_path, score_id=42, page_count=2)
+            # Simulate legacy pack without events and with custom page 2 anchor starting at measure 2
+            legacy = reanchor_alignment_pack(full_pack, page_count=2, page_start_measures=[1, 2])
+            legacy.pop("events", None)
+
+            upgraded = upgrade_legacy_align_pack_if_needed(
+                legacy, xml_path, score_id=42, page_count=2
+            )
+            self.assertIsNotNone(upgraded)
+            assert upgraded is not None
+            self.assertEqual(upgraded["page_anchors"][0]["start_measure"], 1)
+            self.assertEqual(upgraded["page_anchors"][1]["start_measure"], 2)
+            self.assertIsInstance(upgraded.get("events"), list)
+            self.assertGreater(len(upgraded["events"]), 0)
+            self.assertEqual(upgraded["events"][0]["pitches"], [48, 60, 64])
+
+            # Already-upgraded pack returns None (no redundant rebuild)
+            self.assertIsNone(
+                upgrade_legacy_align_pack_if_needed(upgraded, xml_path, score_id=42, page_count=2)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

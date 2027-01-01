@@ -1198,3 +1198,55 @@ def reanchor_alignment_pack(
         page_start_measures=page_start_measures,
     )
     return updated
+
+
+def upgrade_legacy_align_pack_if_needed(
+    pack: dict[str, Any],
+    source_path: Path | None,
+    score_id: int,
+    page_count: int,
+) -> dict[str, Any] | None:
+    """Rebuild a legacy AlignmentPack missing `events` from source MIDI/MusicXML, preserving custom anchors."""
+    if pack.get("events") is not None:
+        return None
+    if not source_path or not source_path.exists():
+        return None
+    if source_path.suffix.lower() not in (".mid", ".midi", ".zip", ".musicxml", ".xml", ".mxl"):
+        return None
+
+    target_pages = max(1, int(page_count))
+    preserved_starts: list[int] | None = None
+    anchors = pack.get("page_anchors")
+    if isinstance(anchors, list) and len(anchors) == target_pages:
+        try:
+            starts = [int(a.get("start_measure", 0)) for a in anchors if isinstance(a, dict)]
+            if (
+                len(starts) == target_pages
+                and starts[0] == 1
+                and all(starts[i] <= starts[i + 1] for i in range(len(starts) - 1))
+            ):
+                preserved_starts = starts
+        except (TypeError, ValueError):
+            preserved_starts = None
+
+    try:
+        upgraded = build_alignment_pack(
+            source_path=source_path,
+            score_id=score_id,
+            page_count=target_pages,
+            custom_page_start_measures=preserved_starts,
+        )
+    except Exception:
+        if preserved_starts is None:
+            return None
+        try:
+            upgraded = build_alignment_pack(
+                source_path=source_path,
+                score_id=score_id,
+                page_count=target_pages,
+                custom_page_start_measures=None,
+            )
+        except Exception:
+            return None
+    return upgraded if isinstance(upgraded, dict) and upgraded.get("chroma_frames") else None
+

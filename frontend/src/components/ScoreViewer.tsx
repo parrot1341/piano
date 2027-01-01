@@ -255,7 +255,7 @@ const PdfPageCanvas: React.FC<{
           {activeProj?.visible && activeBox && (
             <>
               <div
-                className="absolute mix-blend-multiply rounded-sm transition-[top,height,left,width] duration-150 ease-out"
+                className="absolute mix-blend-multiply rounded-sm transition-[top,height,left,width] duration-75 ease-out"
                 style={{
                   top: `${activeProj.topPct}%`,
                   height: `${activeProj.heightPct}%`,
@@ -267,7 +267,7 @@ const PdfPageCanvas: React.FC<{
               />
               {/* Smooth Vertical Playhead Line */}
               <div
-                className={`absolute w-[2.5px] -translate-x-1/2 rounded-full transition-[left,top,height] duration-100 ease-linear ${tone.lineBg} ${tone.lineGlow} ${isPedalHeld ? 'animate-pulse' : ''}`}
+                className={`absolute w-[2.5px] -translate-x-1/2 rounded-full transition-[left,top,height] duration-[45ms] ease-linear ${tone.lineBg} ${tone.lineGlow} ${isPedalHeld ? 'animate-pulse' : ''}`}
                 style={{
                   left: `${playheadLeftPct}%`,
                   top: `${activeProj.topPct}%`,

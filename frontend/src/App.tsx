@@ -36,11 +36,13 @@ import { ScoreFollower } from './core/scoreFollower';
 import {
   AlignmentEvent,
   AlignmentPack,
+  AudioEngineKind,
   BatchAnalyzeResponse,
   BatchCommitResponse,
   BookAnalyzeResponse,
   BookCommitResponse,
   CURRENT_LAYOUT_VERSION,
+  FollowEnginePreference,
   FollowMode,
   MetronomeBeatEvent,
   MetronomeSetting,
@@ -185,7 +187,25 @@ export default function App() {
   const [sensitivity, setSensitivity] = useState<MicSensitivity>('normal');
   const [audioLevel, setAudioLevel] = useState(0);
   const [rawRms, setRawRms] = useState(0);
-  const [audioEngine, setAudioEngine] = useState<'worklet' | 'analyser'>('worklet');
+  const [audioEngine, setAudioEngine] = useState<AudioEngineKind>('jit_mpe');
+  const [followEnginePref, setFollowEnginePref] = useState<FollowEnginePreference>(() => {
+    try {
+      const saved = localStorage.getItem('piano_follow_engine_v1');
+      if (saved === 'chroma' || saved === 'jit_mpe') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'jit_mpe';
+  });
+  const [neuralStatusLabel, setNeuralStatusLabel] = useState<string | null>(null);
+  const handleChangeFollowEnginePref = (pref: FollowEnginePreference) => {
+    setFollowEnginePref(pref);
+    try {
+      localStorage.setItem('piano_follow_engine_v1', pref);
+    } catch {
+      // ignore storage errors
+    }
+  };
   const [pageProgress, setPageProgress] = useState(0);
   const [cursorFrameFloat, setCursorFrameFloat] = useState(0);
   const [currentMeasure, setCurrentMeasure] = useState(1);
@@ -1121,6 +1141,7 @@ export default function App() {
     micRef.current?.stop();
     followerRef.current?.stop();
     setIsFollowing(false);
+    setNeuralStatusLabel(null);
     setAudioLevel(0);
     setIsPedalHeld(false);
     await releaseWakeLock();
@@ -1235,7 +1256,18 @@ export default function App() {
         {
           initialGain: computeMicGain(sensitivity),
           initialTuningCents: tuningCents,
+          enginePreference: followEnginePref,
           onEngineChange: setAudioEngine,
+          onNeuralStatus: (st) => {
+            if (st.state === 'loading') {
+              setNeuralStatusLabel('载入AI…');
+            } else if (st.state === 'ready') {
+              setNeuralStatusLabel(null);
+            } else {
+              setNeuralStatusLabel(null);
+              if (st.detail) showSyncNotice(`AI 引擎已自动回退：${st.detail}`);
+            }
+          },
         }
       );
 
@@ -1326,11 +1358,21 @@ export default function App() {
                 alignLoading
                   ? 'bg-amber-500/20 text-amber-300'
                   : alignPack
-                  ? 'bg-emerald-500/20 text-emerald-300'
-                  : 'bg-slate-700/80 text-slate-300'
+                    ? audioEngine === 'jit_mpe'
+                      ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-500/40'
+                      : 'bg-emerald-500/20 text-emerald-300'
+                    : 'bg-slate-700/80 text-slate-300'
               }`}
             >
-              {alignLoading ? '加载对齐轨...' : alignPack ? 'DTW 精准跟弹' : '音量估算'}
+              {alignLoading
+                ? '加载对齐轨...'
+                : neuralStatusLabel
+                  ? neuralStatusLabel
+                  : alignPack
+                    ? audioEngine === 'jit_mpe'
+                      ? 'AI 88键跟弹'
+                      : 'DTW 精准跟弹'
+                    : '音量估算'}
             </span>
             {isFollowing && followMode === 'dtw' && alignPack && (
               <span className="flex items-center gap-1.5 text-[11px] text-slate-300">
@@ -1592,7 +1634,7 @@ export default function App() {
                 className="text-xs sm:text-sm text-slate-400 font-mono whitespace-nowrap hidden sm:inline"
                 title={`引擎: ${audioEngine} · 增益: ${computeMicGain(sensitivity).toFixed(1)}x`}
               >
-                {audioEngine === 'worklet' ? 'W' : 'A'} {rawRms.toFixed(3)}
+                {audioEngine === 'jit_mpe' ? 'AI' : audioEngine === 'worklet' ? 'W' : 'A'} {rawRms.toFixed(3)}
               </span>
               <span className="text-sm sm:text-base font-semibold text-slate-200 min-w-[44px] text-right tabular-nums whitespace-nowrap">
                 {Math.round(pageProgress * 100)}%
@@ -1670,6 +1712,9 @@ export default function App() {
         onClose={() => setAudioLabOpen(false)}
         tuningCents={tuningCents}
         onChangeTuningCents={handleChangeTuningCents}
+        followEnginePref={followEnginePref}
+        onChangeFollowEnginePref={handleChangeFollowEnginePref}
+        tunerInitialGain={computeMicGain('normal')}
         isFollowing={isFollowing}
         onStopFollowing={stopFollowing}
       />

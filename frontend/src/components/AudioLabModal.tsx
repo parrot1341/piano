@@ -15,6 +15,7 @@ import {
   CalibrationState,
   CentralCCalibrator,
 } from '../core/pitchCalibration';
+import { FollowEnginePreference } from '../core/types';
 import { PitchProbeAdapter } from '../platform/audio';
 import {
   DeviceAudioCapabilities,
@@ -27,11 +28,24 @@ import {
   runNeuralWorkerBenchmark,
 } from '../platform/neuralProbe';
 
+export interface JitMpeRealBenchResult {
+  avgMs: number;
+  p95Ms: number;
+  maxMs: number;
+  backend: 'wasm-simd' | 'js';
+  budgetMs: number;
+  timedFrames: number;
+  loadMs: number;
+}
+
 interface AudioLabModalProps {
   open: boolean;
   onClose: () => void;
   tuningCents: number;
   onChangeTuningCents: (cents: number) => void;
+  followEnginePref: FollowEnginePreference;
+  onChangeFollowEnginePref: (pref: FollowEnginePreference) => void;
+  tunerInitialGain: number;
   isFollowing: boolean;
   onStopFollowing: () => Promise<void>;
 }
@@ -60,6 +74,9 @@ export const AudioLabModal: React.FC<AudioLabModalProps> = ({
   onClose,
   tuningCents,
   onChangeTuningCents,
+  followEnginePref,
+  onChangeFollowEnginePref,
+  tunerInitialGain,
   isFollowing,
   onStopFollowing,
 }) => {
@@ -77,6 +94,7 @@ export const AudioLabModal: React.FC<AudioLabModalProps> = ({
   const [benchLabel, setBenchLabel] = useState('');
   const [benchError, setBenchError] = useState<string | null>(null);
   const [workloads, setWorkloads] = useState<NeuralWorkloadResult[]>([]);
+  const [jitMpeReal, setJitMpeReal] = useState<JitMpeRealBenchResult | null>(null);
   const [localModel, setLocalModel] = useState<LocalModelFileProbeResult | null>(null);
   const [localModelLoading, setLocalModelLoading] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -159,21 +177,24 @@ export const AudioLabModal: React.FC<AudioLabModalProps> = ({
       probeRef.current = adapter;
       let locked = false;
 
-      await adapter.start((reading) => {
-        const next = calibratorRef.current.onReading(
-          reading.levelDb,
-          reading.frequencyHz,
-          reading.confidence
-        );
-        setCalState(next);
-        if (!locked && next.phase === 'ready' && next.hasCalibration) {
-          locked = true;
-          onChangeTuningRef.current(next.offsetCents);
-        } else if (!locked && next.phase === 'ready' && Math.abs(next.offsetCents) < 0.5) {
-          locked = true;
-          onChangeTuningRef.current(0);
-        }
-      });
+      await adapter.start(
+        (reading) => {
+          const next = calibratorRef.current.onReading(
+            reading.levelDb,
+            reading.frequencyHz,
+            reading.confidence
+          );
+          setCalState(next);
+          if (!locked && next.phase === 'ready' && next.hasCalibration) {
+            locked = true;
+            onChangeTuningRef.current(next.offsetCents);
+          } else if (!locked && next.phase === 'ready' && Math.abs(next.offsetCents) < 0.5) {
+            locked = true;
+            onChangeTuningRef.current(0);
+          }
+        },
+        { initialGain: tunerInitialGain }
+      );
       setProbingMic(true);
     } catch (err) {
       probeRef.current?.stop();
@@ -189,6 +210,86 @@ export const AudioLabModal: React.FC<AudioLabModalProps> = ({
     onChangeTuningCents(0);
   };
 
+  const runRealJitMpeBench = async (sampleRate: number): Promise<JitMpeRealBenchResult | null> => {
+    if (typeof Worker === 'undefined') return null;
+    let worker: Worker | null = null;
+    try {
+      worker = new Worker(new URL('../platform/jitMpeWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+      const w = worker;
+      return await new Promise<JitMpeRealBenchResult | null>((resolve) => {
+        let loadMs = 0;
+        let settled = false;
+        const finish = (val: JitMpeRealBenchResult | null) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          resolve(val);
+        };
+        const timer = window.setTimeout(() => finish(null), 12000);
+        w.onerror = () => finish(null);
+        w.onmessage = (
+          ev: MessageEvent<
+            | { type: 'ready'; loadMs: number; backend: 'wasm-simd' | 'js' }
+            | { type: 'error'; message: string }
+            | {
+                type: 'benchmark_result';
+                avgMs: number;
+                p95Ms: number;
+                maxMs: number;
+                backend: 'wasm-simd' | 'js';
+                budgetMs: number;
+                timedFrames: number;
+              }
+          >
+        ) => {
+          const msg = ev.data;
+          if (!msg) return;
+          if (msg.type === 'ready') {
+            loadMs = msg.loadMs;
+            w.postMessage({ type: 'benchmark', frames: 20 });
+            return;
+          }
+          if (msg.type === 'benchmark_result') {
+            finish({
+              avgMs: msg.avgMs,
+              p95Ms: msg.p95Ms,
+              maxMs: msg.maxMs,
+              backend: msg.backend,
+              budgetMs: msg.budgetMs,
+              timedFrames: msg.timedFrames,
+              loadMs,
+            });
+            return;
+          }
+          if (msg.type === 'error') {
+            finish(null);
+          }
+        };
+        const origin = window.location.origin;
+        w.postMessage({
+          type: 'init',
+          modelUrl: new URL('/models/jit-mpe-s1.safetensors', origin).href,
+          calibrationUrl: new URL('/models/jit-mpe-s1.calibration.json', origin).href,
+          wasmUrl: new URL('/models/jit-mpe-kernel.wasm', origin).href,
+          sampleRate: sampleRate || 48000,
+          tuningCents,
+        });
+      });
+    } catch {
+      return null;
+    } finally {
+      if (worker) {
+        try {
+          worker.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
   const handleRunBenchmark = async () => {
     setBenchError(null);
     setBenchRunning(true);
@@ -198,10 +299,15 @@ export const AudioLabModal: React.FC<AudioLabModalProps> = ({
       const latestCaps = await detectDeviceAudioCapabilities(true);
       setCaps(latestCaps);
       const res = await runNeuralWorkerBenchmark((pct, label) => {
-        setBenchPct(pct);
+        setBenchPct(Math.round(pct * 0.78));
         setBenchLabel(label);
       });
       setWorkloads(res);
+      setBenchPct(85);
+      setBenchLabel('实测 JIT-MPE 88 键真模型（20 帧）…');
+      const realBench = await runRealJitMpeBench(latestCaps.audioSampleRate || 48000);
+      setJitMpeReal(realBench);
+      setBenchPct(100);
     } catch (err) {
       setBenchError(err instanceof Error ? err.message : '算力测速失败');
     } finally {
@@ -226,9 +332,10 @@ export const AudioLabModal: React.FC<AudioLabModalProps> = ({
 
   const handleCopyReport = async () => {
     if (!caps) return;
-    const report: NeuralProbeReport = {
+    const report: NeuralProbeReport & { jitMpeReal?: JitMpeRealBenchResult | null } = {
       capabilities: caps,
       workloads,
+      jitMpeReal,
       localModel,
       recommendation,
     };
@@ -336,6 +443,42 @@ export const AudioLabModal: React.FC<AudioLabModalProps> = ({
         <div className="p-5 space-y-4">
           {tab === 'tuner' ? (
             <>
+              {/* Follow engine selector */}
+              <div className="rounded-xl bg-slate-950/70 border border-slate-800 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-200">跟谱识别引擎</span>
+                  {isFollowing && (
+                    <span className="text-[10px] text-amber-300">切换后下次开始跟弹生效</span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => onChangeFollowEnginePref('jit_mpe')}
+                    className={`px-2.5 py-2 rounded-lg border text-left transition-colors ${
+                      followEnginePref === 'jit_mpe'
+                        ? 'bg-cyan-500/20 border-cyan-400/70 text-cyan-100 font-medium'
+                        : 'bg-slate-900 border-slate-700/80 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    <div>JIT-MPE 88键 AI</div>
+                    <div className="text-[10px] opacity-75">推荐 · WASM SIMD 低延迟</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onChangeFollowEnginePref('chroma')}
+                    className={`px-2.5 py-2 rounded-lg border text-left transition-colors ${
+                      followEnginePref === 'chroma'
+                        ? 'bg-amber-500/20 border-amber-400/70 text-amber-100 font-medium'
+                        : 'bg-slate-900 border-slate-700/80 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    <div>Chroma DTW</div>
+                    <div className="text-[10px] opacity-75">传统 12 音色兜底引擎</div>
+                  </button>
+                </div>
+              </div>
+
               <p className="text-xs text-slate-400 leading-relaxed">
                 老式真钢常整体偏低 10–25 音分。按住中央 C（C4）自动测出整琴偏差后，跟弹频谱会自动补偿（当前生效：
                 <span className="text-amber-300 font-medium tabular-nums ml-1">
@@ -529,6 +672,54 @@ export const AudioLabModal: React.FC<AudioLabModalProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* Real JIT-MPE System S benchmark card */}
+              {jitMpeReal && (
+                <div className="rounded-xl bg-cyan-500/10 border border-cyan-500/40 p-3.5 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-cyan-100">
+                        实测 JIT-MPE 88 键真模型（S-s1 · 0.4 MB）
+                      </div>
+                      <div className="text-[11px] text-cyan-200/80">
+                        后端：{jitMpeReal.backend === 'wasm-simd' ? 'WASM SIMD128' : '纯 JS 回退'} · 载入 {jitMpeReal.loadMs} ms · {jitMpeReal.timedFrames} 帧实测
+                      </div>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] border whitespace-nowrap ${
+                        jitMpeReal.p95Ms <= jitMpeReal.budgetMs
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                          : jitMpeReal.p95Ms <= jitMpeReal.budgetMs * 2
+                            ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                            : 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                      }`}
+                    >
+                      {jitMpeReal.p95Ms <= jitMpeReal.budgetMs
+                        ? '超实时'
+                        : jitMpeReal.p95Ms <= jitMpeReal.budgetMs * 2
+                          ? '40ms 可用'
+                          : '偏慢建议回退'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5 text-[11px] tabular-nums">
+                    <div className="rounded-lg bg-slate-950/70 p-1.5 text-center">
+                      <div className="text-slate-500">均值</div>
+                      <div className="font-semibold text-cyan-100">{jitMpeReal.avgMs} ms</div>
+                    </div>
+                    <div className="rounded-lg bg-slate-950/70 p-1.5 text-center">
+                      <div className="text-slate-500">P95</div>
+                      <div className="font-semibold text-cyan-100">{jitMpeReal.p95Ms} ms</div>
+                    </div>
+                    <div className="rounded-lg bg-slate-950/70 p-1.5 text-center">
+                      <div className="text-slate-500">峰值</div>
+                      <div className="font-semibold text-cyan-100">{jitMpeReal.maxMs} ms</div>
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-slate-400 tabular-nums">
+                    单帧预算红线：{jitMpeReal.budgetMs} ms/hop（每 2 帧聚合 40 ms 推送主线程）
+                  </div>
+                </div>
+              )}
 
               {/* Workload result cards */}
               {workloads.length > 0 && (

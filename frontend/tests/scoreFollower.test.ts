@@ -719,3 +719,193 @@ test('disruptive forward jump guard blocks 1-2 frame transient bursts matching a
   );
 });
 
+function probs88(midis: number[], strength = 0.92): number[] {
+  const arr = new Array<number>(88).fill(0.01);
+  for (const m of midis) {
+    if (m >= 21 && m <= 108) arr[m - 21] = strength;
+  }
+  return arr;
+}
+
+test('88-key neural fusion disambiguates identical-chroma octaves (C5+E5 in M2 vs C3+E3 in M6)', () => {
+  // 6 measures × 16 frames = 96 frames; M2=[72,76] (C5+E5), M6=[48,52] (C3+E3) share identical 12-dim chroma!
+  const measurePitches = [
+    [62, 66], // M1: D4+F#4
+    [72, 76], // M2: C5+E5
+    [67, 71], // M3: G4+B4
+    [65, 69], // M4: F4+A4
+    [67, 71], // M5: G4+B4
+    [48, 52], // M6: C3+E3 (same chroma as M2!)
+  ];
+  const chroma_frames: number[][] = [];
+  const frame_measures: number[] = [];
+  const frame_beats: number[] = [];
+  const frame_onsets: number[] = [];
+  const events = measurePitches.map((pitches, mi) => ({
+    frame: mi * 16,
+    beat: 0,
+    measure: mi + 1,
+    pitches,
+  }));
+
+  for (let mi = 0; mi < measurePitches.length; mi++) {
+    const pcs = measurePitches[mi].map((p) => p % 12);
+    for (let f = 0; f < 16; f++) {
+      chroma_frames.push(oneHotL2(pcs));
+      frame_measures.push(mi + 1);
+      frame_beats.push((f / 16) * 4);
+      frame_onsets.push(f === 0 ? 0.9 : 0.05);
+    }
+  }
+
+  const pack: AlignmentPack = {
+    version: 1,
+    score_id: 201,
+    source_type: 'musicxml',
+    hop_ms: 80,
+    total_frames: chroma_frames.length,
+    total_duration_sec: (chroma_frames.length * 80) / 1000,
+    total_measures: 6,
+    page_count: 1,
+    page_anchors: [{ page: 1, start_frame: 0, end_frame: chroma_frames.length, start_measure: 1, end_measure: 6 }],
+    chroma_frames,
+    frame_measures,
+    frame_beats,
+    frame_onsets,
+    events,
+  };
+
+  const follower = new ScoreFollower({ onAlignment: () => {} });
+  follower.setAlignmentPack(pack, 1);
+  follower.start(0, 1);
+
+  let t = 0;
+  // Play M1 -> M2 (C5+E5) steadily: must lock on M2, never jump to M6
+  for (let mi = 0; mi < 2; mi++) {
+    const pitches = measurePitches[mi];
+    for (let f = 0; f < 16; f++, t++) {
+      follower.pushAudioFrame({
+        tsMs: 1000 + t * 80,
+        rms: 0.14,
+        chroma: chroma_frames[mi * 16 + f],
+        onset: f === 0 ? 0.85 : 0.04,
+        pitchProbs: probs88(pitches),
+        onsetProbs: f === 0 ? probs88(pitches, 0.85) : probs88([], 0),
+        hopMs: 80,
+      });
+    }
+  }
+  assert.equal(follower.getCurrentMeasure(), 2, `expected C5+E5 to stay locked on M2, got M${follower.getCurrentMeasure()}`);
+
+  // Now play through M3..M6 (C3+E3): must reach M6 cleanly
+  for (let mi = 2; mi < 6; mi++) {
+    const pitches = measurePitches[mi];
+    for (let f = 0; f < 16; f++, t++) {
+      follower.pushAudioFrame({
+        tsMs: 1000 + t * 80,
+        rms: 0.14,
+        chroma: chroma_frames[mi * 16 + f],
+        onset: f === 0 ? 0.85 : 0.04,
+        pitchProbs: probs88(pitches),
+        onsetProbs: f === 0 ? probs88(pitches, 0.85) : probs88([], 0),
+        hopMs: 80,
+      });
+    }
+  }
+  assert.equal(follower.getCurrentMeasure(), 6, `expected C3+E3 to lock cleanly on M6, got M${follower.getCurrentMeasure()}`);
+});
+
+test('40 ms hop JIT-MPE stream tracks smoothly and preserves sustain-pedal hold guard', () => {
+  const measurePitches = [
+    [60, 64, 67], // M1
+    [62, 65, 69], // M2
+    [64, 67, 71], // M3
+    [65, 69, 72], // M4
+  ];
+  const chroma_frames: number[][] = [];
+  const frame_measures: number[] = [];
+  const frame_beats: number[] = [];
+  const frame_onsets: number[] = [];
+  const events = measurePitches.map((pitches, mi) => ({
+    frame: mi * 20,
+    beat: 0,
+    measure: mi + 1,
+    pitches,
+  }));
+  for (let mi = 0; mi < measurePitches.length; mi++) {
+    const pcs = measurePitches[mi].map((p) => p % 12);
+    for (let f = 0; f < 20; f++) {
+      chroma_frames.push(oneHotL2(pcs));
+      frame_measures.push(mi + 1);
+      frame_beats.push((f / 20) * 4);
+      frame_onsets.push(f === 0 ? 0.9 : 0.04);
+    }
+  }
+  const pack: AlignmentPack = {
+    version: 1,
+    score_id: 202,
+    source_type: 'midi',
+    hop_ms: 80,
+    total_frames: chroma_frames.length,
+    total_duration_sec: (chroma_frames.length * 80) / 1000,
+    total_measures: 4,
+    page_count: 1,
+    page_anchors: [{ page: 1, start_frame: 0, end_frame: chroma_frames.length, start_measure: 1, end_measure: 4 }],
+    chroma_frames,
+    frame_measures,
+    frame_beats,
+    frame_onsets,
+    events,
+  };
+
+  let lastPedalHeld = false;
+  const follower = new ScoreFollower({
+    onAlignment: (_ev, _prog, meta) => {
+      lastPedalHeld = meta.isPedalHeld;
+    },
+  });
+  follower.setAlignmentPack(pack, 1);
+  follower.start(0, 1);
+
+  // Drive at 40 ms hop (2 updates per 80 ms score frame) through M1 into M2 with realistic beat attacks
+  let tMs = 1000;
+  for (let f = 0; f < 28; f++) {
+    const mi = Math.floor(f / 20);
+    const beatInBar = f % 20;
+    const isBeatAttack = beatInBar % 5 === 0;
+    for (let sub = 0; sub < 2; sub++) {
+      const fireOnset = isBeatAttack && sub === 0;
+      follower.pushAudioFrame({
+        tsMs: tMs,
+        rms: fireOnset ? 0.18 : 0.13,
+        chroma: chroma_frames[f],
+        onset: fireOnset ? 0.85 : 0.04,
+        pitchProbs: probs88(measurePitches[mi]),
+        onsetProbs: fireOnset ? probs88(measurePitches[mi], 0.85) : probs88([], 0),
+        hopMs: 40,
+      });
+      tMs += 40;
+    }
+  }
+  const beforeHold = follower.getCurrentFrame();
+  assert.ok(beforeHold >= 18 && beforeHold <= 36, `expected smooth tracking into M2, got frame ${beforeHold}`);
+
+  // Sustain pedal decay: 22 frames (~880 ms) of monotonically decaying M2 harmony with zero onset
+  for (let d = 0; d < 22; d++) {
+    follower.pushAudioFrame({
+      tsMs: tMs,
+      rms: 0.14 * Math.pow(0.95, d),
+      chroma: chroma_frames[27],
+      onset: 0.01,
+      pitchProbs: probs88(measurePitches[1], 0.8),
+      onsetProbs: probs88([], 0),
+      hopMs: 40,
+    });
+    tMs += 40;
+  }
+  assert.equal(lastPedalHeld, true, 'expected sustain-pedal hold guard to engage at 40 ms hop');
+  const afterHold = follower.getCurrentFrame();
+  assert.ok(afterHold - beforeHold <= 6, `expected cursor held during sustain decay: ${beforeHold} -> ${afterHold}`);
+});
+
+

@@ -7,7 +7,7 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: [],
+      includeAssets: ['models/jit-mpe-s1.calibration.json'],
       manifest: {
         name: 'Piano Studio 钢琴练习工作台',
         short_name: 'Piano',
@@ -27,10 +27,19 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,mjs,css,html,svg,png,woff2,ico}'],
+        globPatterns: ['**/*.{js,mjs,css,html,svg,png,woff2,ico,safetensors,wasm}'],
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         navigateFallbackDenylist: [/^\/api\//, /^\/docs/, /^\/openapi\.json/],
         runtimeCaching: [
+          {
+            urlPattern: /\/models\//,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'piano-models',
+              cacheableResponse: { statuses: [200] },
+              expiration: { maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365 },
+            },
+          },
           {
             urlPattern: /\/api\/scores\/\d+\/pdf/,
             handler: 'NetworkFirst',

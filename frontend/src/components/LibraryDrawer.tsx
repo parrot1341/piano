@@ -139,6 +139,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [batchActionBusy, setBatchActionBusy] = useState<string | null>(null);
+  const [scanUnscannedBusy, setScanUnscannedBusy] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -808,6 +809,44 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
       notifyFeedback(err instanceof Error ? err.message : '批量重新识别失败');
     } finally {
       setBatchActionBusy(null);
+    }
+  };
+
+  const unscannedScores = scores.filter(
+    (s) => s.omr_status !== 'ready' && s.omr_status !== 'pending' && s.omr_status !== 'processing'
+  );
+
+  const handleScanUnscannedOmr = async () => {
+    if (!isAdmin || isOffline || scanUnscannedBusy) return;
+    const count = unscannedScores.length;
+    if (count === 0) {
+      notifyFeedback('当前列表没有剩余未识别的乐谱');
+      return;
+    }
+    const engineLabel =
+      retryEngine === 'auto' ? '自动对比' : retryEngine === 'homr' ? 'Homr' : 'Audiveris';
+    const scopeLabel = scope === 'mine' ? '我的曲库' : scope === 'public' ? '公共曲库' : '全部曲库';
+    if (
+      !window.confirm(
+        `确定将「${scopeLabel}」中剩余未识别（含已停止/失败）的 ${count} 首乐谱加入串行识别队列吗？\n识别引擎：${engineLabel}`
+      )
+    ) {
+      return;
+    }
+    setScanUnscannedBusy(true);
+    setAlignFeedback(null);
+    try {
+      const res = await api.scanUnscannedOmr({
+        engine: retryEngine,
+        scope,
+        include_failed: true,
+      });
+      await onRefreshScores();
+      notifyFeedback(res.message);
+    } catch (err) {
+      notifyFeedback(err instanceof Error ? err.message : '一键扫描剩余乐谱失败');
+    } finally {
+      setScanUnscannedBusy(false);
     }
   };
 
@@ -1551,6 +1590,27 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                         </button>
                       ))}
                     </div>
+                  </div>
+                )}
+
+                {isAdmin && !isOffline && unscannedScores.length > 0 && (
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-sky-500/10 border border-sky-500/35 text-[11px] text-sky-200">
+                    <span className="truncate">
+                      当前有 <span className="font-semibold text-sky-100">{unscannedScores.length}</span> 首未识别乐谱（含已停止/失败）
+                    </span>
+                    <button
+                      type="button"
+                      disabled={scanUnscannedBusy || batchActionBusy !== null}
+                      onClick={() => void handleScanUnscannedOmr()}
+                      className="inline-flex items-center gap-1 shrink-0 px-2 py-0.5 rounded bg-sky-500 text-slate-950 font-medium hover:bg-sky-400 disabled:opacity-40"
+                    >
+                      {scanUnscannedBusy ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3 h-3" />
+                      )}
+                      一键扫描剩余（{unscannedScores.length} 首）
+                    </button>
                   </div>
                 )}
 

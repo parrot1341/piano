@@ -389,6 +389,12 @@ class BatchOmrRetryRequest(BatchScoreIdsRequest):
     engine: OmrEngineChoice = "auto"
 
 
+class ScanUnscannedOmrRequest(BaseModel):
+    engine: OmrEngineChoice = "auto"
+    scope: Literal["all", "mine", "public"] = "all"
+    include_failed: bool = True
+
+
 class BatchLibraryActionRequest(BaseModel):
     score_ids: list[int] = Field(..., min_length=1, max_length=300)
     action: Literal["add", "remove"] = "add"

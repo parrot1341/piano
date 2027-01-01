@@ -508,7 +508,7 @@ def _detect_five_line_staff_bands(
     max_pad_top = int(height * 0.050)
     max_pad_bottom = int(height * 0.038)
     quiet_row_max = max(3, int(width * 0.008))
-    dense_row_min = max(10, int(width * 0.10))
+    dense_row_min = max(8, int(width * 0.05))
 
     def _expand_up(start_y: int) -> int:
         limit = max(0, start_y - max_pad_top)
@@ -520,6 +520,8 @@ def _detect_five_line_staff_bands(
             if cnt <= quiet_row_max:
                 quiet_streak += 1
                 best_y = y
+                if y < base_limit and quiet_streak >= 5:
+                    break
             else:
                 if quiet_streak >= 3 and cnt >= dense_row_min:
                     # Stop cleanly inside the whitespace gap before hitting previous Jianpu/text
@@ -540,6 +542,8 @@ def _detect_five_line_staff_bands(
             if cnt <= quiet_row_max:
                 quiet_streak += 1
                 best_y = y + 1
+                if y > base_limit and quiet_streak >= 5:
+                    break
             else:
                 if quiet_streak >= 3 and cnt >= dense_row_min:
                     break
@@ -878,6 +882,49 @@ def _merge_musicxml_pages(xml_paths: list[Path]) -> str:
     return ET.tostring(base_root, encoding="unicode", xml_declaration=True)
 
 
+def _prepare_color_stripped_fallback(
+    src_png: Path,
+    dst_png: Path,
+    max_chroma: int = 42,
+    max_lum: int = 235,
+) -> None:
+    """Create a grayscale fallback image with colored annotations stripped (no vertical band cropping)."""
+    try:
+        from PIL import Image
+
+        with Image.open(src_png) as img:
+            rgb = img.convert("RGB")
+            w, h = rgb.size
+            raw = rgb.tobytes()
+
+        total = w * h
+        raw_dark = 0
+        neutral_dark = 0
+        for i in range(total):
+            b0 = i * 3
+            r, g, b = raw[b0], raw[b0 + 1], raw[b0 + 2]
+            lum = (r * 77 + g * 150 + b * 29) >> 8
+            if lum <= 215:
+                raw_dark += 1
+                if (max(r, g, b) - min(r, g, b)) <= max_chroma:
+                    neutral_dark += 1
+
+        chroma_bypassed = raw_dark > 0 and neutral_dark < (raw_dark * 0.25)
+        gray = bytearray([255]) * total
+        for i in range(total):
+            b0 = i * 3
+            r, g, b = raw[b0], raw[b0 + 1], raw[b0 + 2]
+            lum = (r * 77 + g * 150 + b * 29) >> 8
+            if lum <= max_lum and (chroma_bypassed or (max(r, g, b) - min(r, g, b)) <= max_chroma):
+                gray[i] = lum
+
+        dst_png.parent.mkdir(parents=True, exist_ok=True)
+        Image.frombytes("L", (w, h), bytes(gray)).save(dst_png, format="PNG")
+    except Exception:
+        dst_png.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_png, dst_png)
+
+
 def _should_retry_with_raw(clean_stats: dict[str, Any]) -> bool:
     return (
         len(clean_stats.get("staff_bands") or []) > 0
@@ -998,7 +1045,7 @@ def _run_homr_on_images(
             )
             if _should_retry_with_raw(clean_stats):
                 fallback_img = work_dir / f"raw-{img.name}"
-                shutil.copy2(raw_fallbacks[idx], fallback_img)
+                _prepare_color_stripped_fallback(raw_fallbacks[idx], fallback_img)
                 _log(
                     f"[homr] {img.name} 预处理图未检出五线谱 ({summary_1})，检测到有效谱表/墨迹，自动回退原图重试...",
                     level="warning",
@@ -1191,7 +1238,7 @@ def _render_and_recognize_pdf_page_sync(pdf_bytes: bytes, page: int) -> dict[str
 
             if xml_path is None and _should_retry_with_raw(clean_stats):
                 fallback_img = work / f"raw-page-{page}.png"
-                shutil.copy2(raw_pngs[0], fallback_img)
+                _prepare_color_stripped_fallback(raw_pngs[0], fallback_img)
                 _log(
                     f"[homr] 第 {page} 页预处理图未检出五线谱 ({summary_1})，检测到有效谱表/墨迹，自动回退原图重试...",
                     level="warning",
@@ -1239,7 +1286,7 @@ def _render_and_recognize_pdf_page_sync(pdf_bytes: bytes, page: int) -> dict[str
                         level="warning",
                     )
                     fallback_img = work / f"raw-page-{page}.png"
-                    shutil.copy2(raw_pngs[0], fallback_img)
+                    _prepare_color_stripped_fallback(raw_pngs[0], fallback_img)
                     _set_runtime_state(
                         stage="homr_quality_fallback",
                         current_task=f"第 {page} 页 (原图对比)",

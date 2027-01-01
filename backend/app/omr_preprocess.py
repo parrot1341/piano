@@ -32,7 +32,7 @@ class PreprocessConfig:
     # Minimum height (as fraction of page height) of a valid grand-staff band
     min_band_height_ratio: float = 0.045
     # Padding added above/below each detected grand staff (as fraction of page height)
-    pad_top_ratio: float = 0.028
+    pad_top_ratio: float = 0.024
     pad_bottom_ratio: float = 0.022
 
 
@@ -163,24 +163,38 @@ def detect_staff_bands_from_mask(
     pad_top = int(height * config.pad_top_ratio)
     pad_bottom = int(height * config.pad_bottom_ratio)
 
-    bands: list[tuple[int, int, int]] = []  # (y_top, y_bottom, line_count)
-    b_top, b_bot = line_centers[0]
-    l_count = 1
+    band_groups: list[list[tuple[int, int]]] = [[line_centers[0]]]
     for l_top, l_bot in line_centers[1:]:
-        if l_top - b_bot <= merge_gap:
-            b_bot = l_bot
-            l_count += 1
+        if l_top - band_groups[-1][-1][1] <= merge_gap:
+            band_groups[-1].append((l_top, l_bot))
         else:
-            bands.append((b_top, b_bot, l_count))
-            b_top, b_bot = l_top, l_bot
-            l_count = 1
-    bands.append((b_top, b_bot, l_count))
+            band_groups.append([(l_top, l_bot)])
+
+    min_gap = max(2.0, height * 0.0022)
+    max_gap = height * 0.030
+
+    def _has_regular_staff_lines(segs: list[tuple[int, int]]) -> bool:
+        if len(segs) < 4:
+            return False
+        centers = [(a + b) * 0.5 for a, b in segs]
+        for win_size, max_ratio in ((5, 1.75), (4, 1.85)):
+            if len(centers) < win_size:
+                continue
+            for i in range(len(centers) - win_size + 1):
+                gaps = [centers[i + k + 1] - centers[i + k] for k in range(win_size - 1)]
+                lo_g = min(gaps)
+                hi_g = max(gaps)
+                if lo_g >= min_gap and hi_g <= max_gap and hi_g <= lo_g * max_ratio:
+                    return True
+        return False
 
     valid_bands: list[tuple[int, int]] = []
-    for top, bot, count in bands:
-        # Require at least 4 horizontal staff lines (tolerates 1 broken/faint line)
-        # and sufficient vertical span to exclude single horizontal borders or dividers
-        if count >= 4 and (bot - top) >= min_band_h:
+    for segs in band_groups:
+        top = segs[0][0]
+        bot = segs[-1][1]
+        # Require regular 4/5-line staff spacing (tolerates 1 broken/faint line)
+        # and sufficient vertical span to exclude text blocks or horizontal dividers
+        if _has_regular_staff_lines(segs) and (bot - top) >= min_band_h:
             y0 = max(0, top - pad_top)
             y1 = min(height, bot + pad_bottom)
             if valid_bands and y0 <= valid_bands[-1][1]:

@@ -107,6 +107,28 @@ class TestLayoutSchema(unittest.TestCase):
         with self.assertRaises(ValidationError):
             ScoreCountsOut(mine=0, public=-2)
 
+    def test_sqlite_wal_and_busy_timeout(self):
+        import sqlite3
+        import tempfile
+        try:
+            from app.database import configure_sqlite_connection
+        except ModuleNotFoundError:
+            self.skipTest("sqlalchemy not installed in host python")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "test.db"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                configure_sqlite_connection(conn, None)
+                mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+                timeout_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                sync_mode = conn.execute("PRAGMA synchronous").fetchone()[0]
+                self.assertEqual(str(mode).lower(), "wal")
+                self.assertEqual(int(timeout_ms), 30000)
+                self.assertEqual(int(sync_mode), 1)  # NORMAL
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

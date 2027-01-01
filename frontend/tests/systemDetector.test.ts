@@ -625,3 +625,143 @@ test('resolveVisualProgress rejects implausible 2+5+5=12 barline split across eq
   assert.equal(atM3.activeSystemIndex, 0, `expected M3 on system 0 despite 2+5+5 barlines, got ${atM3.activeSystemIndex}`);
 });
 
+function fillColorRect(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  r: number,
+  g: number,
+  b: number
+) {
+  const sx = Math.max(0, Math.floor(x0));
+  const ex = Math.min(width - 1, Math.floor(x1));
+  const sy = Math.max(0, Math.floor(y0));
+  const ey = Math.min(height - 1, Math.floor(y1));
+  for (let y = sy; y <= ey; y++) {
+    for (let x = sx; x <= ex; x++) {
+      const idx = (y * width + x) * 4;
+      rgba[idx] = r;
+      rgba[idx + 1] = g;
+      rgba[idx + 2] = b;
+      rgba[idx + 3] = 255;
+    }
+  }
+}
+
+function drawThreeGrandStaves(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  topYs: number[],
+  openBarX: number,
+  rightX: number,
+  lineSpacing = 6,
+  interStaffGap = 34,
+  ink: [number, number, number] = [20, 20, 20]
+) {
+  const [ir, ig, ib] = ink;
+  for (const topY of topYs) {
+    const trebleBottom = topY + 4 * lineSpacing + 1;
+    const bassTop = trebleBottom + interStaffGap;
+    const bassBottom = bassTop + 4 * lineSpacing + 1;
+    for (let l = 0; l < 5; l++) {
+      fillColorRect(rgba, width, height, openBarX, topY + l * lineSpacing, rightX, topY + l * lineSpacing + 1, ir, ig, ib);
+      fillColorRect(rgba, width, height, openBarX, bassTop + l * lineSpacing, rightX, bassTop + l * lineSpacing + 1, ir, ig, ib);
+    }
+    const span = rightX - openBarX;
+    for (const f of [0, 0.25, 0.5, 0.75, 1.0]) {
+      const bx = Math.round(openBarX + span * f);
+      fillColorRect(rgba, width, height, bx, topY, bx + 1, bassBottom, ir, ig, ib);
+    }
+  }
+}
+
+test('detectPageSystems ignores 4-line top-right orange commentary and tightens System 0 above orange text', () => {
+  const width = 800;
+  const height = 1131;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  rgba.fill(255);
+
+  // Top-right 4-line orange commentary (mirrors real score_23 page 3 geometry: x=0.32..0.90, y=0.05..0.12)
+  for (let row = 0; row < 4; row++) {
+    const y = Math.round(height * (0.055 + row * 0.017));
+    for (let x = Math.round(width * 0.32); x < Math.round(width * 0.90); x += 8) {
+      fillColorRect(rgba, width, height, x, y, x + 5, y + 7, 235, 130, 30);
+    }
+  }
+  // 2-line orange commentary right above System 0
+  for (let row = 0; row < 2; row++) {
+    const y = Math.round(height * (0.126 + row * 0.014));
+    for (let x = Math.round(width * 0.14); x < Math.round(width * 0.88); x += 8) {
+      fillColorRect(rgba, width, height, x, y, x + 5, y + 6, 235, 130, 30);
+    }
+  }
+
+  drawThreeGrandStaves(rgba, width, height, [182, 476, 780], 92, 720, 7, 42);
+  const systems = detectPageSystems(rgba, width, height);
+
+  assert.equal(systems.length, 3, `expected 3 systems, got ${systems.length}: ${JSON.stringify(systems)}`);
+  assert.ok(systems[0].top > 0.145 && systems[0].top < 0.165, `expected tight sys0 top ~0.151, got ${systems[0].top}`);
+  for (let i = 0; i < 3; i++) {
+    assert.equal(systems[i].barlines?.length, 5, `sys${i} expected 5 barlines, got ${JSON.stringify(systems[i].barlines)}`);
+  }
+});
+
+test('detectPageSystems rejects top-right 4-line black broken-stroke text block', () => {
+  const width = 800;
+  const height = 1131;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  rgba.fill(255);
+
+  // Neutral black 4-line broken-stroke text block spanning Q1..Q3 (x=0.32..0.90, y=0.05..0.12)
+  for (let row = 0; row < 4; row++) {
+    const y = Math.round(height * (0.055 + row * 0.017));
+    for (let x = Math.round(width * 0.32); x < Math.round(width * 0.90); x += 8) {
+      fillColorRect(rgba, width, height, x, y, x + 4, y + 6, 25, 25, 25);
+    }
+  }
+
+  drawThreeGrandStaves(rgba, width, height, [182, 476, 780], 92, 720, 7, 42);
+  const systems = detectPageSystems(rgba, width, height);
+  assert.equal(systems.length, 3, `expected 3 systems without black text block, got ${systems.length}: ${JSON.stringify(systems)}`);
+  assert.ok(systems[0].top > 0.14, `sys0 should start at first staff, got ${systems[0].top}`);
+});
+
+test('detectPageSystems splits and retains narrow-gap grand staff merged into one interval', () => {
+  const width = 600;
+  const height = 850;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  rgba.fill(255);
+
+  // Narrow 14px inter-staff gap at height=850 merges treble+bass into one smoothed interval on System 0
+  drawThreeGrandStaves(rgba, width, height, [130], 80, 540, 6, 14);
+  drawThreeGrandStaves(rgba, width, height, [360, 590], 60, 540, 6, 38);
+
+  const systems = detectPageSystems(rgba, width, height);
+  assert.equal(systems.length, 3, `expected 3 grand-staff systems including narrow-gap sys0, got ${systems.length}: ${JSON.stringify(systems)}`);
+  assert.ok(systems[0].top < 0.16 && systems[0].bottom > 0.21, `unexpected sys0 bounds: ${JSON.stringify(systems[0])}`);
+});
+
+test('detectPageSystems chroma safety guard preserves sepia/tinted scan staves', () => {
+  const width = 600;
+  const height = 850;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  // Cream sepia paper (245, 235, 210)
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = 245;
+    rgba[i + 1] = 235;
+    rgba[i + 2] = 210;
+    rgba[i + 3] = 255;
+  }
+
+  // Brown ink (120, 75, 25) -> chroma = 95 > 42 across entire page
+  drawThreeGrandStaves(rgba, width, height, [130, 360, 590], 60, 540, 6, 38, [120, 75, 25]);
+  const systems = detectPageSystems(rgba, width, height);
+  assert.equal(systems.length, 3, `expected 3 systems on sepia scan, got ${systems.length}`);
+});
+
+

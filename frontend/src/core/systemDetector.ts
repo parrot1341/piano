@@ -70,25 +70,65 @@ function extractStaffLinePeaks(
   return peaks;
 }
 
-function countStaffLinePeaks(
-  rowDensity: Float32Array,
-  top: number,
-  bottom: number,
-  minPeakDist: number
+const MAX_INK_CHROMA = 42;
+
+function maxHorizontalLineRunRatio(
+  isInk: Uint8Array,
+  y: number,
+  xMin: number,
+  xMax: number,
+  width: number,
+  height: number
 ): number {
-  return extractStaffLinePeaks(rowDensity, top, bottom, minPeakDist).length;
+  let best = 0;
+  let cur = 0;
+  let gap = 0;
+  const rowOff = y * width;
+  const hasPrev = y > 0;
+  const hasNext = y + 1 < height;
+  for (let x = xMin; x < xMax; x++) {
+    const hit =
+      isInk[rowOff + x] ||
+      (hasPrev && isInk[rowOff - width + x]) ||
+      (hasNext && isInk[rowOff + width + x]);
+    if (hit) {
+      cur += gap + 1;
+      gap = 0;
+      if (cur > best) best = cur;
+    } else if (cur > 0) {
+      gap++;
+      if (gap > 2) {
+        cur = 0;
+        gap = 0;
+      }
+    }
+  }
+  return best / Math.max(1, xMax - xMin);
 }
 
-function findTightStaffLineSpan(
+function extractContinuousStaffLinePeaks(
   rowDensity: Float32Array,
+  isInk: Uint8Array,
   top: number,
   bottom: number,
   minPeakDist: number,
+  xMin: number,
+  xMax: number,
+  width: number,
   height: number
-): { staffTop: number; staffBottom: number } {
-  const allPeaks = extractStaffLinePeaks(rowDensity, top, bottom, minPeakDist);
+): StaffLinePeak[] {
+  const rawPeaks = extractStaffLinePeaks(rowDensity, top, bottom, minPeakDist);
+  return rawPeaks.filter(
+    (p) => maxHorizontalLineRunRatio(isInk, p.y, xMin, xMax, width, height) >= 0.22
+  );
+}
+
+function findBestStaffWindow(
+  allPeaks: StaffLinePeak[],
+  height: number
+): { staffTop: number; staffBottom: number } | null {
   if (allPeaks.length < 4) {
-    return { staffTop: top, staffBottom: bottom };
+    return null;
   }
 
   let maxPeak = 0;
@@ -141,10 +181,28 @@ function findTightStaffLineSpan(
     return best;
   };
 
-  return (
-    searchWindow(strong, 5, 1.85) ||
-    searchWindow(strong, 4, 2.2) || { staffTop: top, staffBottom: bottom }
-  );
+  return searchWindow(strong, 5, 1.85) || searchWindow(strong, 4, 2.55);
+}
+
+function findStaffWindowsInInterval(
+  peaks: StaffLinePeak[],
+  height: number
+): Array<{ staffTop: number; staffBottom: number }> {
+  const first = findBestStaffWindow(peaks, height);
+  if (!first) return [];
+
+  const windows: Array<{ staffTop: number; staffBottom: number }> = [first];
+  const minGapPx = Math.max(2, height * 0.003);
+  const above = peaks.filter((p) => p.y < first.staffTop - minGapPx);
+  const below = peaks.filter((p) => p.y > first.staffBottom + minGapPx);
+
+  const aboveWin = findBestStaffWindow(above, height);
+  if (aboveWin) windows.push(aboveWin);
+  const belowWin = findBestStaffWindow(below, height);
+  if (belowWin) windows.push(belowWin);
+
+  windows.sort((a, b) => a.staffTop - b.staffTop);
+  return windows;
 }
 
 function countVerticalBridges(
@@ -305,15 +363,22 @@ export function detectPageSystems(
   const yMax = Math.ceil(height * 0.97);
   const innerW = Math.max(1, xMax - xMin);
 
-  // Build grayscale buffer & histogram for 85th-percentile paper luminance
+  // Build grayscale & chroma buffers plus histogram for 85th-percentile paper luminance
   const lum = new Uint8Array(width * height);
+  const chromaBuf = new Uint8Array(width * height);
   const hist = new Uint32Array(256);
   for (let y = yMin; y < yMax; y++) {
     const rowOff = y * width;
     for (let x = xMin; x < xMax; x++) {
       const p = (rowOff + x) * 4;
-      const l = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
+      const r = rgba[p];
+      const g = rgba[p + 1];
+      const b = rgba[p + 2];
+      const l = (77 * r + 150 * g + 29 * b) >> 8;
+      const hi = r >= g ? (r >= b ? r : b) : (g >= b ? g : b);
+      const lo = r <= g ? (r <= b ? r : b) : (g <= b ? g : b);
       lum[rowOff + x] = l;
+      chromaBuf[rowOff + x] = hi - lo;
       hist[l]++;
     }
   }
@@ -331,6 +396,21 @@ export function detectPageSystems(
   }
   const threshold = Math.max(30, bgLum - 45);
 
+  // Safety guard: keep ink on tinted/sepia scans where <25% of dark pixels are neutral gray
+  let rawDarkCount = 0;
+  let neutralDarkCount = 0;
+  for (let y = yMin; y < yMax; y++) {
+    const rowOff = y * width;
+    for (let x = xMin; x < xMax; x++) {
+      const idx = rowOff + x;
+      if (lum[idx] < threshold) {
+        rawDarkCount++;
+        if (chromaBuf[idx] <= MAX_INK_CHROMA) neutralDarkCount++;
+      }
+    }
+  }
+  const chromaBypassed = rawDarkCount > 0 && neutralDarkCount < rawDarkCount * 0.25;
+
   // Binary ink mask & row/quarter projections
   const isInk = new Uint8Array(width * height);
   const rowDensity = new Float32Array(height);
@@ -347,8 +427,9 @@ export function detectPageSystems(
     let totalDark = 0;
     const qDark = [0, 0, 0, 0];
     for (let x = xMin; x < xMax; x++) {
-      if (lum[rowOff + x] < threshold) {
-        isInk[rowOff + x] = 1;
+      const idx = rowOff + x;
+      if (lum[idx] < threshold && (chromaBypassed || chromaBuf[idx] <= MAX_INK_CHROMA)) {
+        isInk[idx] = 1;
         totalDark++;
         const q = Math.min(3, Math.floor((x - xMin) / quarterW));
         qDark[q]++;
@@ -431,71 +512,79 @@ export function detectPageSystems(
     const h = iv.bottom - iv.top + 1;
     if (h < minStaffH || h > maxStaffH) continue;
 
-    // Require at least 3 distinct horizontal staff-line peaks to reject copyright/footer border boxes
-    if (countStaffLinePeaks(rowDensity, iv.top, iv.bottom, minPeakDist) < 3) {
-      continue;
-    }
-
-    const { staffTop, staffBottom } = findTightStaffLineSpan(
+    // Require horizontally continuous staff-line peaks to reject broken-stroke text & footer boxes
+    const peaks = extractContinuousStaffLinePeaks(
       rowDensity,
+      isInk,
       iv.top,
       iv.bottom,
       minPeakDist,
+      xMin,
+      xMax,
+      width,
       height
     );
+    if (peaks.length < 4) continue;
 
-    // Scan horizontal column dark pixel counts strictly inside trimmed staff-line band
-    const colActive = new Uint8Array(width);
-    for (let x = xMin; x < xMax; x++) {
-      let dark = 0;
-      for (let y = staffTop; y <= staffBottom; y++) {
-        dark += isInk[y * width + x];
-      }
-      if (dark >= 3) colActive[x] = 1;
-    }
+    // Recover 1 or 2 regular 4/5-line staves (splits narrow-gap grand staves merged into one interval)
+    const windows = findStaffWindowsInInterval(peaks, height);
+    if (windows.length === 0) continue;
 
-    // Group active columns bridging small gaps <= 2% width
-    const runs: Array<{ left: number; right: number }> = [];
-    let hInRun = false;
-    let hStart = 0;
-    let hLast = 0;
-    let hGap = 0;
-    for (let x = xMin; x < xMax; x++) {
-      if (colActive[x]) {
-        if (!hInRun) {
-          hInRun = true;
-          hStart = x;
+    for (const { staffTop, staffBottom } of windows) {
+      // Scan horizontal column dark pixel counts strictly inside trimmed staff-line band
+      const colActive = new Uint8Array(width);
+      for (let x = xMin; x < xMax; x++) {
+        let dark = 0;
+        for (let y = staffTop; y <= staffBottom; y++) {
+          dark += isInk[y * width + x];
         }
-        hLast = x;
-        hGap = 0;
-      } else if (hInRun) {
-        hGap++;
-        if (hGap > maxHorizGap) {
-          runs.push({ left: hStart, right: hLast });
-          hInRun = false;
+        if (dark >= 3) colActive[x] = 1;
+      }
+
+      // Group active columns bridging small gaps <= 2% width
+      const runs: Array<{ left: number; right: number }> = [];
+      let hInRun = false;
+      let hStart = 0;
+      let hLast = 0;
+      let hGap = 0;
+      for (let x = xMin; x < xMax; x++) {
+        if (colActive[x]) {
+          if (!hInRun) {
+            hInRun = true;
+            hStart = x;
+          }
+          hLast = x;
+          hGap = 0;
+        } else if (hInRun) {
+          hGap++;
+          if (hGap > maxHorizGap) {
+            runs.push({ left: hStart, right: hLast });
+            hInRun = false;
+          }
         }
       }
+      if (hInRun) runs.push({ left: hStart, right: hLast });
+
+      const significant = runs.filter((r) => r.right - r.left + 1 >= minHorizRunW);
+      if (significant.length === 0) continue;
+
+      const sLeft = significant[0].left;
+      const sRight = significant[significant.length - 1].right;
+      if (sRight - sLeft < minStaffW) continue;
+
+      // Reject narrow centered blocks (titles/subtitles) and right-aligned text blocks
+      if (sLeft > width * 0.22 && sRight < width * 0.80) continue;
+      if (sLeft > width * 0.28) continue;
+
+      staves.push({
+        top: staffTop,
+        bottom: staffBottom,
+        staffTop,
+        staffBottom,
+        left: sLeft,
+        right: sRight,
+      });
     }
-    if (hInRun) runs.push({ left: hStart, right: hLast });
-
-    const significant = runs.filter((r) => r.right - r.left + 1 >= minHorizRunW);
-    if (significant.length === 0) continue;
-
-    const sLeft = significant[0].left;
-    const sRight = significant[significant.length - 1].right;
-    if (sRight - sLeft < minStaffW) continue;
-
-    // Reject narrow centered blocks (titles/subtitles)
-    if (sLeft > width * 0.22 && sRight < width * 0.80) continue;
-
-    staves.push({
-      top: staffTop,
-      bottom: staffBottom,
-      staffTop,
-      staffBottom,
-      left: sLeft,
-      right: sRight,
-    });
   }
 
   if (staves.length === 0) return [];

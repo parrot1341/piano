@@ -247,32 +247,252 @@ def _assess_musicxml_quality(xml_text: str) -> dict[str, Any]:
     }
 
 
-def _soft_clean_image(src_path: Path, dst_path: Path) -> None:
-    """Suppress colored teaching annotations & watermarks while keeping dark ink crisp for Audiveris."""
+def _detect_five_line_staff_bands(
+    row_dark_counts: list[int],
+    width: int,
+    height: int,
+    staff_line_row_ratio: float = 0.35,
+) -> list[tuple[int, int]]:
+    """
+    Detect vertical pixel bands [y_top, y_bottom] belonging to 5-line staves
+    using regular 5-line spacing checks to exclude dense Jianpu/text/header rows.
+    """
+    if width <= 0 or height <= 0 or not row_dark_counts:
+        return []
+
+    min_row_dark = max(8, int(width * staff_line_row_ratio))
+    staff_rows = [y for y, count in enumerate(row_dark_counts) if count >= min_row_dark]
+    if not staff_rows:
+        return []
+
+    segments: list[tuple[int, int]] = []
+    cur_start = staff_rows[0]
+    cur_end = staff_rows[0]
+    for y in staff_rows[1:]:
+        if y <= cur_end + 1:
+            cur_end = y
+        else:
+            segments.append((cur_start, cur_end))
+            cur_start = y
+            cur_end = y
+    segments.append((cur_start, cur_end))
+
+    max_thick = max(6, int(height * 0.006))
+    thin_segs = [(a, b) for a, b in segments if (b - a + 1) <= max_thick]
+    if len(thin_segs) < 5:
+        return []
+
+    merge_gap = max(6, int(height * 0.058))
+    groups: list[list[tuple[int, int]]] = []
+    cur_group: list[tuple[int, int]] = [thin_segs[0]]
+    for seg in thin_segs[1:]:
+        if seg[0] - cur_group[-1][1] <= merge_gap:
+            cur_group.append(seg)
+        else:
+            groups.append(cur_group)
+            cur_group = [seg]
+    groups.append(cur_group)
+
+    min_gap = max(2.5, height * 0.0022)
+    max_gap = height * 0.025
+
+    def _has_regular_five_lines(segs: list[tuple[int, int]]) -> bool:
+        if len(segs) < 5:
+            return False
+        centers = [(a + b) * 0.5 for a, b in segs]
+        for i in range(len(centers) - 4):
+            gaps = [centers[i + k + 1] - centers[i + k] for k in range(4)]
+            lo_g = min(gaps)
+            hi_g = max(gaps)
+            if lo_g >= min_gap and hi_g <= max_gap and hi_g <= lo_g * 1.65:
+                return True
+        return False
+
+    base_pad_top = int(height * 0.032)
+    base_pad_bottom = int(height * 0.028)
+    max_pad_top = int(height * 0.050)
+    max_pad_bottom = int(height * 0.038)
+    quiet_row_max = max(3, int(width * 0.008))
+    dense_row_min = max(8, int(width * 0.05))
+
+    def _expand_up(start_y: int) -> int:
+        limit = max(0, start_y - max_pad_top)
+        base_limit = max(0, start_y - base_pad_top)
+        quiet_streak = 0
+        best_y = start_y
+        for y in range(start_y - 1, limit - 1, -1):
+            cnt = row_dark_counts[y]
+            if cnt <= quiet_row_max:
+                quiet_streak += 1
+                best_y = y
+                if y < base_limit and quiet_streak >= 5:
+                    break
+            else:
+                if quiet_streak >= 3 and cnt >= dense_row_min:
+                    break
+                quiet_streak = 0
+                best_y = y
+        if best_y > base_limit:
+            return base_limit
+        return best_y
+
+    def _expand_down(end_y: int) -> int:
+        limit = min(height, end_y + max_pad_bottom)
+        base_limit = min(height, end_y + base_pad_bottom)
+        quiet_streak = 0
+        best_y = end_y
+        for y in range(end_y + 1, limit):
+            cnt = row_dark_counts[y]
+            if cnt <= quiet_row_max:
+                quiet_streak += 1
+                best_y = y + 1
+                if y > base_limit and quiet_streak >= 5:
+                    break
+            else:
+                if quiet_streak >= 3 and cnt >= dense_row_min:
+                    break
+                quiet_streak = 0
+                best_y = y + 1
+        if best_y < base_limit:
+            return base_limit
+        return best_y
+
+    valid_bands: list[tuple[int, int]] = []
+    for segs in groups:
+        if not _has_regular_five_lines(segs):
+            continue
+        y0 = _expand_up(segs[0][0])
+        y1 = _expand_down(segs[-1][1])
+        if valid_bands and y0 <= valid_bands[-1][1]:
+            valid_bands[-1] = (valid_bands[-1][0], max(valid_bands[-1][1], y1))
+        else:
+            valid_bands.append((y0, y1))
+
+    return valid_bands
+
+
+def _prepare_color_stripped_fallback(
+    src_path: Path,
+    dst_path: Path,
+    max_chroma: int = 42,
+    max_lum: int = 235,
+) -> None:
+    """Create a grayscale fallback image with colored annotations stripped (no vertical band cropping)."""
+    try:
+        from PIL import Image
+
+        with Image.open(src_path) as img:
+            rgb = img.convert("RGB")
+            w, h = rgb.size
+            raw = rgb.tobytes()
+
+        total = w * h
+        raw_dark = 0
+        neutral_dark = 0
+        for i in range(total):
+            b0 = i * 3
+            r, g, b = raw[b0], raw[b0 + 1], raw[b0 + 2]
+            lum = (r * 77 + g * 150 + b * 29) >> 8
+            if lum <= 215:
+                raw_dark += 1
+                if (max(r, g, b) - min(r, g, b)) <= max_chroma:
+                    neutral_dark += 1
+
+        chroma_bypassed = raw_dark > 0 and neutral_dark < (raw_dark * 0.25)
+        gray = bytearray([255]) * total
+        for i in range(total):
+            b0 = i * 3
+            r, g, b = raw[b0], raw[b0 + 1], raw[b0 + 2]
+            lum = (r * 77 + g * 150 + b * 29) >> 8
+            if lum <= max_lum and (chroma_bypassed or (max(r, g, b) - min(r, g, b)) <= max_chroma):
+                gray[i] = lum
+
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        Image.frombytes("L", (w, h), bytes(gray)).save(dst_path, format="PNG")
+    except Exception:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_path, dst_path)
+
+
+def _soft_clean_image(
+    src_path: Path,
+    dst_path: Path,
+    max_chroma: int = 42,
+    max_lum: int = 215,
+    isolate_staves: bool = True,
+) -> None:
+    """Suppress colored teaching annotations, light watermarks, borders, and non-staff text/Jianpu rows."""
     from PIL import Image
 
-    img = Image.open(src_path).convert("RGB")
-    pixels = img.load()
-    w, h = img.size
-    out = Image.new("L", (w, h), 255)
-    out_px = out.load()
-    for y in range(h):
-        for x in range(w):
-            r, g, b = pixels[x, y]
-            mx = max(r, g, b)
-            mn = min(r, g, b)
-            sat = (mx - mn) / mx if mx > 0 else 0.0
-            gray = int(0.299 * r + 0.587 * g + 0.114 * b)
-            # Suppress strongly colored marks (red/blue fingerings or highlights)
-            if sat > 0.35 and gray > 95:
-                out_px[x, y] = 255
-            # Light gray watermarks -> white
-            elif gray > 215:
-                out_px[x, y] = 255
-            else:
-                out_px[x, y] = gray
+    with Image.open(src_path) as img:
+        rgb = img.convert("RGB")
+        w, h = rgb.size
+        raw = rgb.tobytes()
+
+    total = w * h
+    raw_dark = 0
+    neutral_dark = 0
+    for i in range(total):
+        b0 = i * 3
+        r, g, b = raw[b0], raw[b0 + 1], raw[b0 + 2]
+        lum = (r * 77 + g * 150 + b * 29) >> 8
+        if lum <= 215:
+            raw_dark += 1
+            if (max(r, g, b) - min(r, g, b)) <= max_chroma:
+                neutral_dark += 1
+
+    chroma_bypassed = raw_dark > 0 and neutral_dark < (raw_dark * 0.25)
+    gray_bytes = bytearray([255]) * total
+    for i in range(total):
+        b0 = i * 3
+        r, g, b = raw[b0], raw[b0 + 1], raw[b0 + 2]
+        lum = (r * 77 + g * 150 + b * 29) >> 8
+        if lum <= max_lum and (chroma_bypassed or (max(r, g, b) - min(r, g, b)) <= max_chroma):
+            gray_bytes[i] = lum
+
+    # Strip outer solid dark letterbox borders along left/right edges
+    max_cols = max(1, int(w * 0.08))
+    min_col_dark = int(h * 0.85)
+
+    def _is_dark_col(x: int) -> bool:
+        dark = 0
+        for y in range(h):
+            if gray_bytes[y * w + x] <= 185:
+                dark += 1
+        return dark >= min_col_dark
+
+    left_end = 0
+    while left_end < max_cols and _is_dark_col(left_end):
+        left_end += 1
+    right_start = w
+    while w - right_start < max_cols and right_start > left_end and _is_dark_col(right_start - 1):
+        right_start -= 1
+    if left_end > 0 or right_start < w:
+        for y in range(h):
+            row = y * w
+            for x in range(left_end):
+                gray_bytes[row + x] = 255
+            for x in range(right_start, w):
+                gray_bytes[row + x] = 255
+
+    if isolate_staves:
+        row_dark_counts = [
+            sum(1 for v in gray_bytes[y * w : (y + 1) * w] if v <= 215)
+            for y in range(h)
+        ]
+        bands = _detect_five_line_staff_bands(row_dark_counts, w, h)
+        if bands:
+            keep_rows = bytearray([0]) * h
+            for y0, y1 in bands:
+                for y in range(max(0, y0), min(h, y1)):
+                    keep_rows[y] = 1
+            white_row = bytes([255]) * w
+            for y in range(h):
+                if not keep_rows[y]:
+                    gray_bytes[y * w : (y + 1) * w] = white_row
+
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    out.save(dst_path, format="PNG")
+    Image.frombytes("L", (w, h), bytes(gray_bytes)).save(dst_path, format="PNG")
 
 
 def _run_audiveris_single_image(img_path: Path, work_dir: Path, audiveris_bin: str) -> tuple[str | None, str]:
@@ -411,21 +631,25 @@ def _render_and_recognize_pdf_page_sync(pdf_bytes: bytes, page: int) -> dict[str
             used_fallback = False
 
             if xml_text is None and not _is_cancel_requested():
-                _log(f"[audiveris] 第 {page} 页预处理图未导出结果，尝试原图重试...", level="warning")
-                xml_text, summary_2 = _run_audiveris_single_image(raw_pngs[0], work, audiveris_bin)
+                _log(f"[audiveris] 第 {page} 页预处理图未导出结果，尝试去色全页回退重试...", level="warning")
+                fallback_png = work / f"fallback-page-{page}.png"
+                _prepare_color_stripped_fallback(raw_pngs[0], fallback_png)
+                xml_text, summary_2 = _run_audiveris_single_image(fallback_png, work, audiveris_bin)
                 if xml_text is None:
                     return {
                         "engine": "audiveris-v1",
                         "page": page,
                         "empty": True,
                         "musicxml": "",
-                        "detail": f"预处理图: {summary_1}; 原图回退: {summary_2}",
+                        "detail": f"预处理图: {summary_1}; 去色回退: {summary_2}",
                     }
                 used_fallback = True
             elif xml_text is not None and not _is_cancel_requested():
                 q1 = _assess_musicxml_quality(xml_text)
                 if q1["degraded"]:
-                    raw_xml, _ = _run_audiveris_single_image(raw_pngs[0], work, audiveris_bin)
+                    fallback_png = work / f"fallback-page-{page}.png"
+                    _prepare_color_stripped_fallback(raw_pngs[0], fallback_png)
+                    raw_xml, _ = _run_audiveris_single_image(fallback_png, work, audiveris_bin)
                     if raw_xml is not None:
                         q2 = _assess_musicxml_quality(raw_xml)
                         s1 = (q1["systems_with_two_staves"], q1["notes"], -q1["empty_measures"])

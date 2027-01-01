@@ -642,6 +642,80 @@ class TestOMREngineAdapter(unittest.TestCase):
         self.assertTrue(cancel_res["killed_active_process"])
         self.assertIsInstance(result_holder.get("exc"), server_mod.OMRCancelledError)
 
+    def test_omr_preprocess_rejects_irregular_text_block_and_accepts_staff(self):
+        w, h = 120, 240
+        mask = bytearray([255]) * (w * h)
+        # Irregular 4-line block at top (gaps: 4, 18, 5 -> ratio > 1.85)
+        for y in (10, 14, 32, 37):
+            for x in range(15, 105):
+                mask[y * w + x] = 0
+        # Regular 5-line grand staff lower down
+        for y in (100, 104, 108, 112, 116, 126, 130, 134, 138, 142):
+            for x in range(15, 105):
+                mask[y * w + x] = 0
+        bands = detect_staff_bands_from_mask(mask, w, h)
+        self.assertEqual(len(bands), 1)
+        self.assertGreaterEqual(bands[0][0], 80)
+
+    def test_omr_server_stops_at_whitespace_past_base_pad_top(self):
+        server_mod = self._load_omr_server_module("piano_omr_server_ws_stop_test")
+        w, h = 400, 1000
+        row_counts = [0] * h
+        # Upper-right commentary text separated from staff by whitespace gap (y=80..108)
+        for y in range(80, 109):
+            row_counts[y] = 28  # 7% width
+        # Whitespace gap y=109..141 (33 quiet rows)
+        # 5-line staff starts at y=142
+        for y in (142, 150, 158, 166, 174):
+            row_counts[y] = 300
+        bands = server_mod._detect_five_line_staff_bands(row_counts, w, h)
+        self.assertEqual(len(bands), 1)
+        y0, _y1 = bands[0]
+        # Must NOT expand all the way into y=80..108 commentary text!
+        self.assertGreater(y0, 108)
+
+    def test_audiveris_soft_clean_strips_orange_copyright_and_jianpu(self):
+        from PIL import Image
+
+        server_path = Path(__file__).resolve().parents[2] / "audiveris-service" / "server.py"
+        spec = importlib.util.spec_from_file_location("piano_audiveris_server_clean_test", server_path)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        aud_mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(aud_mod)
+        except ModuleNotFoundError:
+            self.skipTest("fastapi not installed in host python")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "page.png"
+            dst = Path(tmp) / "clean.png"
+            w, h = 200, 400
+            img = Image.new("RGB", (w, h), (255, 255, 255))
+            px = img.load()
+            # Top-right gray copyright text
+            for x in range(150, 195):
+                px[x, 10] = (140, 140, 140)
+            # Orange commentary above staff
+            for x in range(70, 180):
+                px[x, 40] = (235, 130, 30)
+            # Regular 5-line staff at y=90..122
+            for y in (90, 98, 106, 114, 122):
+                for x in range(20, 180):
+                    px[x, y] = (30, 30, 30)
+            # Jianpu digits below staff at y=220..235
+            for y in (220, 226, 232):
+                for x in range(50, 110):
+                    px[x, y] = (20, 20, 20)
+            img.save(src, format="PNG")
+
+            aud_mod._soft_clean_image(src, dst)
+            with Image.open(dst) as cleaned:
+                self.assertEqual(cleaned.getpixel((170, 10)), 255)   # copyright masked out
+                self.assertEqual(cleaned.getpixel((120, 40)), 255)   # orange text stripped
+                self.assertEqual(cleaned.getpixel((100, 90)), 30)    # staff preserved
+                self.assertEqual(cleaned.getpixel((80, 226)), 255)   # jianpu masked out
+
 
 if __name__ == "__main__":
     unittest.main()

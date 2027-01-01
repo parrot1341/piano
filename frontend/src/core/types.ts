@@ -89,7 +89,7 @@ export interface PageLayout {
   systems: SystemBox[];
 }
 
-export const CURRENT_LAYOUT_VERSION = 4;
+export const CURRENT_LAYOUT_VERSION = 5;
 
 export interface ScoreLayout {
   score_id: number;
